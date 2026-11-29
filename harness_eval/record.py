@@ -20,7 +20,9 @@ class ToolCall:
     input: Any
     is_error: bool | None = None
     from_subagent: bool = False
-    result_chars: int | None = None  # ツール結果の文字数（None = 不明）
+    # ツール結果の文字数（None = 不明）。測るものがエージェントで違う: Claude Code はモデルに渡った文面（切り詰め後）の長さ、
+    # Codex はコマンドの全出力（aggregated_output。切り詰め前）の長さ。エージェントをまたいで比べない
+    result_chars: int | None = None
     truncated: bool | None = None  # 結果が途中で切れてモデルに届いたか（None = 不明）
 
 

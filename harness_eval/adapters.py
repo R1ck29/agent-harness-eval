@@ -77,19 +77,43 @@ def _status_type(status: Any) -> str | None:
     return None
 
 
-# Claude Code のログで実測した、ツール結果が切り詰められたときの目印
-_CC_TRUNC_MARKERS = ("exceeds maximum allowed tokens", "Output too large (", "characters truncated]",
-                    "exceeded the persist byte limit", "<persisted-output>")
-_CODEX_TRUNC_MARKERS = ("tokens truncated…", "Total output lines:")
+# Claude Code のログで実測した、ツール結果が切り詰められたときの目印。ファイルの中身などに同じ文字列が
+# 含まれるだけで誤判定しないよう、出る位置まで見る:
+#   - 先頭（空白を除く）が <persisted-output>（大きな出力をファイルに逃がし、プレビューだけ渡したときの包み）
+#   - 1 行目に _CC_TRUNC_HEAD_MARKERS のどれか（途中・末尾に出る目印は見ない。誤判定を避ける代わりに取りこぼしうる）
+#   - is_error のときだけ "exceeds maximum allowed tokens"（Read の上限超過のエラー文）
+# 1 行目にたまたま目印を含むファイルを読んだときなどは誤判定しうる（目印による推定）
+_CC_TRUNC_HEAD_MARKERS = ("Output too large (", "exceeded the persist byte limit", "characters truncated]")
+# Codex 自身の切り詰め書式: 先頭に "Total output lines: N"、本文に "…N tokens truncated…" / "…N chars truncated…"
+_CODEX_TRUNC_RE = re.compile(r"…\s*\d+ (?:tokens|chars) truncated\s*…")
 
 
-def _result_text(content: Any) -> str:
-    """tool_result の content（文字列、または text ブロックの配列）を 1 本の文字列にする。"""
+def _result_text(content: Any) -> str | None:
+    """tool_result の content（文字列、または text ブロックの配列）を 1 本の文字列にする。
+    content がない・null・text ブロックを含まない（画像だけなど）ときは None（不明）。空文字列・空配列は ""。"""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-    return ""
+        texts = [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        return "".join(texts) if texts or not content else None
+    return None
+
+
+def _cc_truncated(text: str, is_error: bool) -> bool:
+    head = text.lstrip()
+    if head.startswith("<persisted-output>"):
+        return True
+    if is_error and "exceeds maximum allowed tokens" in text:
+        return True
+    first = head.split("\n", 1)[0]
+    return any(m in first for m in _CC_TRUNC_HEAD_MARKERS)
+
+
+def _codex_truncated(out: Any) -> bool | None:
+    """aggregated_output が Codex の切り詰め書式なら True、それ以外は None（不明。False とは言えない）。"""
+    if isinstance(out, str) and out.startswith("Total output lines:") and _CODEX_TRUNC_RE.search(out):
+        return True
+    return None
 
 
 class _Adapter:
@@ -242,8 +266,9 @@ class ClaudeAdapter(_Adapter):
                         tc = pending[b["tool_use_id"]]
                         tc.is_error = bool(b.get("is_error"))
                         text = _result_text(b.get("content"))
-                        tc.result_chars = len(text)
-                        tc.truncated = any(m in text for m in _CC_TRUNC_MARKERS)
+                        if text is not None:
+                            tc.result_chars = len(text)
+                            tc.truncated = _cc_truncated(text, tc.is_error)
             elif t == "result":
                 result = e
         if retries:
@@ -358,12 +383,12 @@ class CodexAdapter(_Adapter):
                     st = item.get("status")
                     ec = item.get("exit_code")
                     out = item.get("aggregated_output")
-                    # codex exec --json は全文の aggregated_output を出し、モデルに見えた（切られた）文面は出さない。
-                    # そのため切り詰めの目印が出力に含まれるときだけ True にし、それ以外は不明（None）のままにする
+                    # aggregated_output は通常コマンドの全出力で、モデルに渡した（切り詰め後の）文面ではないため、
+                    # 切り詰めの有無は普通は分からない（None）。出力そのものが Codex の切り詰め書式のときだけ True にする
                     r.tool_calls.append(ToolCall("shell", {"command": cmd},
                                                  is_error=st in ("failed", "declined") or (ec not in (None, 0)),
                                                  result_chars=len(out) if isinstance(out, str) else None,
-                                                 truncated=True if isinstance(out, str) and any(m in out for m in _CODEX_TRUNC_MARKERS) else None))
+                                                 truncated=_codex_truncated(out)))
                     r.skill_calls += _SKILL_RE.findall(cmd)
                 elif it == "file_change":
                     r.tool_calls.append(ToolCall("file_change", {"changes": item.get("changes")},

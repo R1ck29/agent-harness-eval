@@ -134,7 +134,7 @@ class Grader:
     def label(self) -> str:
         if self.description:
             return self.description
-        main = {k: v for k, v in self.params.items() if k in ("path", "pattern", "tool", "skill", "name", "hook", "outcome", "run", "criteria")}
+        main = {k: v for k, v in self.params.items() if k in ("path", "pattern", "tool", "skill", "name", "hook", "outcome", "truncated", "run", "criteria")}
         txt = ", ".join(f"{k}={v}" for k, v in main.items())
         return f"{'NOT ' if self.negate else ''}{self.type}({txt})"[:160]
 
@@ -545,6 +545,9 @@ def lint(tasks: list[Task], profiles: list[Profile]) -> list[str]:
             warns.append(f"{t.id}: Codex のスキル検出は推定（SKILL.md を読むコマンドの検出）です。成果物グレーダーを主にしてください")
         if "codex" in t.targets and "codex" in agents and any(g.type == "hook_used" for g in t.graders):
             warns.append(f"{t.id}: Codex は hooks の実行を記録しないため、Codex の試行では hook_used を判定しません（not_run）")
+        if "codex" in t.targets and "codex" in agents and any(g.type == "tool_used" and "truncated" in g.params for g in t.graders):
+            warns.append(f"{t.id}: Codex はツール結果の切り詰めをほぼ記録しない（不明）ため、不明な呼び出しで結果が変わる "
+                         "Codex の試行では tool_used の truncated を判定しません（not_run）")
         if "claude_code" in t.targets and "claude_code" in agents and not t.allow_tools:
             warns.append(f"{t.id}: allow_tools が空です。-p モードでは承認が必要なツール（Write/Edit/Bash 等）は拒否されます")
     warns += _coverage_warnings(tasks, profiles)
