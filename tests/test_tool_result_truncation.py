@@ -77,6 +77,8 @@ class ClaudeParserTests(unittest.TestCase):
     def test_head_markers(self):
         for text in ("Error: Output too large (2.1MB). Full output saved to: /tmp/x",
                      "[... 5000 characters truncated]\ntail",
+                     "head\n[... 5000 characters truncated]",
+                     "line1\nline2\n[... 5000 characters truncated]\ntail",
                      "Note: the output exceeded the persist byte limit; the saved file contains only the first 2KB",
                      "  \n<persisted-output>\nSaved to /tmp/x\n</persisted-output>"):
             self.assertTrue(self._tr("Bash", text)[1], text)
@@ -86,7 +88,8 @@ class ClaudeParserTests(unittest.TestCase):
         self.assertTrue(self._tr("Bash", blocks)[1])
 
     def test_markers_inside_file_content_do_not_match(self):
-        for text in ("line1\n<persisted-output>\n", "x = 1\nmsg = 'Output too large ('\n", "a\n[... 5 characters truncated]",
+        for text in ("line1\n<persisted-output>\n", "x = 1\nmsg = 'Output too large ('\n",
+                     'adapters.py:86:_X = ("characters truncated]")',
                      "doc\nexceeds maximum allowed tokens"):
             self.assertEqual(self._tr("Read", text), (len(text), False), text)
 

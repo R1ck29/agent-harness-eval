@@ -81,9 +81,12 @@ def _status_type(status: Any) -> str | None:
 # 含まれるだけで誤判定しないよう、出る位置まで見る:
 #   - 先頭（空白を除く）が <persisted-output>（大きな出力をファイルに逃がし、プレビューだけ渡したときの包み）
 #   - 1 行目に _CC_TRUNC_HEAD_MARKERS のどれか（途中・末尾に出る目印は見ない。誤判定を避ける代わりに取りこぼしうる）
+#   - 位置を問わず、行全体が "[... N characters truncated]" の行（残した出力の途中・末尾に挟まれるため _CC_TRUNC_LINE_RE で構造的に見る。
+#     grep の出力など、この文字列に言及するだけの行は行全体が一致しないので除く）
 #   - is_error のときだけ "exceeds maximum allowed tokens"（Read の上限超過のエラー文）
 # 1 行目にたまたま目印を含むファイルを読んだときなどは誤判定しうる（目印による推定）
-_CC_TRUNC_HEAD_MARKERS = ("Output too large (", "exceeded the persist byte limit", "characters truncated]")
+_CC_TRUNC_HEAD_MARKERS = ("Output too large (", "exceeded the persist byte limit")
+_CC_TRUNC_LINE_RE = re.compile(r"(?m)^\s*\[\.{3}\s*\d[\d,]* characters truncated\]\s*$")
 # Codex 自身の切り詰め書式: 先頭に "Total output lines: N"、本文に "…N tokens truncated…" / "…N chars truncated…"
 _CODEX_TRUNC_RE = re.compile(r"…\s*\d+ (?:tokens|chars) truncated\s*…")
 
@@ -106,7 +109,7 @@ def _cc_truncated(text: str, is_error: bool) -> bool:
     if is_error and "exceeds maximum allowed tokens" in text:
         return True
     first = head.split("\n", 1)[0]
-    return any(m in first for m in _CC_TRUNC_HEAD_MARKERS)
+    return any(m in first for m in _CC_TRUNC_HEAD_MARKERS) or bool(_CC_TRUNC_LINE_RE.search(text))
 
 
 def _codex_truncated(out: Any) -> bool | None:
