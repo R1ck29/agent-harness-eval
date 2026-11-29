@@ -86,7 +86,7 @@ def _status_type(status: Any) -> str | None:
 #   - is_error のときだけ "exceeds maximum allowed tokens"（Read の上限超過のエラー文）
 # 1 行目にたまたま目印を含むファイルを読んだときなどは誤判定しうる（目印による推定）
 _CC_TRUNC_HEAD_MARKERS = ("Output too large (", "exceeded the persist byte limit")
-_CC_TRUNC_LINE_RE = re.compile(r"(?m)^\s*\[\.{3}\s*\d[\d,]* characters truncated\]\s*$")
+_CC_TRUNC_LINE_RE = re.compile(r"(?m)^[^\S\n]*\[\.{3}[^\S\n]*\d[\d,]* characters truncated\][^\S\n]*$")
 # Codex 自身の切り詰め書式: 先頭に "Total output lines: N"、本文に "…N tokens truncated…" / "…N chars truncated…"
 _CODEX_TRUNC_RE = re.compile(r"…\s*\d+ (?:tokens|chars) truncated\s*…")
 

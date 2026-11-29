@@ -90,6 +90,7 @@ class ClaudeParserTests(unittest.TestCase):
     def test_markers_inside_file_content_do_not_match(self):
         for text in ("line1\n<persisted-output>\n", "x = 1\nmsg = 'Output too large ('\n",
                      'adapters.py:86:_X = ("characters truncated]")',
+                     'file.py:42:[... 5000 characters truncated]',
                      "doc\nexceeds maximum allowed tokens"):
             self.assertEqual(self._tr("Read", text), (len(text), False), text)
 
