@@ -334,6 +334,8 @@ def parse_grader(path: Path, i: int, g: Any) -> Grader:
         raise SpecError(f"{path}: graders[{i}] の min が max より大きい")
     if "outcome" in g and g["outcome"] not in HOOK_OUTCOMES:
         raise SpecError(f"{path}: graders[{i}] の outcome は {sorted(HOOK_OUTCOMES)} のどれか（実測で確認できた値）")
+    if "truncated" in g and not isinstance(g["truncated"], bool):
+        raise SpecError(f"{path}: graders[{i}] の truncated は true / false のどちらか")
     report_only = bool(g.get("report_only", False))
     w = g.get("weight", 0 if report_only else 1)
     if not isinstance(w, (int, float)) or isinstance(w, bool) or w < 0:

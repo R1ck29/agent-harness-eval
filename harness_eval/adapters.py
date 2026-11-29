@@ -78,7 +78,8 @@ def _status_type(status: Any) -> str | None:
 
 
 # Claude Code のログで実測した、ツール結果が切り詰められたときの目印
-_CC_TRUNC_MARKERS = ("exceeds maximum allowed tokens", "Output too large (", "characters truncated]")
+_CC_TRUNC_MARKERS = ("exceeds maximum allowed tokens", "Output too large (", "characters truncated]",
+                    "exceeded the persist byte limit", "<persisted-output>")
 _CODEX_TRUNC_MARKERS = ("tokens truncated…", "Total output lines:")
 
 

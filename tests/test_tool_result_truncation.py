@@ -58,6 +58,11 @@ class ParserTests(unittest.TestCase):
         c = _call(_claude("Bash", "head\n[... 5000 characters truncated]"), self.cc)
         self.assertTrue(c.truncated)
 
+    def test_claude_persisted_output_markers(self):
+        for text in ("Note: the output exceeded the persist byte limit; the saved file contains only the first 2KB",
+                     "<persisted-output>\nSaved to /tmp/x\n</persisted-output>"):
+            self.assertTrue(_call(_claude("Bash", text), self.cc).truncated, text)
+
     def test_codex_marker_and_unknown(self):
         cx = CodexAdapter(executable=["x"])
         out = "Total output lines: 900\n\nabc"
@@ -84,6 +89,22 @@ class GraderTests(unittest.TestCase):
         self.assertEqual(self._n(truncated=False, min=1, max=1), "pass")  # None / キーなしは数えない
         self.assertEqual(self._n(truncated=True, max=0), "fail")
         self.assertEqual(self._n(min=4, max=4), "pass")  # 指定なしは全件
+
+    def test_spec_rejects_non_bool_truncated(self):
+        from harness_eval.spec import SpecError, parse_grader
+        for bad in (None, "true", 1):
+            with self.assertRaises(SpecError):
+                parse_grader(Path("t.yaml"), 0, {"type": "tool_used", "tool": "Read", "truncated": bad})
+        for ok in (True, False):
+            parse_grader(Path("t.yaml"), 0, {"type": "tool_used", "tool": "Read", "truncated": ok})
+
+    def test_old_dict_without_key_never_matches(self):
+        r = TrialRecord(run_id="r", task_id="t", profile_id="p", agent="codex", trial=0, cache_key="k",
+                        task_hash="th", profile_hash="ph", cli_version="v", tool_calls=[{"name": "Read", "input": {}}])
+        for want in (True, False):
+            grade_all([Grader(type="tool_used", params={"tool": "Read", "truncated": want, "min": 1})], r, Path("."),
+                      JudgeConfig(enabled=False))
+            self.assertEqual(r.grader_results[0]["status"], "fail")
 
     def test_none_never_matches(self):
         r = TrialRecord.from_dict({"run_id": "r", "task_id": "t", "profile_id": "p", "agent": "codex", "trial": 0,
