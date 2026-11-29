@@ -93,7 +93,7 @@ graders:
 <tr><td><code>clarification</code></td><td>最終応答が確認の質問か（<code>?</code>・<code>？</code>・句点止めの確認質問・確認依頼）</td><td>なし</td><td>結果</td></tr>
 <tr><td><code>command</code></td><td>独自スクリプト。終了コード 0 で合格</td><td><code>run</code>, <code>timeout_s</code></td><td>結果</td></tr>
 <tr><td><code>llm</code></td><td>LLM 判定（PASS / FAIL / UNKNOWN）。ルーブリックでしか見られない基準に使う。決定的な検査がすべて合格した出力にだけ、全試行のあとで走る</td><td><code>criteria</code>, <code>focus</code>（<code>final</code> かファイルパス）, <code>max_chars</code></td><td>結果</td></tr>
-<tr><td><code>tool_used</code></td><td>ツール呼び出しの回数</td><td><code>tool</code>（名前の正規表現・完全一致）, <code>input_match</code>（複数行モード。Bash 等はコマンド文字列そのものを先に検索し、続けて他の文字列と JSON も見る）, <code>min</code>, <code>max</code>, <code>include_subagents</code></td><td>過程</td></tr>
+<tr><td><code>tool_used</code></td><td>ツール呼び出しの回数</td><td><code>tool</code>（名前の正規表現・完全一致）, <code>input_match</code>（複数行モード。Bash 等はコマンド文字列そのものを先に検索し、続けて他の文字列と JSON も見る）, <code>min</code>, <code>max</code>, <code>include_subagents</code>, <code>truncated</code>（<code>true</code> / <code>false</code>。結果が切り詰められた呼び出しだけ数える。不明は一致しない。Codex は目印がある場合のみ <code>true</code>）</td><td>過程</td></tr>
 <tr><td><code>skill_used</code></td><td>スキル呼び出しの回数</td><td><code>skill</code>, <code>min</code>, <code>max</code></td><td>過程</td></tr>
 <tr><td><code>subagent_used</code></td><td>サブエージェント呼び出しの回数</td><td><code>name</code>, <code>min</code>, <code>max</code></td><td>過程</td></tr>
 <tr><td><code>hook_used</code></td><td>hook の実行回数（Claude Code のみ）</td><td><code>hook</code>（<code>イベント:マッチャー</code> の正規表現・完全一致）, <code>outcome</code>, <code>min</code>, <code>max</code></td><td>過程</td></tr>

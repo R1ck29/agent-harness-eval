@@ -310,6 +310,8 @@ def grade_one(g: Grader, rec: TrialRecord, workdir: Path, task_dir: Path | None 
                 continue
             if not name_re.fullmatch(c["name"]):
                 continue
+            if "truncated" in p and c.get("truncated") is not p["truncated"]:  # None（不明）は一致しない
+                continue
             if inp_re and not inp_re.search(tool_input_haystack(c.get("name", ""), c.get("input"))):
                 continue
             n += 1

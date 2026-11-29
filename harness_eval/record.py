@@ -20,6 +20,8 @@ class ToolCall:
     input: Any
     is_error: bool | None = None
     from_subagent: bool = False
+    result_chars: int | None = None  # ツール結果の文字数（None = 不明）
+    truncated: bool | None = None  # 結果が途中で切れてモデルに届いたか（None = 不明）
 
 
 @dataclass

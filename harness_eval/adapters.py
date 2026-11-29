@@ -77,6 +77,20 @@ def _status_type(status: Any) -> str | None:
     return None
 
 
+# Claude Code のログで実測した、ツール結果が切り詰められたときの目印
+_CC_TRUNC_MARKERS = ("exceeds maximum allowed tokens", "Output too large (", "characters truncated]")
+_CODEX_TRUNC_MARKERS = ("tokens truncated…", "Total output lines:")
+
+
+def _result_text(content: Any) -> str:
+    """tool_result の content（文字列、または text ブロックの配列）を 1 本の文字列にする。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
 class _Adapter:
     """共通部分。プロンプトはどちらの CLI にも標準入力で渡す（Claude Code 2.1.304 の -p、Codex の `-` で確認）。
     コマンドライン引数だと Windows の長さ制限や引用符の扱いで壊れうるため。"""
@@ -224,7 +238,11 @@ class ClaudeAdapter(_Adapter):
                 content = (e.get("message") or {}).get("content")
                 for b in content if isinstance(content, list) else []:
                     if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in pending:
-                        pending[b["tool_use_id"]].is_error = bool(b.get("is_error"))
+                        tc = pending[b["tool_use_id"]]
+                        tc.is_error = bool(b.get("is_error"))
+                        text = _result_text(b.get("content"))
+                        tc.result_chars = len(text)
+                        tc.truncated = any(m in text for m in _CC_TRUNC_MARKERS)
             elif t == "result":
                 result = e
         if retries:
@@ -338,8 +356,13 @@ class CodexAdapter(_Adapter):
                     cmd = str(item.get("command", ""))
                     st = item.get("status")
                     ec = item.get("exit_code")
+                    out = item.get("aggregated_output")
+                    # codex exec --json は全文の aggregated_output を出し、モデルに見えた（切られた）文面は出さない。
+                    # そのため切り詰めの目印が出力に含まれるときだけ True にし、それ以外は不明（None）のままにする
                     r.tool_calls.append(ToolCall("shell", {"command": cmd},
-                                                 is_error=st in ("failed", "declined") or (ec not in (None, 0))))
+                                                 is_error=st in ("failed", "declined") or (ec not in (None, 0)),
+                                                 result_chars=len(out) if isinstance(out, str) else None,
+                                                 truncated=True if isinstance(out, str) and any(m in out for m in _CODEX_TRUNC_MARKERS) else None))
                     r.skill_calls += _SKILL_RE.findall(cmd)
                 elif it == "file_change":
                     r.tool_calls.append(ToolCall("file_change", {"changes": item.get("changes")},

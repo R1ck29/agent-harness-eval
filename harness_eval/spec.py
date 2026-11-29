@@ -27,7 +27,7 @@ GRADER_FIELDS: dict[str, set[str]] = {
     "command": {"run", "timeout_s", "ro"},
     "llm": {"criteria", "focus", "max_chars"},
     # 過程（process）を見るグレーダー
-    "tool_used": {"tool", "input_match", "min", "max", "include_subagents"},
+    "tool_used": {"tool", "input_match", "min", "max", "include_subagents", "truncated"},
     "skill_used": {"skill", "min", "max"},
     "subagent_used": {"name", "min", "max"},
     "hook_used": {"hook", "outcome", "min", "max"},

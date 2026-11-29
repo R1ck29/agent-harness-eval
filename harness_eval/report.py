@@ -215,6 +215,9 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
             f"<tr><td>{'✓' if g['status'] == 'pass' else ('·' if g['status'] == 'not_run' else '✗')}</td><td>{_e(g['label'])}</td>"
             f"<td>{_e(g['status'])}</td><td>{_e(g['reason'])}</td><td>{_e(g['category'])}</td></tr>" for g in r.grader_results)
         tools = ", ".join(c["name"] + ("!" if c.get("is_error") else "") for c in r.tool_calls)
+        n_trunc = sum(1 for c in r.tool_calls if c.get("truncated"))
+        if n_trunc:
+            tools += f" （切り詰め {n_trunc} 件）"
         hooks = ", ".join(f"{h.get('name')}({h.get('outcome')})" for h in r.hook_calls or [])
         out.append(
             f"<details><summary>{mark} {_e(r.task_id)} / {_e(r.profile_id)} #{r.trial}"
