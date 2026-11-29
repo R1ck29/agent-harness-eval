@@ -112,6 +112,18 @@ def _verdict_section(verdicts: list[dict[str, Any]] | None, usage: dict[str, Any
     return out
 
 
+def _tools_line(tool_calls: list[dict[str, Any]]) -> str:
+    """試行の詳細の tools 行。切り詰めの件数と、有無が分からない（Codex・旧記録）件数も添える。"""
+    tools = ", ".join(c["name"] + ("!" if c.get("is_error") else "") for c in tool_calls)
+    n_trunc = sum(1 for c in tool_calls if c.get("truncated") is True)
+    n_unknown = sum(1 for c in tool_calls if not isinstance(c.get("truncated"), bool))
+    if n_unknown:
+        tools += f" （切り詰め {n_trunc} 件・不明 {n_unknown} 件）"
+    elif n_trunc:
+        tools += f" （切り詰め {n_trunc} 件）"
+    return tools
+
+
 def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | None = None) -> str:
     meta = summary.get("meta", {})
     k = summary["k"]
@@ -214,7 +226,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
         g_rows = "".join(
             f"<tr><td>{'✓' if g['status'] == 'pass' else ('·' if g['status'] == 'not_run' else '✗')}</td><td>{_e(g['label'])}</td>"
             f"<td>{_e(g['status'])}</td><td>{_e(g['reason'])}</td><td>{_e(g['category'])}</td></tr>" for g in r.grader_results)
-        tools = ", ".join(c["name"] + ("!" if c.get("is_error") else "") for c in r.tool_calls)
+        tools = _tools_line(r.tool_calls)
         hooks = ", ".join(f"{h.get('name')}({h.get('outcome')})" for h in r.hook_calls or [])
         out.append(
             f"<details><summary>{mark} {_e(r.task_id)} / {_e(r.profile_id)} #{r.trial}"

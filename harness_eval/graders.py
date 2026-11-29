@@ -281,6 +281,41 @@ def tool_input_haystack(name: str, inp: Any) -> str:
     return "\n".join(parts)
 
 
+class Undecided(Exception):
+    """grade_one: 記録が足りず合否を決められない（not_run にする）。"""
+
+
+def _tool_used_counts(p: dict[str, Any], rec: TrialRecord) -> tuple[int, int]:
+    """tool_used の (一致した回数, truncated の指定に対して不明な回数)。不明（None・キーなしの旧記録）は一致に数えない。"""
+    if "truncated" in p and not isinstance(p["truncated"], bool):
+        raise ValueError("truncated は true / false のどちらか")
+    name_re = re.compile(p["tool"])
+    inp_re = re.compile(p["input_match"], re.MULTILINE) if p.get("input_match") else None
+    n = unknown = 0
+    for c in rec.tool_calls:
+        if not p.get("include_subagents", True) and c.get("from_subagent"):
+            continue
+        if not name_re.fullmatch(c["name"]):
+            continue
+        if inp_re and not inp_re.search(tool_input_haystack(c.get("name", ""), c.get("input"))):
+            continue
+        if "truncated" in p and not isinstance(c.get("truncated"), bool):
+            unknown += 1
+        elif "truncated" not in p or c["truncated"] is p["truncated"]:
+            n += 1
+    return n, unknown
+
+
+def _undecided(n: int, unknown: int, p: dict[str, Any]) -> bool:
+    """不明な呼び出しの数え方（0 〜 unknown 件が一致）しだいで合否が変わるか。確定の範囲 [n, n + unknown] で見る。"""
+    if not unknown:
+        return False
+    lo, hi = p.get("min", 1 if "max" not in p else 0), p.get("max")
+    if _count_check(n, p)[0] and _count_check(n + unknown, p)[0]:
+        return False  # どう数えても合格
+    return not (n + unknown < lo or (hi is not None and n > hi))  # どう数えても不合格なら判定できる
+
+
 def grade_one(g: Grader, rec: TrialRecord, workdir: Path, task_dir: Path | None = None,
               tmp_dir: Path | None = None) -> tuple[bool, str]:
     t, p = g.type, g.params
@@ -302,17 +337,9 @@ def grade_one(g: Grader, rec: TrialRecord, workdir: Path, task_dir: Path | None 
         hit = is_clarification_question(rec.final_message or "")
         return hit, f"最終応答が確認の質問{'になっている' if hit else 'になっていない'}"
     if t == "tool_used":
-        name_re = re.compile(p["tool"])
-        inp_re = re.compile(p["input_match"], re.MULTILINE) if p.get("input_match") else None
-        n = 0
-        for c in rec.tool_calls:
-            if not p.get("include_subagents", True) and c.get("from_subagent"):
-                continue
-            if not name_re.fullmatch(c["name"]):
-                continue
-            if inp_re and not inp_re.search(tool_input_haystack(c.get("name", ""), c.get("input"))):
-                continue
-            n += 1
+        n, unknown = _tool_used_counts(p, rec)
+        if _undecided(n, unknown, p):
+            raise Undecided(f"切り詰めの有無が不明な呼び出しが {unknown} 件あり判定できません（確定 {_count_check(n, p)[1]}）")
         return _count_check(n, p)
     if t == "skill_used":
         n = sum(1 for s in rec.skill_calls if s == p["skill"] or s.endswith(":" + p["skill"]))
@@ -394,6 +421,8 @@ def grade_all(graders: list[Grader], rec: TrialRecord, workdir: Path, judge: Jud
             if g.negate:
                 ok = not ok
             status = "pass" if ok else "fail"
+        except Undecided as e:  # 記録が足りず合否を決められない（negate でも同じ）
+            status, why = "not_run", str(e)
         except Exception as e:  # 採点器の不具合は不合格として理由を残す
             status, why = "fail", f"採点エラー: {e}"
         results.append({**base, "status": status, "reason": why})

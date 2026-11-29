@@ -27,7 +27,7 @@ GRADER_FIELDS: dict[str, set[str]] = {
     "command": {"run", "timeout_s", "ro"},
     "llm": {"criteria", "focus", "max_chars"},
     # 過程（process）を見るグレーダー
-    "tool_used": {"tool", "input_match", "min", "max", "include_subagents"},
+    "tool_used": {"tool", "input_match", "min", "max", "include_subagents", "truncated"},
     "skill_used": {"skill", "min", "max"},
     "subagent_used": {"name", "min", "max"},
     "hook_used": {"hook", "outcome", "min", "max"},
@@ -134,7 +134,7 @@ class Grader:
     def label(self) -> str:
         if self.description:
             return self.description
-        main = {k: v for k, v in self.params.items() if k in ("path", "pattern", "tool", "skill", "name", "hook", "outcome", "run", "criteria")}
+        main = {k: v for k, v in self.params.items() if k in ("path", "pattern", "tool", "skill", "name", "hook", "outcome", "truncated", "run", "criteria")}
         txt = ", ".join(f"{k}={v}" for k, v in main.items())
         return f"{'NOT ' if self.negate else ''}{self.type}({txt})"[:160]
 
@@ -334,6 +334,8 @@ def parse_grader(path: Path, i: int, g: Any) -> Grader:
         raise SpecError(f"{path}: graders[{i}] の min が max より大きい")
     if "outcome" in g and g["outcome"] not in HOOK_OUTCOMES:
         raise SpecError(f"{path}: graders[{i}] の outcome は {sorted(HOOK_OUTCOMES)} のどれか（実測で確認できた値）")
+    if "truncated" in g and not isinstance(g["truncated"], bool):
+        raise SpecError(f"{path}: graders[{i}] の truncated は true / false のどちらか")
     report_only = bool(g.get("report_only", False))
     w = g.get("weight", 0 if report_only else 1)
     if not isinstance(w, (int, float)) or isinstance(w, bool) or w < 0:
@@ -543,6 +545,9 @@ def lint(tasks: list[Task], profiles: list[Profile]) -> list[str]:
             warns.append(f"{t.id}: Codex のスキル検出は推定（SKILL.md を読むコマンドの検出）です。成果物グレーダーを主にしてください")
         if "codex" in t.targets and "codex" in agents and any(g.type == "hook_used" for g in t.graders):
             warns.append(f"{t.id}: Codex は hooks の実行を記録しないため、Codex の試行では hook_used を判定しません（not_run）")
+        if "codex" in t.targets and "codex" in agents and any(g.type == "tool_used" and "truncated" in g.params for g in t.graders):
+            warns.append(f"{t.id}: Codex はツール結果の切り詰めをほぼ記録しない（不明）ため、不明な呼び出しで結果が変わる "
+                         "Codex の試行では tool_used の truncated を判定しません（not_run）")
         if "claude_code" in t.targets and "claude_code" in agents and not t.allow_tools:
             warns.append(f"{t.id}: allow_tools が空です。-p モードでは承認が必要なツール（Write/Edit/Bash 等）は拒否されます")
     warns += _coverage_warnings(tasks, profiles)
