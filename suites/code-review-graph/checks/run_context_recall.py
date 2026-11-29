@@ -61,16 +61,53 @@ def run_cli(cmd):
 
 
 def _rel(root: Path, fp: str):
+    """Return repo-relative posix path, whether `fp` is absolute or repo-relative.
+
+    Resolving a repo-relative path against cwd (the previous behaviour) silently
+    drops every hit when the process cwd is not the repo root — which is how
+    `impact --detail-level compact` on 2.4.0 reports file paths.
+    """
     try:
-        return Path(fp).resolve().relative_to(root.resolve()).as_posix()
+        raw = Path(fp)
+        path = raw if raw.is_absolute() else (root / raw)
+        return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return None
 
 
-def graph_context(cli: str, root: Path, changed, depth: int, run=None):
+def cli_version(cli: str, run=None) -> str:
+    """Return the CLI version string, or "unknown" if the call fails or looks like JSON."""
+    run = run_cli if run is None else run
+    code, out, _err = run([cli, "--version"])
+    if code != 0:
+        return "unknown"
+    for line in (out or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{") or stripped.startswith("["):
+            return "unknown"
+        return stripped
+    return "unknown"
+
+
+def _impact_extra(detail_level=None, max_results=None):
+    extra = []
+    if detail_level is not None:
+        extra.extend(["--detail-level", str(detail_level)])
+    if max_results is not None:
+        extra.extend(["--max-results", str(max_results)])
+    return extra
+
+
+def graph_context(cli: str, root: Path, changed, depth: int, run=None,
+                  detail_level=None, max_results=None):
     """Files code-review-graph says are in the blast radius of `changed`, and the payload tokens."""
     run = run_cli if run is None else run
-    code, out, err = run([cli, "impact", "--repo", str(root), "--files", *changed, "--depth", str(depth)])
+    extra = _impact_extra(detail_level, max_results)
+    code, out, err = run(
+        [cli, "impact", "--repo", str(root), *extra, "--files", *changed, "--depth", str(depth)]
+    )
     if code != 0:
         raise RuntimeError(err[-500:])
     data = json.loads(out)
@@ -125,19 +162,32 @@ def caller_context(cli: str, root: Path, changed, base_files, run=None):
     return sorted(files), extra_tokens
 
 
-def measure(root: Path, defects, cli: str = "code-review-graph", depth: int = 2, run=None):
+def _payload_for(name, graph_payload_tokens, callers_payload_tokens):
+    if name == "graph":
+        return graph_payload_tokens
+    if name == "graph+callers":
+        return graph_payload_tokens + callers_payload_tokens
+    return 0
+
+
+def measure(root: Path, defects, cli: str = "code-review-graph", depth: int = 2, run=None,
+            detail_level=None, max_results=None):
     """One row per defect: hit / tokens / missing per strategy, plus graph payload tokens."""
     run = run_cli if run is None else run
     root = Path(root)
     all_files = repo_files(root)
     full_tokens = tokens_for(root, all_files)
+    version = cli_version(cli, run)
     rows = []
     for d in defects:
         # `changed` is a single path in the manifest and a list in multi-file variants.
         changed = d["changed"] if isinstance(d["changed"], list) else [d["changed"]]
-        gfiles, payload_tokens = graph_context(cli, root, changed, depth, run)
+        gfiles, payload_tokens = graph_context(
+            cli, root, changed, depth, run, detail_level=detail_level, max_results=max_results,
+        )
         cfiles, callers_tokens = caller_context(cli, root, changed, gfiles, run)
         need = set(d["evidence"])
+        required = set(changed) | need
         strategies = {
             "full-repo": (all_files, full_tokens),
             "diff-only": (changed, tokens_for(root, changed)),
@@ -146,14 +196,22 @@ def measure(root: Path, defects, cli: str = "code-review-graph", depth: int = 2,
         }
         row = {"id": d["id"], "class": d["class"], "changed": changed, "evidence": d["evidence"],
                "static_edge": d["static_edge"], "graph_payload_tokens": payload_tokens,
-               "callers_payload_tokens": callers_tokens, "graph_files": gfiles}
+               "callers_payload_tokens": callers_tokens, "graph_files": gfiles,
+               "graph+callers_files": cfiles}
         for name, (files, toks) in strategies.items():
+            extra = sorted(set(files) - required)
+            payload = _payload_for(name, payload_tokens, callers_tokens)
             row[f"{name}_hit"] = need.issubset(set(files))
             row[f"{name}_tokens"] = toks
             row[f"{name}_missing"] = sorted(need - set(files))
+            row[f"{name}_extra_files"] = extra
+            row[f"{name}_extra_count"] = len(extra)
+            row[f"{name}_total_tokens"] = toks + payload
         rows.append(row)
-    return {"repo": root.name, "depth": depth, "repo_files": len(all_files),
-            "full_repo_tokens": full_tokens, "rows": rows}
+    result = {"repo": root.name, "depth": depth, "repo_files": len(all_files),
+              "full_repo_tokens": full_tokens, "cli_version": version, "rows": rows,
+              "detail_level": detail_level, "max_results": max_results}
+    return result
 
 
 def recall(rows, strategy: str, cls: str = "*") -> float:
@@ -171,7 +229,12 @@ def load_defects(path: Path, only_verdict: str | None = None):
 
 def report(result) -> str:
     rows = result["rows"]
-    lines = [f"repo: {result['repo_files']} source files, {result['full_repo_tokens']} est. tokens, depth={result['depth']}", ""]
+    version = result.get("cli_version") or "unknown"
+    lines = [
+        f"repo: {result['repo_files']} source files, {result['full_repo_tokens']} est. tokens, "
+        f"depth={result['depth']}, cli={version}",
+        "",
+    ]
     for r in rows:
         m = " ".join(f"{s}={'HIT' if r[f'{s}_hit'] else 'MISS'}" for s in STRATEGIES)
         lines.append(f"{r['id']:4} {r['class']:2} {m}  payload={r['graph_payload_tokens']}+{r['callers_payload_tokens']}")
@@ -179,6 +242,19 @@ def report(result) -> str:
     for cls in ("L", "X", "H", "*"):
         if cls == "*" or any(r["class"] == cls for r in rows):
             lines.append(f"  {cls}: " + "  ".join(f"{recall(rows, s, cls):.0%}" for s in STRATEGIES))
+    if rows:
+        lines += ["", "cost / extra files (mean over rows):"]
+        n = len(rows)
+        full = result["full_repo_tokens"] or 1
+        for s in STRATEGIES:
+            file_tok = sum(r[f"{s}_tokens"] for r in rows) / n
+            total = sum(r[f"{s}_total_tokens"] for r in rows) / n
+            payload = total - file_tok
+            extra = sum(r[f"{s}_extra_count"] for r in rows) / n
+            lines.append(
+                f"  {s}: file={file_tok:.0f} payload={payload:.0f} total={total:.0f} "
+                f"({total / full:.2f}x full-repo) extra_files={extra:.2f}"
+            )
     return "\n".join(lines)
 
 
@@ -190,10 +266,15 @@ def main(argv=None, run=None) -> int:
     ap.add_argument("--cli", default="code-review-graph")
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--fires-only", action="store_true", help="only defects classified FIRES in verdicts.json")
+    ap.add_argument("--detail-level", default=None, help="forwarded to impact before --files (optional)")
+    ap.add_argument("--max-results", type=int, default=None, help="forwarded to impact before --files (optional)")
     ap.add_argument("--out", help="write the JSON result here (no absolute paths are recorded)")
     a = ap.parse_args(argv)
     defects = load_defects(Path(a.defects), "FIRES" if a.fires_only else None)
-    result = measure(Path(a.repo), defects, a.cli, a.depth, run=run)
+    result = measure(
+        Path(a.repo), defects, a.cli, a.depth, run=run,
+        detail_level=a.detail_level, max_results=a.max_results,
+    )
     print(report(result))
     if a.out:
         Path(a.out).write_text(json.dumps(result, indent=2), encoding="utf-8")
