@@ -258,5 +258,97 @@ class TestContextRecall(unittest.TestCase):
             recall.graph_context("stub", REPO, ["app/pricing.py"], 2, run=lambda cmd: (1, "", "boom"))
 
 
+
+class TestContextRecallItem4Extensions(unittest.TestCase):
+    def test_rel_resolves_absolute_and_repo_relative_when_cwd_is_not_root(self):
+        root = REPO.resolve()
+        abs_fp = str(root / "app" / "orders.py")
+        self.assertEqual(recall._rel(root, abs_fp), "app/orders.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            # repo-relative paths must still resolve against the repo, not cwd
+            prev = Path.cwd()
+            try:
+                os.chdir(cwd)
+                self.assertEqual(recall._rel(root, "app/orders.py"), "app/orders.py")
+                self.assertIsNone(recall._rel(root, str(cwd / "nope.py")))
+            finally:
+                os.chdir(prev)
+
+    def test_cli_version_parses_text_and_falls_back_on_json_or_error(self):
+        self.assertEqual(
+            recall.cli_version("stub", run=lambda cmd: (0, "code-review-graph 2.3.8\n", "")),
+            "code-review-graph 2.3.8",
+        )
+        self.assertEqual(
+            recall.cli_version("stub", run=lambda cmd: (0, "{\"ok\": true}\n", "")),
+            "unknown",
+        )
+        self.assertEqual(
+            recall.cli_version("stub", run=lambda cmd: (1, "", "boom")),
+            "unknown",
+        )
+
+    def test_extra_files_and_payload_inclusive_totals(self):
+        defects = recall.load_defects(SUITE / "defects.json")
+        result = recall.measure(REPO, defects, cli="stub", run=_stub_cli)
+        self.assertEqual(result["cli_version"], "unknown")  # stub --version is JSON
+        row = {r["id"]: r for r in result["rows"]}["D05"]
+        self.assertEqual(row["graph+callers_files"], ["app/orders.py", "app/pricing.py"])
+        required = set(row["changed"]) | set(row["evidence"])
+        self.assertEqual(row["diff-only_extra_files"], [])
+        self.assertEqual(row["diff-only_extra_count"], 0)
+        self.assertEqual(row["diff-only_total_tokens"], row["diff-only_tokens"])
+        self.assertEqual(row["full-repo_total_tokens"], row["full-repo_tokens"])
+        self.assertEqual(row["graph_total_tokens"], row["graph_tokens"] + row["graph_payload_tokens"])
+        self.assertEqual(
+            row["graph+callers_total_tokens"],
+            row["graph+callers_tokens"] + row["graph_payload_tokens"] + row["callers_payload_tokens"],
+        )
+        self.assertEqual(sorted(row["graph_extra_files"]), sorted(set(row["graph_files"]) - required))
+        text = recall.report(result)
+        self.assertIn("cli=unknown", text)
+        self.assertIn("payload=", text)
+        self.assertIn("extra_files=", text)
+        self.assertIn("total=", text)
+
+    def test_impact_optional_flags_go_before_files_and_are_omitted_when_unset(self):
+        seen = []
+
+        def spy(cmd):
+            seen.append(cmd)
+            if cmd[1] == "--version":
+                return 0, "code-review-graph 2.4.0\n", ""
+            return _stub_cli(cmd)
+
+        defects = [d for d in recall.load_defects(SUITE / "defects.json") if d["id"] == "D05"]
+        recall.measure(REPO, defects, cli="stub", run=spy, depth=2)
+        impact = next(c for c in seen if c[1] == "impact")
+        self.assertLess(impact.index("--repo"), impact.index("--files"))
+        self.assertNotIn("--detail-level", impact)
+        self.assertNotIn("--max-results", impact)
+        self.assertEqual(impact[impact.index("--files") + 1:-2], ["app/pricing.py"])
+
+        seen.clear()
+        recall.measure(
+            REPO, defects, cli="stub", run=spy, depth=2,
+            detail_level="compact", max_results=25,
+        )
+        impact = next(c for c in seen if c[1] == "impact")
+        files_at = impact.index("--files")
+        self.assertLess(impact.index("--detail-level"), files_at)
+        self.assertEqual(impact[impact.index("--detail-level") + 1], "compact")
+        self.assertLess(impact.index("--max-results"), files_at)
+        self.assertEqual(impact[impact.index("--max-results") + 1], "25")
+        self.assertEqual(impact[files_at + 1:-2], ["app/pricing.py"])
+        result = recall.measure(
+            REPO, defects, cli="stub", run=spy, depth=2,
+            detail_level="compact", max_results=25,
+        )
+        self.assertEqual(result["detail_level"], "compact")
+        self.assertEqual(result["max_results"], 25)
+        self.assertEqual(result["cli_version"], "code-review-graph 2.4.0")
+
+
 if __name__ == "__main__":
     unittest.main()

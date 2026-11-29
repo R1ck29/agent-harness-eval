@@ -88,6 +88,17 @@ python -m pytest tests/test_crg_suite.py
 - `string_contracts.py` の無言の欠落バグ 2 件（古い Python で 1 規則が消える、パースできないファイルが偽陽性を生む）は修正済み。本スイートの版は修正後のもの
 - **4 ツール構成（code-review-graph・better-code-review-graph・Graphify・Serena の併用）は採用しない**: MCP の固定費が増えるだけで文脈は減らず、ソースを外部へ送りうる設定が 1 つ増える
 
+### 2026-11-30（項目 4 再計測: v2.3.8 と隔離 v2.4.0）
+
+フック経路の pinned CLI は **v2.3.8**、隔離した `uvx` 二次計測は **v2.4.0**。モデル呼び出しなし。採点規則は移植元と 0 件差で一致（保存済み盲検 36 + エージェント 18 + 参照 9 + 合成境界）。
+
+- **v2.3.8（depth=2、FIRES 9 件）**: 文脈再現率 diff-only 33% / graph 44% / graph+callers 78%。これは 2026-09-04 の記録と同じ（D06 が graph で MISS）。ペイロード込みの平均コストは graph が全読みの 0.87 倍、graph+callers は 1.69 倍。
+- **import 偏りの再確認**: 公開 4 リポジトリの本番コード（tests 以外）で `from pkg import module` は最大 0%。style-A 補正後（16 import 中 1 件 = 6.2%）の v2.3.8 では graph も graph+callers も 78% で、`callers_of` の上乗せは消える。ベンチの 43.8% という偏りは、見かけの上乗せを膨らませていた、という 2026-08-22 の結論は覆らない。
+- **v2.4.0（隔離・標準 depth=2）**: FIRES 9 件の graph は 78%（D05/D06/D09 が HIT）。`probe_importstyle` では `from pkg import module` の呼び出し元を `impact` が拾う（v2.3.8 では落ちる）。標準モードのペイロード込みコストは全読みの 1.61 倍。
+- **v2.4.0 `--detail-level compact`**: 再現率は標準と同じ 78% / 83%（FIRES 9 / 全 12）。graph のペイロード込みコストは全読みの **0.39 倍**。フックや MCP の版を 2.4.0 に揃える場合の候補。既定経路の変更は、この計測だけでは行わない。
+- **版のずれ**: フックは 2.3.8、Codex MCP の `uvx` は未固定で 2.4.0 になり得る。2.4.0 が 2.3.8 の DB を同じパスで読むとスキーマ 9→15 へ移行し、再 build しない限り再現率は 2.3.8 のまま。既定の `impact` 推奨はピンを揃えるまで保留。エージェント（LLM）による検出率の再測は保留。
+- 文字列契約プリパスを採用根拠には使わない。
+
 ## 移植しなかったもの
 
 - `bench/repo_annotated_backup/`（答えをコメントに書いていた旧ベンチ。移植元で破棄済み）
