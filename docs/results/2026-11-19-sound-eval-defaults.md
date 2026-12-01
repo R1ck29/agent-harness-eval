@@ -1,5 +1,7 @@
 # 評価の既定を健全にする変更（v0.10.0）の前後比較
 
+これは 2026-11-19 時点の歴史的な記録です。数値は当時のスナップショットであり、いまの main の再測定ではありません。
+
 2026-11-19 · ブランチ `feat/sound-eval-defaults`
 
 旧既定は `origin/main`（`c859326`、v0.8.0）、新既定はこのブランチです。
@@ -255,7 +257,7 @@ PY
 実行 A の前後で、本物の認証ファイルが壊れていないことも確かめます。`ls -l ~/.codex/auth.json`（値は見ない）の更新時刻が変わっていたら、
 Codex 自身が 1 回更新したということで、複製ではないので問題ありません。`codex login status` などで、ログインが有効なままかを見ます。
 
-**任意の確認（1 回。上の枠に含める）**: `~/.codex/AGENTS.md` が判定に入るかを確かめます。README の「判定役の認証をその場で使う」の限界を参照してください。
+**任意の確認（1 回。上の枠に含める）**: `~/.codex/AGENTS.md` が判定に入るかを確かめます。当時の README にあった「判定役の認証をその場で使う」の限界を参照してください（現行の説明は [リファレンス「認証」](../reference.html#auth)）。
 
 ```
 HOME=$(mktemp -d) codex exec --json --ephemeral -s read-only --skip-git-repo-check --ignore-user-config --ignore-rules --disable hooks \
