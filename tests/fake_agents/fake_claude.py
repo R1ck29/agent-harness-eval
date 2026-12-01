@@ -154,7 +154,41 @@ def improver():
     sys.exit(0)
 
 cfg = Path(os.environ["CLAUDE_CONFIG_DIR"])
-skills = sorted(p.name for p in (cfg / "skills").iterdir()) if (cfg / "skills").is_dir() else []
+
+
+def _skills(base):
+    return sorted(path.parent.name for path in base.glob("*/SKILL.md")) if base.is_dir() else []
+
+
+def _agents(base):
+    return sorted(path.stem for path in base.glob("*.md")) if base.is_dir() else []
+
+
+def _mcp_servers(path):
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return []
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return sorted(servers) if isinstance(servers, dict) else []
+
+
+try:
+    claude_config = json.loads((cfg / ".claude.json").read_text(encoding="utf-8"))
+except (OSError, ValueError, UnicodeDecodeError):
+    claude_config = {}
+projects = claude_config.get("projects") if isinstance(claude_config, dict) else {}
+project = projects.get(str(Path.cwd().resolve()), {}) if isinstance(projects, dict) else {}
+trusted = isinstance(project, dict) and project.get("hasTrustDialogAccepted") is True
+if (Path.cwd() / ".claude" / "settings.json").is_file() and not trusted:
+    print("Project directory has not been trusted", file=sys.stderr)
+skills = _skills(cfg / "skills") + _skills(Path.cwd() / ".claude" / "skills")
+if os.environ.get("FAKE_DROP_SKILLS"):
+    skills = []
+agents = _agents(cfg / "agents") + _agents(Path.cwd() / ".claude" / "agents")
+mcp_servers = _mcp_servers(cfg / ".claude.json") + _mcp_servers(Path.cwd() / ".mcp.json")
 claude_md = (cfg / "CLAUDE.md").read_text(encoding="utf-8") if (cfg / "CLAUDE.md").exists() else ""
 
 
@@ -235,7 +269,8 @@ if "--include-hook-events" in args and settings.exists() and "SessionStart" in s
     out({"type": "system", "subtype": "hook_response", "hook_id": "h1", "hook_name": "SessionStart:startup",
          "hook_event": "SessionStart", "output": "", "stdout": "", "stderr": "", "exit_code": 0, "outcome": "success"})
 out({"type": "system", "subtype": "init", "claude_code_version": "9.9.9", "model": "fake-model",
-     "skills": skills + ["bundled-skill"], "plugins": [], "mcp_servers": [], "agents": []})
+     "skills": skills + ["bundled-skill"], "plugins": [],
+     "mcp_servers": [{"name": name, "status": "ready"} for name in mcp_servers], "agents": agents})
 
 if "FAKE_TIMEOUT" in prompt:
     time.sleep(60)
@@ -247,6 +282,10 @@ if "FAKE_RATELIMIT" in prompt:
         result("API Error: 429 rate limited", cost=0.0, is_error=True, api_error_status=429)
         sys.exit(1)
     result("ok after retry")
+    sys.exit(0)
+
+if prompt == "Reply with exactly: OK":
+    result("OK", turns=1)
     sys.exit(0)
 
 if "17 × 23" in prompt:

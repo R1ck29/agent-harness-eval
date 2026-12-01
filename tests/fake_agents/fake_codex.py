@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -10,6 +11,38 @@ from pathlib import Path
 args = sys.argv[1:]
 if args == ["--version"]:
     print("codex-cli 9.9.9")
+    sys.exit(0)
+
+
+def _skills(base: Path) -> list[str]:
+    if os.environ.get("FAKE_DROP_SKILLS"):
+        return []
+    return sorted(path.parent.name for path in base.glob("*/SKILL.md")) if base.is_dir() else []
+
+
+def _mcp_names(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    return [quoted or plain for quoted, plain in re.findall(
+        r'^\s*\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))\]\s*$',
+        path.read_text(encoding="utf-8"), re.MULTILINE,
+    )]
+
+
+# 有効設定の観測用。実機の費用がかからない `debug prompt-input` と `mcp list --json` の最低限の形を返す。
+config_home = Path(os.environ.get("CODEX_HOME", "."))
+if args[:2] == ["debug", "prompt-input"]:
+    skills = _skills(Path(os.environ.get("HOME", ".")) / ".agents" / "skills")
+    instructions = (config_home / "AGENTS.md").read_text(encoding="utf-8") if (config_home / "AGENTS.md").is_file() else ""
+    prompt_items = [
+        {"type": "message", "content": [{"text": "<skills_instructions>\n" + "\n".join(
+            f"- {name}: テスト用 (file: skills/{name}/SKILL.md)" for name in skills) + "\n</skills_instructions>"}]},
+        {"type": "message", "content": [{"text": "# AGENTS.md instructions\n" + instructions}]},
+    ]
+    print(json.dumps(prompt_items, ensure_ascii=False))
+    sys.exit(0)
+if args[:3] == ["mcp", "list", "--json"]:
+    print(json.dumps([{"name": name, "enabled": True} for name in _mcp_names(config_home / "config.toml")]))
     sys.exit(0)
 assert args[:2] == ["exec", "--json"] and args[-1] == "-", args
 prompt = sys.stdin.read()

@@ -92,6 +92,7 @@ class TrialRecord:
     from_cache: bool = False
     trial_dir: str | None = None
     started_at: str | None = None
+    effective: dict[str, Any] | None = None  # 一時設定への配置と CLI で観測した読み込み結果
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

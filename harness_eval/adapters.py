@@ -77,6 +77,14 @@ def _status_type(status: Any) -> str | None:
     return None
 
 
+def _classify_api_error(status: Any, msg: str) -> str:
+    message_type = _classify_message(msg)
+    # 429 で通知されるプランの利用上限は、短時間のレート制限と扱いが異なる
+    if status == 429 and message_type == "usage_limit":
+        return message_type
+    return _status_type(status) or message_type
+
+
 # Claude Code のログで実測した、ツール結果が切り詰められたときの目印。ファイルの中身などに同じ文字列が
 # 含まれるだけで誤判定しないよう、出る位置まで見る:
 #   - 先頭（空白を除く）が <persisted-output>（大きな出力をファイルに逃がし、プレビューだけ渡したときの包み）
@@ -230,6 +238,8 @@ class ClaudeAdapter(_Adapter):
                     "loaded_skills": e.get("skills") or [],
                     "loaded_plugins": [p.get("name") for p in (e.get("plugins") or []) if isinstance(p, dict)],
                     "mcp_servers": [f"{m.get('name')}:{m.get('status')}" for m in (e.get("mcp_servers") or []) if isinstance(m, dict)],
+                    "mcp_server_names": [m["name"] for m in (e.get("mcp_servers") or [])
+                                         if isinstance(m, dict) and isinstance(m.get("name"), str)],
                     "loaded_agents": e.get("agents") or [],
                 })
             elif t == "system" and st == "hook_response":  # --include-hook-events（2.1.306 で実測）
@@ -302,10 +312,10 @@ class ClaudeAdapter(_Adapter):
                 r.cost_usd, r.cost_source = None, None
         elif st and st != "success":
             msg = "; ".join(map(str, result.get("errors") or [])) or str(st)
-            r.error_type, r.error_message = _status_type(status) or _classify_message(msg), msg[:500]
+            r.error_type, r.error_message = _classify_api_error(status, msg), msg[:500]
         elif result.get("is_error"):
             msg = str(result.get("result") or "is_error=true")
-            r.error_type, r.error_message = _status_type(status) or _classify_message(msg), msg[:500]
+            r.error_type, r.error_message = _classify_api_error(status, msg), msg[:500]
         return r
 
 
