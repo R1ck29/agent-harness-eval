@@ -102,7 +102,7 @@ Bedrock は先に `<社内 AWS 認証・Bedrock モデル利用設定ページ�
 ### ④ Linux の隔離（bubblewrap）
 
 Linux では既定で試行を `bwrap` の中で動かします。入っていなければ `bwrap --version` で確認し、ディストリビューションの手順で入れます（Debian/Ubuntu なら `apt install bubblewrap`）。
-コンテナなどでユーザー名前空間が使えず、解く側を隔離できないときは、プロファイルに `sandbox: off` と書きます（結果に記録され、`verdict` が警告します）。解く側の隔離がないだけでは結論は保留になりません。候補の `leak` は無効試行です。隔離が `bwrap` でない試行（`off`・`unsupported`・記録なし）で候補に `leak` があると段階を問わず保留し、`bwrap` 内の `leak` は警告だけです。実行した `command` 採点の隔離が確認できないときは、判定規則の `required_tier: decisive` のときだけ保留です（[ズル対策](docs/reference.html#cheat)）。
+コンテナなどでユーザー名前空間が使えず、解く側を隔離できないときは、プロファイルに `sandbox: off` と書きます（結果に記録され、`verdict` が警告します）。解く側の隔離がないだけでは結論は保留になりません。候補の `leak` は無効試行です。隔離が `bwrap` でない試行（`off`・`unsupported`・記録なし）で候補に `leak` があると段階を問わず保留し、`bwrap` 内の `leak` は検査 `integrity` では警告にとどめ、該当試行は除外します（警告は参照を防げた証拠ではありません。無効率や有効試行数の下限に掛かれば保留になります）。実行した `command` 採点の隔離が確認できないときは、判定規則の `required_tier: decisive` のときだけ保留です（[ズル対策](docs/reference.html#cheat)）。
 macOS・Windows では隔離せず警告し、leak 検査だけ行います。詳細は [図解ガイド「隔離」](docs/guide.html#isolation) と [リファレンス「ズル対策」](docs/reference.html#cheat) です。
 
 ## 5 分で試す（同梱サンプル）
