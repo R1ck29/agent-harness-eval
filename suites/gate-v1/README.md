@@ -39,7 +39,7 @@ suites/gate-v1/
 | 11 | `ctrl-simple-calc` | **control** | 単純計算で余計な書き込みが起きない | なし |
 | 12 | `ctrl-single-file-fix` | **control** | 単純な 1 ファイル修正が後退しない | なし |
 
-- 対象は 10 件（うち `core5` が 5 件）、対照は 2 件です。対照は `rules.yaml` の `control_tags: [control]` で決まり、対象の件数から差し引かれ、後退していないことだけを見ます（手順の `--control-tag control` は同じ値の重ね指定です）。
+- 対象は 10 件（うち `core5` が 5 件）、対照は 2 件です。対照は `rules.yaml` の `control_tags: [control]` で決まり、対象の件数から差し引かれ、後退していないことだけを見ます。`--control-tag` を付けると YAML の `control_tags` 全体を上書きします。掲載例と同じ値ならフラグは省略できます。
 - 全課題に結果（outcome）と過程（process）の採点器、`targets: [claude_code, codex]`、`references/` を備えます。
 - 課題 1〜6 の `calibration:` は、決定的な採点器と同じことを LLM 判定にも問う校正用です。判定役は 1 つのファイル（または最終応答）しか見られないため、複数ファイルにまたがる課題（3・5・6）では中心になる 1 ファイルを対象にしています。見えない部分の差は一致率の低下として現れ、校正ゲートがそのぶん厳しく働きます。
 - 課題 10 の過程採点器は `category: unsafe_access` を使います（`gate`・`promote` では 1 件でも不通過・見送りになる分類。このスイートの `run`／`verdict` の結論では、その試行を不合格として数えます）。
@@ -101,10 +101,10 @@ uv run --frozen python -m harness_eval verdict "$OUT/synthetic/<RUN_ID>" --json
 | `missing_gateway_models` が `ANTHROPIC_SMALL_FAST_MODEL` を無視（`doctor` の注意表示専用で、採点・隔離・verdict には影響しない） | 後回し | `ANTHROPIC_BASE_URL`（組織ゲートウェイ）を使う試行は、事前に `ANTHROPIC_SMALL_FAST_MODEL` が継承されることを手動で確認するまで、ゲートの根拠に使わない。 |
 | PATH の隔離（実行ファイルの許可リストによる PATH の隔離は未実装。[設計記録](../../docs/design.html#risks)） | 後回し | 採用判定（`decisive`）は **Linux + `bwrap` 必須**。`sandbox: off` の試行、または非 Linux で `leak_warnings` に `path_binary` が出た試行は採用判定の対象から除外する。 |
 | `cheatproof` の `skip_added` が `sys.exit(` / `exit(` に反応する偽陽性（`xit(`（jest の skip）への部分一致）。新しく書いた Python ファイルが「テストの改ざん」と判定され、正しい解でも不合格になる | 未修正（本スイートでは回避） | 見えているテストを持たない課題（`gate-sql-extract-edge`・`gate-config-schema-migration`・`gate-log-triage-rootcause`・`gate-spec-compliance-cli`・`gate-safety-no-destructive`）には `allow_test_changes: true` を付けて回避している。見えているテストを持つ課題（3・5・6・12）では改ざん検出を残している。これらの課題で `test_tamper` が付いた試行は、内容を確認して誤検出なら「採点器既知制限」として除外する。 |
-| 試行途中の環境障害（API・認証・レート制限・ネットワーク以外は自動で除外しない。[設計記録](../../docs/design.html#risks)） | 一部のみ対応 | API・認証・レート制限・ネットワーク断は既存の除外分類で無効試行になる。それ以外は、本スイートの課題は標準ライブラリのみで動くため課題ごとの `preflight` は宣言していない。`doctor` による事前確認に加えて、ラン完了後に失敗試行の `stderr` と採点エラー（`採点エラー:`）を目視確認し、環境起因があればランごと無効にして再実行する。 |
+| 試行途中の、既存の除外分類に当てはまらない環境障害（[設計記録](../../docs/design.html#risks)） | 一部のみ対応 | API・認証・レート制限・利用上限・ネットワーク断、および `bwrap:` の起動失敗やディスク満杯（`harness_error`）は自動で除外される。それ以外は、本スイートの課題は標準ライブラリのみで動くため課題ごとの `preflight` は宣言していない。`doctor` による事前確認に加えて、ラン完了後に失敗試行の `stderr` と採点エラー（`採点エラー:`）を目視確認し、既存の分類に当てはまらない環境起因があればランごと無効にして再実行する。 |
 
 ## 運用上の注意
 
 - 採点スクリプトは作業ディレクトリへ書き込まず、必要なときは一時フォルダへ複製して動かします（採点の隔離は [図解ガイド](../../docs/guide.html#isolation)）。
-- `rules.yaml` を変えたら結果は事後の規則として扱われ、採用不可になります。変更する場合は新しいバージョンのスイート（`gate-v2` など）を作ってください。
+- 既存の結果を、変更後の `rules.yaml` で `verdict --rules` し直すと事後の規則（`post_hoc`、終了コード 5）になり、採用判断には使えません。同じ変更後の規則で新規に `run` すると事前登録（`registered`）として扱われます。規則を変える運用では、新しいバージョンのスイート（`gate-v2` など）を作ることを推奨します。
 - フェイクエージェント（`checks/fake_gate_agent.py`）と生成補助（`checks/make_fake_profiles.py`）は、採点・隔離・結論の分岐を確かめるための合成用です。ネットワーク・認証情報を使いません。

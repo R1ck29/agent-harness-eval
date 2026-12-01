@@ -56,7 +56,7 @@ python3 -m harness_eval validate --tasks suites/code-review-graph/tasks --profil
 python3 -m pytest tests/test_crg_suite.py
 ```
 
-`run_context_recall.py` は、文脈再現率とツール出力ペイロードのトークン数を決定的に測ります。実行には `code-review-graph` CLI が必要で、
+`run_context_recall.py` は、文脈再現率とツール出力ペイロードのトークン数（文字数ベースの概算）を決定的に測ります。現行の出力には CLI の版、誤検出、ツール出力を含めた合計と全読みとの比較もあります。実行には `code-review-graph` CLI が必要で、
 対象を git リポジトリにしてグラフを build しておく必要があります。CLI の呼び出しは `run_cli()` に分けてあり、テストではスタブに差し替えます。
 
 ## 計測の履歴（移植元 `b8372b2` の要約）

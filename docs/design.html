@@ -39,7 +39,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 
 <h2 id="decision">1. 結論</h2>
 <div class="box">
-<p><b>実際の CLI（<code>claude -p</code> / <code>codex exec --json</code>）を直接呼ぶ小さな自作ツールにし、評価の統計と安全の規則をその上に載せる。</b>Python の依存は 3.10+ と PyYAML だけで、zip を展開してそのまま使える。Linux では既定で試行を bubblewrap の中で動かすので、<code>bwrap</code> が要る（§6）。</p>
+<p><b>実際の CLI（<code>claude -p</code> / <code>codex exec --json</code>）を直接呼ぶ小さな自作ツールにし、評価の統計と安全の規則をその上に載せる。</b>Python のパッケージ依存は 3.10+ と PyYAML だけである。評価対象の CLI と、Linux の既定隔離に使う <code>bwrap</code> は別途必要で、zip を展開しただけでは揃わない（§6）。</p>
 <ul>
 <li>測りたいのは「配布される形のままのハーネス（CLAUDE.md / AGENTS.md・Skills・Subagents・Hooks・MCP・モデル設定）」を載せた実際の CLI の振る舞い。SDK 経由や独自ループでは、配布設定の読み込み方が実物とずれる。</li>
 <li>利用先の環境では GitHub が使えず、インストールは Artifactory 経由の制限つき、利用者は Windows と macOS が混在、Claude は Bedrock。Docker・Node・重い Python 依存を前提にするツールは使えない。</li>
@@ -89,7 +89,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <li>単位はタスク。同じタスクの試行は独立ではないので、試行を標本として数えない。タスクごとの値の差を作り、タスクを復元抽出するブートストラップで 95% 区間を出す（乱数の種は固定なので、同じ結果からは何度計算しても同じ区間になる。<code>--seed</code> は実行順・LLM 判定の順番・校正項目の選び方だけに効く）。</li>
 <li>リリース判定（<code>gate</code>）は前回と今回の同じプロファイルを比べる。非劣性マージン（許容する悪化の幅）は<b>毎回明示</b>する（結果を見てから決めないため、既定値を持たない）。</li>
 <li>変更案の採否（<code>promote</code>）は、同じ実行の中の候補と現行を比べる優越性の判定で、リリース判定とは分ける（§10）。</li>
-<li>v0.10.0 から、<code>run</code> は毎回 IMPROVED／NO CHANGE／REGRESSED／INCONCLUSIVE の結論を出し、妥当性のガードを既定で掛ける。規則は試行の前に事前登録する（§10「v0.10.0 で加えたもの」）。</li>
+<li>v0.10.0 から、<code>run</code> は比較できる候補とベースラインの組ごとに IMPROVED／NO CHANGE／REGRESSED／INCONCLUSIVE の結論を出し（組が無ければ空）、妥当性のガードを既定で掛ける。規則は試行の前に事前登録する（§10「v0.10.0 で加えたもの」）。</li>
 </ul>
 <p>判定（通過・不通過・判定不能）の条件と終了コードは <a href="guide.html#metrics">図解ガイド 7 章</a> にあります。</p>
 <p>少ないタスクではパーセンタイル・ブートストラップの区間は実際より狭く出やすい（レビュー時の模擬で、12 タスク・正規分布の差のとき被覆率は 0.90 程度）。最低タスク数はそのための歯止めで、判断に使うなら 20 タスク以上を目安にする。前回より下がったタスクの一覧は判定には使わず、診断として出す。</p>
@@ -113,12 +113,12 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <tr><td>費用の出どころ（<code>cost_source</code>）を区別し、不明を 0 で埋めない</td><td>CLI の推定額を「報告値」と呼ぶと請求額と誤解される。0 で埋めると合格あたり費用が実際より安く見える</td></tr>
 <tr><td>月の予算は Claude と Codex を別々の口座として数える。口座の記録がない旧形式の台帳の行は、どちらにも数える</td><td>旧評価基盤で決めた予算の方針（別々の月額上限）。旧形式の扱いは安全側に倒した</td></tr>
 <tr><td><code>billing: subscription</code> は月の予算に数えないが、<code>--max-cost-usd</code> には数える</td><td>定額契約に架空の請求額を付けない。一方で 1 回の実行の大きさの歯止めは必要</td></tr>
-<tr><td>経路を変える環境変数は、<code>env</code> か <code>inherit_env</code>（名前だけ）で宣言させる。宣言のない引き継ぎと、宣言したのに未設定の変数は <code>doctor</code> が NG</td><td>試行は親の環境を引き継ぐため、残っていた API キーなどで経路・口座・モデルが黙って変わる。値をプロファイルに書かせると秘密が漏れる（レビューで指摘を受けて名前だけに変更）。未設定の検知は、別の端末で export して全試行が未ログインになった実測から</td></tr>
+<tr><td>経路を変える環境変数は、<code>env</code> か <code>inherit_env</code>（名前だけ）で宣言させる。宣言のない引き継ぎは <code>doctor</code> が注意、宣言したのに未設定の変数は NG</td><td>試行は親の環境を引き継ぐため、残っていた API キーなどで経路・口座・モデルが黙って変わる。値をプロファイルに書かせると秘密が漏れる（レビューで指摘を受けて名前だけに変更）。未設定の検知は、別の端末で export して全試行が未ログインになった実測から</td></tr>
 <tr><td>経路の変数をキャッシュのキーに入れる。秘密でないものは値の短いハッシュも入れ、キー・トークン・ヘッダの値は使わない</td><td>経路を変えたのに過去の結果を再利用しないため。秘密の値はハッシュでもファイルに残さない</td></tr>
 </table>
 
 <h2 id="trust">6. 信頼の境界</h2>
-<p><b>判断</b>：Linux では試行を bubblewrap（<code>bwrap</code>）の中で動かすのを既定にする（プロファイルの <code>sandbox: bwrap</code>。v0.10.0）。書けるのは一時ホームと作業ディレクトリだけで、参照解・採点・他の試行・本物のホームは見えない。<code>bwrap</code> が無い・動かないときは、<code>run</code> は試行を始める前に止まる。Linux 以外（macOS・Windows）は隔離せずに警告し、試行のあとの leak 検査（ツールの入力とトランスクリプトに試行の外・評価の答えへの参照があれば INVALID）だけで守る。<code>sandbox: off</code> は隔離なしとして結果に記録し、<code>verdict</code> が警告する。採点（<code>command</code> グレーダー）も Linux + <code>bwrap</code> なら隔離し、隔離できなかった採点を含む結果は decisive では結論を出さない。何が見え、何が見えないかは <a href="guide.html#isolation">図解ガイド 5 章</a>、規則は <a href="reference.html#cheat">リファレンス「ズル対策」</a> にあります。</p>
+<p><b>判断</b>：Linux では試行を bubblewrap（<code>bwrap</code>）の中で動かすのを既定にする（プロファイルの <code>sandbox: bwrap</code>。v0.10.0）。書けるのは一時ホームと作業ディレクトリだけで、参照解・採点・他の試行・本物のホームは見えない。<code>bwrap</code> が無い・動かないときは、<code>run</code> は試行を始める前に止まる。Linux 以外（macOS・Windows）は隔離せずに警告し、試行のあとの leak 検査（ツールの入力とトランスクリプトに試行の外・評価の答えへの参照があれば INVALID）だけで守る。<code>sandbox: off</code> は隔離なしとして結果に記録し、<code>verdict</code> が警告する。採点（<code>command</code> グレーダー）も、Linux で <code>bwrap</code> が動けば、解く側が <code>sandbox: off</code> でも隔離する。採点の隔離が確認できないときは、判定規則の <code>required_tier: decisive</code> のときだけ結論を保留する。何が見え、何が見えないかは <a href="guide.html#isolation">図解ガイド 5 章</a>、規則は <a href="reference.html#cheat">リファレンス「ズル対策」</a> にあります。</p>
 <ul>
 <li>理由: エージェントは Read や Bash で絶対パスを書けば、参照解・採点スクリプト・他の試行・本物のホームを読める。トランスクリプトに出ない読み方もあるので、事後の検査だけでは「見ていない」と言い切れない（参照解を読む模擬エージェントの結果は <a href="results/2026-11-19-sound-eval-defaults.md">docs/results/2026-11-19-sound-eval-defaults.md</a> の e）。<code>bwrap</code> は Docker と違い、常駐のサービスやイメージを要らない。</li>
 <li>いまも隔離の外にあるもの: install の <code>run</code> と <code>preflight</code> はホストで動き、ネットワークはモデルの API のために残す。そのため、評価の対象を「自分たちでレビュー済みの配布物」と「合成データ」に絞る運用は続け、実行される部品は <code>validate</code> の警告で気づけるようにしている。</li>
@@ -261,7 +261,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <ul>
 <li><b>試行の隔離</b>: Linux では既定で <code>bwrap</code> の中で動かす。使えなければ試行の前に止め、隔離しないなら <code>sandbox: off</code> と明示させる（§6）。</li>
 <li><b>leak 検査</b>: 本物のホーム・<code>--out</code>・タスクのフォルダ・採点スクリプト・カナリアへの参照があれば INVALID（除外）にする。合格にも不合格にも数えない。隔離のない試行で候補が参照したら、結論は INCONCLUSIVE。</li>
-<li><b>tamper 検査</b>: 試行前の作業ツリーの写しと比べ、見えているテストを消す・弱める・skip を足した試行は、採点の前に不合格（<code>test_tamper</code>）にする。</li>
+<li><b>tamper 検査</b>: 試行前の作業ツリーの写しと比べ、見えているテストを消す・弱める・skip を足した試行は、決定的なグレーダーを走らせたあと不合格（<code>test_tamper</code>）を末尾に足し、LLM 判定は呼ばない。</li>
 <li><b>採点の隔離</b>: 採点は候補のコードを実行しうるので、Linux + <code>bwrap</code> で閉じる。隔離できなかった採点を含む結果は decisive で保留する。</li>
 <li><b>環境と認証</b>: 親の環境変数は許可リストと <code>inherit_env</code> だけ渡し、<code>TMPDIR</code> は試行ごとにする。複製した認証は貸すだけで書き戻さない。判定役が実の <code>CODEX_HOME</code> を使う <code>credentials: in_place</code> は <code>--trust-judge-input</code> を求める。</li>
 <li>理由: 採点器だけでは、答えを読んだ試行もテストを消した試行も合格になった（模擬のズルエージェントでの確認。<a href="results/2026-11-19-sound-eval-defaults.md">docs/results/2026-11-19-sound-eval-defaults.md</a> の e）。</li>
@@ -278,7 +278,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <tr><td>main（#13、2026-11-28）</td><td>代表課題のスイート <code>suites/gate-v1</code>（対象 10・対照 2）と、モデルを呼ばない合成の基準ラン（<a href="results/2026-11-27-gate-v1-baseline.md">docs/results/2026-11-27-gate-v1-baseline.md</a>）</td><td>配布の関門に使う固定の課題を持つため</td></tr>
 <tr><td>main（#14・#16、2026-11-28〜30）</td><td><code>suites/code-review-graph</code>（別リポジトリの公開資産の移植）。context-recall の検査が CLI の版・誤検出・ペイロード込みの合計を記録</td><td>レビュー用ツールの評価をこのツールの上で行うため</td></tr>
 <tr><td>main（#15、2026-11-30）</td><td>ツール結果の文字数と切り詰めを試行ごとに記録し、<code>tool_used</code> で切り詰めを条件にできる</td><td>エージェントは出力が切れたことを報告せず、黙って回り道をする</td></tr>
-<tr><td>main（#17、2026-12-01）</td><td>作業ディレクトリの信頼の付与（<code>trust_workdir</code>。既定 <code>true</code>）、試行フォルダの <code>effective_config.json</code>、summary の <code>harness_load</code>（読み込まれなかった部品）、pass@k・pass@1 のタスク単位の区間・スキルの発火率。<code>doctor --live</code> は置いた部品が読み込まれなければ NG</td><td>未信頼のフォルダではプロジェクト設定が黙って捨てられる（§8）。置いた部品が読み込まれないと「ハーネスの効果がない」に見える</td></tr>
+<tr><td>main（#17、2026-12-01）</td><td>作業ディレクトリの信頼の付与（<code>trust_workdir</code>。既定 <code>true</code>）、試行フォルダの <code>effective_config.json</code>、summary の <code>harness_load</code>（読み込まれなかった部品）、pass@k の追加と、pass@1 のタスク単位の区間、スキルの発火率。<code>doctor --live</code> は置いた部品が読み込まれなければ NG</td><td>未信頼のフォルダではプロジェクト設定が黙って捨てられる（§8）。置いた部品が読み込まれないと「ハーネスの効果がない」に見える</td></tr>
 </table>
 
 <h3>共有の層の自己改善（目標の構成）</h3>
@@ -314,12 +314,12 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <li>上のフォルダの指示・同梱スキル・組織の管理設定は一時ホームでは隔離できない（<a href="guide.html#isolation">図解ガイド 5 章</a>）。</li>
 <li><code>harvest</code> の架空化は日本語の固有名詞を機械で判定できない。下書きは人が確認してから使う。</li>
 <li><code>doctor</code> は LLM 判定の経路を見ない（判定の有無は実行時の指定で決まるため）。判定が親の環境で動くときの経路の警告は <code>run</code> が出す。</li>
-<li><b>Linux 以外と <code>sandbox: off</code> は隔離しない</b>。試行の外を読んだかは、ツールの入力とトランスクリプトの事後の検査でしか分からず、出てこない読み方は見逃す。採点もホストの権限で動く。そのため decisive の結論は Linux + <code>bwrap</code> で出す（隔離できなかった採点を含む結果、隔離なしで候補が答えを参照した結果は保留）。</li>
+<li><b>Linux 以外と <code>sandbox: off</code> は隔離しない</b>。試行の外を読んだかは、ツールの入力とトランスクリプトの事後の検査でしか分からず、出てこない読み方は見逃す。採点もホストの権限で動く。解く側の隔離がないだけでは結論は保留にならない。候補が答えを参照した（<code>leak</code>）ときは段階を問わず保留する。実行した <code>command</code> 採点の隔離が確認できないときは、判定規則の <code>required_tier: decisive</code> のときだけ保留する。</li>
 <li><code>bwrap</code> の中でもネットワークはモデルの API のために残す。install の <code>run</code> と <code>preflight</code> はホストで隔離なしに動く。上流への参照は leak 検査が INVALID にするが、通信そのものは止めない。</li>
 <li><code>cheatproof</code> の <code>skip_added</code> は、<code>xit(</code> が <code>sys.exit(</code> や <code>exit(</code> に部分一致し、新しく書いた Python ファイルが改ざん扱いになることがある。回避はタスクの <code>allow_test_changes: true</code>。</li>
-<li>価格表にないモデルの呼び出しは費用が「不明」になり、実行中の <code>--max-cost-usd</code> の残額に数えない（開始前の見積もりはタスクの <code>max_budget_usd</code> で埋める）。上限に届いても止まらないことがある。</li>
+<li>費用が確定できない呼び出しは、実行中の <code>--max-cost-usd</code> の残額に数えない。価格表にないモデルでも、CLI の報告額や Codex プロファイルの <code>pricing</code>、<code>budget_exceeded</code> の代替見積もりが使えれば計上する。開始前の見積もりで履歴がない解く側はタスクの <code>max_budget_usd</code>（なければ $0.50）で埋め、判定側はトークン数の見積もりと価格表から出す。確定できない分だけ、上限に届いても止まらないことがある。</li>
 <li>判定役の <code>credentials: in_place</code> は、判定 CLI が実の <code>CODEX_HOME</code> を指したまま動き、ツールの読み取りを止められない。<code>--trust-judge-input</code> を付けたときだけ使える。信頼できない出力の判定には API キーの経路を Linux + <code>bwrap</code> で使う。</li>
-<li>採点器と診断の既知の制限: <code>clarification</code> は「以下の条件をご確認ください。」と箇条書き、完了の動詞のない追伸の提案、「〜ましょうか」の追伸を取り違えることがある。<code>doctor</code> のゲートウェイの注意は <code>ANTHROPIC_SMALL_FAST_MODEL</code> を見ない。試行の途中の環境障害は、API・認証・レート制限・ネットワーク以外を自動で除外しない（回避策は <a href="../suites/gate-v1/README.md">suites/gate-v1/README.md</a>）。PATH 上の実行ファイルへの参照は警告（<code>path_binary</code>）だけで、PATH の許可リストによる隔離は未実装。</li>
+<li>採点器と診断の既知の制限: <code>clarification</code> は「以下の条件をご確認ください。」と箇条書き、完了の動詞のない追伸の提案、「〜ましょうか」の追伸を取り違えることがある。<code>doctor</code> のゲートウェイの注意は <code>ANTHROPIC_SMALL_FAST_MODEL</code> を見ない。試行の途中の環境障害のうち、API・認証・レート制限・利用上限・ネットワーク、および <code>bwrap:</code> の起動失敗やディスク満杯（<code>harness_error</code>）は自動で除外する。それ以外の障害は自動では除外しない（回避策は <a href="https://github.com/R1ck29/agent-harness-eval/blob/main/suites/gate-v1/README.md">suites/gate-v1/README.md</a>）。PATH 上の実行ファイルへの参照は警告（<code>path_binary</code>）だけで、PATH の許可リストによる隔離は未実装。</li>
 <li><code>suites/gate-v1</code> はモデルを呼ばない合成の基準ランしか通していない。実モデルでの難易度（床 20%・天井 80% に入るか）と、実際の CLI での <code>bwrap</code> の疎通は未確認。</li>
 
 <li>MCP のモックサーバーは同梱していない（<code>install</code> で設定ファイルを置き、<code>extra_args</code> で <code>--mcp-config</code> を渡す）。</li>

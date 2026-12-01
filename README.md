@@ -16,7 +16,7 @@ Claude Code と Codex の「ハーネス」（CLAUDE.md / AGENTS.md・Skills・S
 - 各試行は一時ホームで動き、普段の `~/.claude` / `~/.codex` には触らない。Linux では bubblewrap で試行の外（参照解・採点・他の試行・本物のホーム）を見せず、
   答えを見た形跡のある試行は無効、見えているテストを壊した試行は不合格にする（[隔離](docs/guide.html#isolation)・[ズル対策](docs/reference.html#cheat)）
 - 採点はコード判定が基本（独自スクリプトも可）。LLM 判定は補助
-- Python の依存は 3.10+ と PyYAML だけ。Linux では bubblewrap（`bwrap`）も必要。各 CLI（`claude -p` / `codex exec --json`）を直接呼ぶ
+- 実行には Python 3.10+、Python パッケージ依存は `PyYAML>=6.0`、評価対象の CLI（`claude -p` / `codex exec --json`）、Linux の既定隔離には bubblewrap（`bwrap`）が要る。zip を展開しただけでは、CLI と（Linux では）`bwrap` は入らない
 
 用語の意味と全体の関係は [図解ガイド「全体像」](docs/guide.html#overview) を参照してください。パッケージ版は 0.10.3（v0.10.3 タグ以降の main を含む）。
 
@@ -103,7 +103,7 @@ Bedrock は先に `<社内 AWS 認証・Bedrock モデル利用設定ページ�
 ### ④ Linux の隔離（bubblewrap）
 
 Linux では既定で試行を `bwrap` の中で動かします。入っていなければ `bwrap --version` で確認し、ディストリビューションの手順で入れます（Debian/Ubuntu なら `apt install bubblewrap`）。
-コンテナなどでユーザー名前空間が使えず隔離できないときは、プロファイルに `sandbox: off` と書きます（結果に記録され、`verdict` が警告します。決定的な結論は出ません）。
+コンテナなどでユーザー名前空間が使えず、解く側を隔離できないときは、プロファイルに `sandbox: off` と書きます（結果に記録され、`verdict` が警告します）。解く側の隔離がないだけでは結論は保留になりません。候補が答えを参照した（`leak`）ときは段階を問わず保留、実行した `command` 採点の隔離が確認できないときは判定規則の `required_tier: decisive` のときだけ保留です（[ズル対策](docs/reference.html#cheat)）。
 macOS・Windows では隔離せず警告し、leak 検査だけ行います。詳細は [図解ガイド「隔離」](docs/guide.html#isolation) と [リファレンス「ズル対策」](docs/reference.html#cheat) です。
 
 ## 5 分で試す（同梱サンプル）
@@ -184,7 +184,7 @@ python -m harness_eval run --tasks examples/tasks --profiles "examples/profiles/
 ```
 
 終了コード 0 と `レポート:` の出力を確認します。レポートの「有効/全」・除外された試行・予算停止を確認してからスコアを読みます。
-`注意: … 置いた部品が読み込まれていません` が出たら、試行フォルダの `effective_config.json` を見てください（[隔離](docs/guide.html#isolation)）。
+`注意: … 置いた部品が読み込まれていません` が出たら、`summary.json` の `harness_load` と `trials.jsonl` の `effective` を見てください。`effective_config.json` は試行の起動まで進んだときだけ試行フォルダに残り、キャッシュ命中や準備の失敗では作られないことがあります（[隔離](docs/guide.html#isolation)）。
 出力の先頭の `結論` は、このスモーク（3 タスク・1 試行）では `INCONCLUSIVE` になります。
 比べたタスクが 5 件未満で、1 タスクあたりの試行も 2 回未満だからです。スモークは動作と傾向の確認用です。
 
@@ -194,13 +194,15 @@ python -m harness_eval run --tasks examples/tasks --profiles "examples/profiles/
 同梱サンプルのハーネスを評価するときだけ `--include-sample-harness` を足すと従来の 6 タスクになります。
 `--max-cost-usd` は**この run が追跡できる費用だけ**の上限で、先の doctor・スモークの費用は含みません。判定の費用は含みます。
 実行前の見積もりが上限を超えると、何も実行せずに止まります（終了コード 2）。
-④ と同じ `--cache-dir`（既定 `.harness-eval-cache`）で履歴がなければ、解く側はタスクの `max_budget_usd` で多めに見積もられ、同梱サンプルでは約 $12.5 になるため、`--max-cost-usd 5` では始まりません。
-先に同じオプションで `plan` を実行し、見積もりを見て上限を決めてください。
-プロバイダー側の厳密な支出制限ではなく、並列実行では超過し得ます。
+履歴がないときの解く側の見積もりはタスクの `max_budget_usd`（未設定なら $0.50）です。判定側はトークン数の見積もりと価格表から出します。
+空のキャッシュで同梱サンプルを 3 試行すると、解く側約 $12.00 + 判定（dev）約 $0.48 で合計約 $12.48 となり、`--max-cost-usd 5` では始まりません。
+先に同じオプションで `plan` を実行し、見積もりを見て上限を決めてください。プロバイダー側の厳密な支出制限ではなく、並列実行では超過し得ます。
 詳細は [費用](docs/guide.html#cost) と [リファレンス](docs/reference.html#commands) です。
 
 ```bash
-python -m harness_eval run --tasks examples/tasks --profiles "examples/profiles/claude-*.yaml" --trials 3 --baseline claude-baseline --max-cost-usd 5 --out "$OUT"
+COMMON='--tasks examples/tasks --profiles examples/profiles/claude-*.yaml --trials 3 --baseline claude-baseline --out "$OUT"'
+python -m harness_eval plan $COMMON          # 履歴がなければ約 $12.48。この数字を見て上限を決める
+python -m harness_eval run $COMMON --max-cost-usd 15
 ```
 
 ④ と同じく、終了コード 0・`レポート:` と、有効な試行の件数を確認します。
@@ -254,7 +256,7 @@ dry-run は `（--dry-run: 書き換え・書き出しはしていません。�
 
 ## 評価の結論と判定役
 
-`run` は最後に、候補がベースラインより良くなったかを `IMPROVED`／`NO CHANGE`／`REGRESSED`／`INCONCLUSIVE` の 1 つで出します。
+`run` は、比較できる候補とベースラインの組ごとに、候補が良くなったかを `IMPROVED`／`NO CHANGE`／`REGRESSED`／`INCONCLUSIVE` の 1 つで出します（候補が複数なら組の数だけ出ます。ベースラインを一意に決められなければ結論は空です）。
 `run` の終了コードは結論によらず 0 です。結論で止めるのは `verdict` です。
 
 結論の決まり方・妥当性チェック・リリース判定（`gate`）は [図解ガイド「指標とリリース判定」](docs/guide.html#metrics)、判定規則の書き方は [リファレンス「判定規則」](docs/reference.html#rules) を参照してください。
