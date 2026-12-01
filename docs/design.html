@@ -39,7 +39,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 
 <h2 id="decision">1. 結論</h2>
 <div class="box">
-<p><b>実際の CLI（<code>claude -p</code> / <code>codex exec --json</code>）を直接呼ぶ小さな自作ツールにし、評価の統計と安全の規則をその上に載せる。</b>Python のパッケージ依存は 3.10+ と PyYAML だけである。評価対象の CLI と、Linux の既定隔離に使う <code>bwrap</code> は別途必要で、zip を展開しただけでは揃わない（§6）。</p>
+<p><b>実際の CLI（<code>claude -p</code> / <code>codex exec --json</code>）を直接呼ぶ小さな自作ツールにし、評価の統計と安全の規則をその上に載せる。</b>実行には Python 3.10+ が要る。Python パッケージ依存は <code>PyYAML&gt;=6.0</code> だけである。評価対象の CLI と、Linux の既定隔離に使う <code>bwrap</code> は別途必要で、zip を展開しただけでは揃わない（§6）。</p>
 <ul>
 <li>測りたいのは「配布される形のままのハーネス（CLAUDE.md / AGENTS.md・Skills・Subagents・Hooks・MCP・モデル設定）」を載せた実際の CLI の振る舞い。SDK 経由や独自ループでは、配布設定の読み込み方が実物とずれる。</li>
 <li>利用先の環境では GitHub が使えず、インストールは Artifactory 経由の制限つき、利用者は Windows と macOS が混在、Claude は Bedrock。Docker・Node・重い Python 依存を前提にするツールは使えない。</li>
@@ -52,7 +52,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <table>
 <tr><th>系統</th><th>時期</th><th>持っていたもの</th><th>この版での扱い</th></tr>
 <tr><td>旧評価基盤（BenchFlow 案）</td><td>2026-08-15</td><td>BenchFlow 0.6.7 を実行エンジンにする計画、Decimal の予算計算、信頼レベル T0〜T3、Apple Container / AgentCore の診断、統計（paired・非劣性・3 値判定）と反証テストの設計</td><td>実行エンジンと sandbox の診断は廃止。評価方法を下の 1〜7 として移植</td></tr>
-<tr><td>v0.1.0 → v0.3.0</td><td>2026-10-21〜22</td><td>CLI 直呼びの実行・採点・レポート・キャッシュ・ゲート・較正、hooks、費用台帳、<code>harvest</code>。実機の Claude Code で端から端まで確認</td><td>土台としてそのまま採用</td></tr>
+<tr><td>v0.1.0 → v0.3.0</td><td>2026-10-21〜22</td><td>CLI 直呼びの実行・採点・レポート・キャッシュ・ゲート・校正、hooks、費用台帳、<code>harvest</code>。実機の Claude Code で端から端まで確認</td><td>土台としてそのまま採用</td></tr>
 </table>
 <table>
 <tr><th>#</th><th>v0.4.0 で加えたもの</th><th>出どころ</th><th>理由</th></tr>
@@ -245,14 +245,14 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 </ul>
 
 <h3>v0.10.0 で加えたもの（評価の既定）</h3>
-<p>何も指定せずに <code>run</code> しても、結論の根拠が崩れていれば「判定できない」と言い、安い判定で採用が決まらない形を既定にした（2026-11-19）。</p>
+<p>何も指定せずに <code>run</code> しても、比較できる候補とベースラインの組ごとに結論を出し（組が無ければ空）、根拠が崩れていれば「判定できない」と言い、安い判定で採用が決まらない形を既定にした（2026-11-19）。</p>
 <ul>
 <li><b>結論を 1 つ出す</b>: IMPROVED／NO CHANGE／REGRESSED／INCONCLUSIVE と理由を、CLI の先頭・report.html の冒頭・summary.json の <code>verdicts</code> に出す。区間はタスクでクラスタした 2 段ブートストラップ（タスク間と試行間の両方のばらつきを含む）。区間が 0 をまたいでも、±<code>min_effect</code> の内側なら NO CHANGE、外なら検出力不足として INCONCLUSIVE にする（「差がない」と「分からない」を分けるため）。</li>
 <li><b>妥当性のガードを既定で有効にする</b>: ベースラインの合格率が 20%〜80% の外、エラーで無効な試行が 20% 超（旧版が <code>agent_error</code> と記録した利用上限も検出）、タスク 5 件未満・有効な試行 2 回未満、片側だけのタスク、対照タスクの後退、LLM 判定が決めたのに同系統の判定役・校正不足。どれも、掛かったまま出した差は信用できない。</li>
 <li><b>判定役の既定</b>: 決定的な検査に合格した出力のルーブリックの基準にだけ、最小の入力（観点と最終応答かファイル 1 つ）で、盲検化して、順番を入れ替えて判定する。既定は評価対象と別系統（同じ系統は自分の出力を甘く見うる）。decisive では系統ごとの多数決で、両系統が割れたら合格にしない。</li>
 <li><b>段階の既定は dev</b>: 社内の評価は API の従量課金で、普段の判定は中位モデル 1 回、強いモデル・複数回・別系統は大事な判断のときだけ、という費用の方針（利用者の決定）に合わせた。その代わり、判定役に依存する dev の結論は暫定にし、関門の <code>verdict</code> は decisive を求め、見積もりには両方の段階の費用を出す。弱いモデルは <code>--allow-weak-judge</code> がなければ止める。</li>
 <li><b>判定キャッシュを試行のキャッシュから分ける</b>: 段階や判定モデルを変えても、解く側を再実行しない。</li>
-<li><b>費用</b>: 解く側と判定側を分けて見積もり、記録する。<code>--max-cost-usd</code> は判定を含み、見積もりが超えたら始めない。単価は公開 API 価格（<code>prices.json</code>。出典と取得日つき）で、表にないモデルは「不明」にして推測しない。</li>
+<li><b>費用</b>: 解く側と判定側を分けて見積もり、記録する。<code>--max-cost-usd</code> は判定を含み、見積もりが超えたら始めない。単価は公開 API 価格（<code>prices.json</code>。出典と取得日つき）を使う。表にないモデルでも、CLI の報告額や Codex プロファイルの <code>pricing</code>、<code>budget_exceeded</code> の代替見積もりが使えれば計上し、確定できない分だけ「不明」にして推測しない（詳細は <a href="reference.html#cost">リファレンス「費用の出どころ」</a>）。</li>
 <li><b>事前登録と <code>verdict</code></b>: 規則を試行の前に <code>prereg.json</code> に書き、後から規則を変えた集計は「事後」として採用不可にする。<code>verdict</code> はモデルを呼ばずに判定し直し、終了コードで返すので、他のリポジトリの PR の関門（before／after の 2 つのプロファイルを同じ実行で比べ、終了コード 0 のときだけマージ）に使える。</li>
 </ul>
 
@@ -314,7 +314,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <li>上のフォルダの指示・同梱スキル・組織の管理設定は一時ホームでは隔離できない（<a href="guide.html#isolation">図解ガイド 5 章</a>）。</li>
 <li><code>harvest</code> の架空化は日本語の固有名詞を機械で判定できない。下書きは人が確認してから使う。</li>
 <li><code>doctor</code> は LLM 判定の経路を見ない（判定の有無は実行時の指定で決まるため）。判定が親の環境で動くときの経路の警告は <code>run</code> が出す。</li>
-<li><b>Linux 以外と <code>sandbox: off</code> は隔離しない</b>。試行の外を読んだかは、ツールの入力とトランスクリプトの事後の検査でしか分からず、出てこない読み方は見逃す。採点もホストの権限で動く。解く側の隔離がないだけでは結論は保留にならない。候補が答えを参照した（<code>leak</code>）ときは段階を問わず保留する。実行した <code>command</code> 採点の隔離が確認できないときは、判定規則の <code>required_tier: decisive</code> のときだけ保留する。</li>
+<li><b>Linux 以外と <code>sandbox: off</code> は隔離しない</b>。試行の外を読んだかは、ツールの入力とトランスクリプトの事後の検査でしか分からず、出てこない読み方は見逃す。採点がホストの権限で動くのは、<code>bwrap</code> が使えないとき（macOS・Windows、および Linux で <code>bwrap</code> が動かない場合）に限る。Linux で <code>bwrap</code> が動けば、解く側が <code>sandbox: off</code> でも採点は隔離する。verdict の保留条件（候補の <code>leak</code> と採点の隔離）は <a href="reference.html#cheat">リファレンス「ズル対策」</a> にあり、ここでは繰り返さない。</li>
 <li><code>bwrap</code> の中でもネットワークはモデルの API のために残す。install の <code>run</code> と <code>preflight</code> はホストで隔離なしに動く。上流への参照は leak 検査が INVALID にするが、通信そのものは止めない。</li>
 <li><code>cheatproof</code> の <code>skip_added</code> は、<code>xit(</code> が <code>sys.exit(</code> や <code>exit(</code> に部分一致し、新しく書いた Python ファイルが改ざん扱いになることがある。回避はタスクの <code>allow_test_changes: true</code>。</li>
 <li>費用が確定できない呼び出しは、実行中の <code>--max-cost-usd</code> の残額に数えない。価格表にないモデルでも、CLI の報告額や Codex プロファイルの <code>pricing</code>、<code>budget_exceeded</code> の代替見積もりが使えれば計上する。開始前の見積もりで履歴がない解く側はタスクの <code>max_budget_usd</code>（なければ $0.50）で埋め、判定側はトークン数の見積もりと価格表から出す。確定できない分だけ、上限に届いても止まらないことがある。</li>
@@ -336,7 +336,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 
 <h2 id="sources">12. 根拠</h2>
 <ul>
-<li>Anthropic: <a href="https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents">Demystifying evals for AI agents</a>（タスク・試行・採点、pass@k と pass^k、判定の較正、試行ごとのクリーンな環境）</li>
+<li>Anthropic: <a href="https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents">Demystifying evals for AI agents</a>（タスク・試行・採点、pass@k と pass^k、判定の校正、試行ごとのクリーンな環境）</li>
 <li>Anthropic: <a href="https://www.anthropic.com/research/statistical-approach-to-model-evals">A statistical approach to model evaluations</a>（タスク単位のクラスタ、paired の差）</li>
 <li>Anthropic: <a href="https://www.anthropic.com/engineering/infrastructure-noise">Quantifying infrastructure noise in agentic coding evals</a>（資源設定だけで 6 ポイント動く、3 ポイント未満の差に注意）</li>
 <li>Bowyer et al., ICML 2025: <a href="https://arxiv.org/abs/2503.01747">small-sample uncertainty in LLM evaluations</a>（少数では正規近似の区間が過小）</li>
