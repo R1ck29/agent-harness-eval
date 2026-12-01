@@ -147,7 +147,7 @@ python -m harness_eval doctor --profiles "examples/profiles/claude-*.yaml" --out
 python -m harness_eval doctor --profiles "examples/profiles/claude-*.yaml" --out "$OUT" --live
 ```
 
-両プロファイルで `最小試行: OK`、終了コード 0 が目印です。`NG` は解消してから進みます。置いたスキルなどが読み込まれていない場合も `NG` になり、試行フォルダの `effective_config.json` で差を確認できます。
+両プロファイルで `最小試行: OK`、終了コード 0 が目印です。`NG` は解消してから進みます。置いたスキルなどが読み込まれていない場合も `NG` になり、そのときは `_doctor` 配下の試行フォルダと `effective_config.json` を残すので、そこで差を確認できます。
 
 ### ③ スモーク評価と同じ条件で見積もる（モデル呼び出しなし）
 

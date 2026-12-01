@@ -64,7 +64,7 @@ class TrustTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "JSON"):
             effective.seed_trust("claude_code", self.config_dir, self.workdir)
 
-    def test_claude_does_not_write_through_config_links(self) -> None:
+    def test_claude_does_not_write_through_symlink(self) -> None:
         original = self.root / "original.json"
         original.write_text("{}", encoding="utf-8")
         config = self.config_dir / ".claude.json"
@@ -74,10 +74,17 @@ class TrustTest(unittest.TestCase):
             self.skipTest(f"シンボリックリンクが使えません: {e}")
         with self.assertRaisesRegex(RuntimeError, "通常ファイル"):
             effective.seed_trust("claude_code", self.config_dir, self.workdir)
-        config.unlink()
-        os.link(original, config)
-        effective.seed_trust("claude_code", self.config_dir, self.workdir)
+        self.assertEqual(original.read_text(encoding="utf-8"), "{}")
 
+    def test_claude_does_not_write_through_hardlink(self) -> None:
+        original = self.root / "original-hard.json"
+        original.write_text("{}", encoding="utf-8")
+        config = self.config_dir / ".claude.json"
+        try:
+            os.link(original, config)
+        except OSError as e:
+            self.skipTest(f"ハードリンクが使えません: {e}")
+        effective.seed_trust("claude_code", self.config_dir, self.workdir)
         self.assertEqual(original.read_text(encoding="utf-8"), "{}")
         self.assertIn("hasTrustDialogAccepted", config.read_text(encoding="utf-8"))
 
@@ -166,7 +173,8 @@ class EffectivePartsTest(unittest.TestCase):
             observed=None, misplaced_notes=[], stderr="directory has not been trusted",
         )
 
-        self.assertNotIn(".credentials.json", installed)
+        self.assertNotIn("home/.claude/.credentials.json", installed)
+        self.assertIn("home/.claude/CLAUDE.md", installed)
         self.assertIn("workdir/result.txt", installed)
         self.assertEqual(record["argv"], ["--config", "api_key=***"])
         self.assertEqual(record["trust"], {"enabled": False, "paths": []})
@@ -176,9 +184,11 @@ class EffectivePartsTest(unittest.TestCase):
         redacted = effective.redact_argv([
             "--settings", '{"api_key": "private value"}',
             "--header", "Authorization: Bearer private-value", "--api-key", "another-secret",
+            "--authorization-header", "Bearer still-secret",
         ])
         self.assertEqual(redacted, [
             "--settings", '{"api_key": ***', "--header", "Authorization: ***", "--api-key", "***",
+            "--authorization-header", "***",
         ])
 
     def test_expected_codex_mcp_skips_disabled_servers(self) -> None:
@@ -198,7 +208,10 @@ class EffectivePartsTest(unittest.TestCase):
         _skill(self.home / ".agents" / "skills", "user-skill")
         (config_dir / "AGENTS.md").write_text("USER RULE", encoding="utf-8")
         (config_dir / "config.toml").write_text("[mcp_servers.demo]\ncommand = 'demo'\n", encoding="utf-8")
-        env = {"HOME": str(self.home), "CODEX_HOME": str(config_dir), "PATH": str(Path(sys.executable).parent)}
+        env = {"HOME": str(self.home), "CODEX_HOME": str(config_dir),
+               "PATH": str(Path(sys.executable).parent), "PYTHONUTF8": "1"}
+        if root := os.environ.get("SYSTEMROOT"):
+            env["SYSTEMROOT"] = root
 
         observed = effective.observe_codex([sys.executable, str(FAKE_CODEX)], env, self.workdir, [])
 

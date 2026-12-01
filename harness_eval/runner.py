@@ -513,12 +513,15 @@ class Runner(JudgePhase):
         ph = placeholders(tp, profile)
         extra = [fill(a, ph) for a in profile.extra_args]
         argv = adapter.build_cmd(task, profile, tp.workdir, extra)
-        chosen, undeclared = route_variables(profile, dict(os.environ))
+        chosen, _undeclared = route_variables(profile, dict(os.environ))
         observed, stderr = None, ""
         try:
             if profile.agent == "codex" and not self.interrupted.is_set():
                 # 読み込みだけを調べる費用 0 のコマンドは、試行の環境を使ってホスト側で実行する
-                observed = effective.observe_codex(adapter.exe, env, tp.workdir, extra)
+                try:
+                    observed = effective.observe_codex(adapter.exe, env, tp.workdir, extra)
+                except Exception:
+                    observed = None  # 観測の失敗で試行を落とさない
             if self.interrupted.is_set():  # 準備の間に Ctrl-C された → エージェントを起動しない
                 rec.valid, rec.error = False, {"type": "interrupted", "message": "Ctrl-C で中断"}
                 return rec
@@ -545,7 +548,7 @@ class Runner(JudgePhase):
             rec.effective = effective.record(
                 agent=profile.agent, cli_version=rec.cli_version, argv=argv, isolate_home=profile.isolate_home,
                 config_env=adapter.config_env, env_set=list(profile.env), env_unset=profile.env_unset,
-                route_vars=chosen + undeclared, trust_paths=trust, trust_enabled=profile.trust_workdir,
+                route_vars=chosen, trust_paths=trust, trust_enabled=profile.trust_workdir,
                 installed=installed, expected=expected, observed=observed, misplaced_notes=misplaced, stderr=stderr,
             )
             replace_text(tp.root / "effective_config.json", json.dumps(rec.effective, ensure_ascii=False, indent=2))

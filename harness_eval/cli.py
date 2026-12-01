@@ -585,13 +585,18 @@ def cmd_doctor(a) -> int:
             if items is not None:
                 print(f"  読み込まれた{label} ({len(items)}): {', '.join(items)[:600]}")
         miss = (r.effective or {}).get("missing") or {}
+        rec_path = (Path(r.trial_dir) / "effective_config.json") if r.trial_dir else None
         for kind, names in miss.items():
             if names:
                 ok = False
-                print(f"  NG: 置いたのに読み込まれなかった {kind}: {', '.join(names)}（置き場所・frontmatter を確認。試行の effective_config.json）")
+                where = rec_path if rec_path else "effective_config.json"
+                print(f"  NG: 置いたのに読み込まれなかった {kind}: {', '.join(names)}（置き場所・frontmatter を確認。{where}）")
         for note in (r.effective or {}).get("misplaced") or []:
             print(f"  注意: {note}")
-    shutil.rmtree(run_dir, ignore_errors=True)
+    if ok:
+        shutil.rmtree(run_dir, ignore_errors=True)
+    else:
+        print(f"記録: {run_dir}（読み込みの差がある試行の effective_config.json を残しています）")
     return 0 if ok else 1
 
 

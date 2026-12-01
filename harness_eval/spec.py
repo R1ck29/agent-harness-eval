@@ -137,10 +137,12 @@ class Grader:
         if self.type != "skill_used":
             return None
         lo = self.params.get("min", 1 if "max" not in self.params else 0)
-        requires, forbids = lo >= 1, self.params.get("max") == 0
-        if self.negate:
-            requires, forbids = forbids, requires
-        return "positive" if requires else "negative" if forbids else None
+        hi = self.params.get("max")
+        if not self.negate:
+            return "positive" if lo >= 1 else "negative" if hi == 0 else None
+        # 否定は「1 回以上を禁止」（= 呼ばない）か「0 回を禁止」（= 呼ぶ）だけを向きとして数える。
+        # min/max の幅がある否定（例: not (n>=2) は 1 回まで許す）はどちらでもない。
+        return "negative" if lo == 1 and hi is None else "positive" if lo == 0 and hi is not None else None
 
     def label(self) -> str:
         if self.description:

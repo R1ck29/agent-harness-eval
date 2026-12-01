@@ -238,8 +238,12 @@ def redact_argv(argv: list[str]) -> list[str]:
     out = []
     hide_next = False
     for arg in argv:
-        out.append("***" if hide_next else _SECRET_ARG.sub(r"\1***", arg))
-        hide_next = bool(re.fullmatch(rf"(?i)--[\w.-]*{_SECRET_NAME}", arg))
+        if hide_next:
+            out.append("***")
+            hide_next = False
+            continue
+        out.append(_SECRET_ARG.sub(r"\1***", arg))
+        hide_next = bool(re.fullmatch(rf"(?i)--?[\w.-]*{_SECRET_NAME}[\w.-]*", arg))
     return out
 
 
