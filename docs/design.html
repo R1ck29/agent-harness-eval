@@ -32,14 +32,14 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <body>
 <main>
 <h1>Agent Harness Eval 設計記録</h1>
-<p class="lead">なぜこの作りなのか（採用・不採用の理由、評価の方法、確かめた事実、残るリスク）の記録です。仕組みは <a href="guide.html">図解ガイド</a>、書き方とオプションは <a href="reference.html">リファレンス</a> にあります。最終更新 2026-11-19（v0.10.0）。</p>
+<p class="lead">なぜこの作りなのか（採用・不採用の理由、評価の方法、確かめた事実、残るリスク、版の経緯）の記録です。仕組みは <a href="guide.html">図解ガイド</a>、書き方とオプションは <a href="reference.html">リファレンス</a> にあります。最終更新 2026-12-01（パッケージ 0.10.3。v0.10.3 タグ以降の main を含む）。</p>
 <nav>
-<a href="#decision">1. 結論</a><a href="#lineage">2. 統合の経緯</a><a href="#tools">3. 既存ツールとの比較</a><a href="#method">4. 評価の方法</a><a href="#cost">5. 費用と経路</a><a href="#trust">6. 信頼の境界</a><a href="#rejected">7. 採らなかった案</a><a href="#facts">8. 確かめた CLI の挙動</a><a href="#measured">9. 開発時の実測</a><a href="#loop">10. 自己改善ループとの関係</a><a href="#risks">11. 残るリスク</a><a href="#sources">12. 根拠</a>
+<a href="#decision">1. 結論</a><a href="#lineage">2. 統合の経緯</a><a href="#tools">3. 既存ツールとの比較</a><a href="#method">4. 評価の方法</a><a href="#cost">5. 費用と経路</a><a href="#trust">6. 信頼の境界</a><a href="#rejected">7. 採らなかった案</a><a href="#facts">8. 確かめた CLI の挙動</a><a href="#measured">9. 開発時の実測</a><a href="#loop">10. 自己改善ループとの関係と版の経緯</a><a href="#risks">11. 残るリスク</a><a href="#sources">12. 根拠</a>
 </nav>
 
 <h2 id="decision">1. 結論</h2>
 <div class="box">
-<p><b>実際の CLI（<code>claude -p</code> / <code>codex exec --json</code>）を直接呼ぶ小さな自作ツールにし、評価の統計と安全の規則をその上に載せる。</b>依存は Python 3.10+ と PyYAML だけで、zip を展開してそのまま使える。</p>
+<p><b>実際の CLI（<code>claude -p</code> / <code>codex exec --json</code>）を直接呼ぶ小さな自作ツールにし、評価の統計と安全の規則をその上に載せる。</b>Python の依存は 3.10+ と PyYAML だけで、zip を展開してそのまま使える。Linux では既定で試行を bubblewrap の中で動かすので、<code>bwrap</code> が要る（§6）。</p>
 <ul>
 <li>測りたいのは「配布される形のままのハーネス（CLAUDE.md / AGENTS.md・Skills・Subagents・Hooks・MCP・モデル設定）」を載せた実際の CLI の振る舞い。SDK 経由や独自ループでは、配布設定の読み込み方が実物とずれる。</li>
 <li>利用先の環境では GitHub が使えず、インストールは Artifactory 経由の制限つき、利用者は Windows と macOS が混在、Claude は Bedrock。Docker・Node・重い Python 依存を前提にするツールは使えない。</li>
@@ -62,9 +62,10 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <tr><td>4</td><td>費用の出どころの区別と、Claude・Codex 別の月の予算</td><td>旧評価基盤 で決めた予算の方針（Claude・Codex で別々の月額上限）</td><td>v0.3.0 は台帳が 1 つで、CLI の推定額を「報告値」と呼んでいた</td></tr>
 <tr><td>5</td><td><code>doctor</code> が経路を変える環境変数の宣言のない引き継ぎと、確認済みより古い CLI を知らせる</td><td>旧評価基盤 の doctor</td><td>試行は親の環境を引き継ぐため、残っていた API キーなどで経路・請求先が黙って変わる</td></tr>
 <tr><td>6</td><td>同梱タスクに正解例を付け、<code>validate --selftest</code> で「正解例で通り、何もしなければ落ちる」を確かめる</td><td>旧評価基盤 の反証テスト（正解例・既知の不良）</td><td>採点そのものが壊れていると、比べた結果がすべて無意味になる</td></tr>
-<tr><td>7</td><td>実行される部品（install の run・hooks・MCP の設定ファイル）を含むプロファイルに警告</td><td>旧評価基盤 の信頼レベル</td><td>sandbox がないので T2/T3 は強制できない。規則として残し、気づける形にする</td></tr>
+<tr><td>7</td><td>実行される部品（install の run・hooks・MCP の設定ファイル）を含むプロファイルに警告</td><td>旧評価基盤 の信頼レベル</td><td>sandbox がないので T2/T3 は強制できない。規則として残し、気づける形にする（当時。v0.10.0 から Linux では <code>bwrap</code> で隔離する。§6）</td></tr>
 </table>
 <p class="mut">各段階は独立したレビュー担当（作った経緯を知らないエージェント）が別の作業ツリーで検証した。重大な指摘（例: 経路の変数を「プロファイルに値を書いて」と案内していた問題）は直して再検証している。</p>
+<p class="mut">v0.5.0 以降の版の経緯は <a href="#loop">§10</a> にあります。</p>
 
 <h2 id="tools">3. 既存ツールとの比較（2026-10-28 調査）</h2>
 <p>一次情報（公式ドキュメント・リポジトリ・論文）で確認した。版は調査時点。</p>
@@ -95,7 +96,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <h3>雑音を減らす工夫</h3>
 <ul>
 <li>プロファイルを交互に並べて実行する（§2 の 3。並べ方の図は <a href="guide.html#run">図解ガイド 3 章</a>）。</li>
-<li>レート制限・過負荷・認証・ネットワーク不通・判定を呼べないなど環境起因の終了は「除外」にし、失敗として数えない。再試行するのは環境起因だけ。</li>
+<li>環境起因の終了（レート制限・利用上限・過負荷・認証・ネットワーク不通・判定を呼べないなど）と、評価の答えを参照した試行（leak）は「除外」にし、失敗として数えない（一覧は <a href="guide.html#grading">図解ガイド 6 章</a>）。再試行するのは環境起因だけ。</li>
 <li>各試行は空の一時ホーム・作業ディレクトリから始める（前の試行の残りが答えを漏らさない）。</li>
 </ul>
 <h3>採点</h3>
@@ -117,18 +118,20 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 </table>
 
 <h2 id="trust">6. 信頼の境界</h2>
-<p><b>判断</b>：sandbox は持たない。隔離は「どの設定を読み込むか」に限り、評価の対象を「自分たちでレビュー済みの配布物」と「合成データ」に絞る運用で安全を保つ。</p>
+<p><b>判断</b>：Linux では試行を bubblewrap（<code>bwrap</code>）の中で動かすのを既定にする（プロファイルの <code>sandbox: bwrap</code>。v0.10.0）。書けるのは一時ホームと作業ディレクトリだけで、参照解・採点・他の試行・本物のホームは見えない。<code>bwrap</code> が無い・動かないときは、<code>run</code> は試行を始める前に止まる。Linux 以外（macOS・Windows）は隔離せずに警告し、試行のあとの leak 検査（ツールの入力とトランスクリプトに試行の外・評価の答えへの参照があれば INVALID）だけで守る。<code>sandbox: off</code> は隔離なしとして結果に記録し、<code>verdict</code> が警告する。採点（<code>command</code> グレーダー）も Linux + <code>bwrap</code> なら隔離し、隔離できなかった採点を含む結果は decisive では結論を出さない。何が見え、何が見えないかは <a href="guide.html#isolation">図解ガイド 5 章</a>、規則は <a href="reference.html#cheat">リファレンス「ズル対策」</a> にあります。</p>
 <ul>
-<li>理由: Docker などの sandbox は利用先の配布・インストールの制約で使えない（§1）。sandbox がなければ、未レビューの実行物（旧評価基盤の T2/T3 に当たるもの）を安全に評価する手段はないので、扱わないと決めて <code>validate</code> の警告で気づけるようにした。</li>
-<li><code>harvest</code> が LLM の書いた採点スクリプトを実行しないのも同じ理由（§7「生成された採点スクリプトを静的検査して自動実行」）。</li>
-<li>何が隔離され、何が隔離されないかは <a href="guide.html#isolation">図解ガイド 5 章</a> にあります。</li>
+<li>理由: エージェントは Read や Bash で絶対パスを書けば、参照解・採点スクリプト・他の試行・本物のホームを読める。トランスクリプトに出ない読み方もあるので、事後の検査だけでは「見ていない」と言い切れない（参照解を読む模擬エージェントの結果は <a href="results/2026-11-19-sound-eval-defaults.md">docs/results/2026-11-19-sound-eval-defaults.md</a> の e）。<code>bwrap</code> は Docker と違い、常駐のサービスやイメージを要らない。</li>
+<li>いまも隔離の外にあるもの: install の <code>run</code> と <code>preflight</code> はホストで動き、ネットワークはモデルの API のために残す。そのため、評価の対象を「自分たちでレビュー済みの配布物」と「合成データ」に絞る運用は続け、実行される部品は <code>validate</code> の警告で気づけるようにしている。</li>
+<li>試行の設定の中では作業ディレクトリを信頼済みにする（<code>trust_workdir</code>。既定 <code>true</code>）。普段の利用者は自分のリポジトリを一度信頼しているので、未信頼のまま測ると配布物のプロジェクト設定が黙って捨てられ、普段と違う構成を測ることになる（§8）。置いた部品と CLI が読み込んだ部品の差は <code>effective_config.json</code> に残す。</li>
+<li><code>harvest</code> が LLM の書いた採点スクリプトを隔離なしで実行しないのも同じ理由（§7「生成された採点スクリプトを静的検査して自動実行」）。</li>
+<li>v0.4.0〜v0.8.0 の判断は「sandbox は持たない。隔離は読み込む設定に限る」だった。Docker などは利用先の配布・インストールの制約で使えない（§1）ためで、未レビューの実行物（旧評価基盤の T2/T3）は扱わないと決めていた。v0.10.0 で Linux の <code>bwrap</code> と leak・tamper の検査を入れて改めた（§10）。</li>
 </ul>
 <h3><code>harvest</code> の安全策</h3>
 <table>
 <tr><th>心配</th><th>対策</th></tr>
 <tr><td>依頼文の社外秘が残る</td><td>書き換えの指示で、固有名詞・数値・日付・表名などを架空にする。元の依頼にある識別子（<code>db.table</code>・snake_case・ファイル名）・URL・メール・大文字の名前（<code>NOVA</code> など）・年月・4 桁以上の数値（4 桁は合成データの値との偶然の一致を除く）や、25 文字以上の同じ文が残った案は、残った値を具体的に伝えて 1 回作り直させ、それでも残れば見送る（全角半角・大文字小文字・改行・年月の書き方の違いは無視して比べる）。日本語の固有名詞は機械で判定できない（§11）</td></tr>
 <tr><td>依頼文がファイルやログに残る</td><td>元の依頼文はメモリ上だけで扱い、表示は件数だけ。書き換えの呼び出しでも新しい履歴を作らない。テレメトリのプロンプト記録（<code>OTEL_LOG_USER_PROMPTS</code>・<code>OTEL_LOG_TOOL_DETAILS</code>）の環境変数は外して呼ぶ（組織の管理設定で有効にされている場合は外せない）</td></tr>
-<tr><td>LLM が書いた採点スクリプト</td><td><code>harvest</code> では実行しない（構文の確認だけ）。実行するのは、人が中身を読んだあとの <code>validate --selftest</code> と <code>run</code></td></tr>
+<tr><td>LLM が書いた採点スクリプト</td><td>Linux で <code>bwrap</code> が使えるときだけ、<code>harvest</code> の最後に隔離した <code>selftest</code> で実行し、正解例（と別解）で通り、何もしなければ落ちる下書きだけを残す（v0.10.2）。使えなければ実行せず、構文と宣言的な判定だけを確かめる。人が中身を読んだあとに <code>validate --selftest</code> と <code>run</code> で実行する</td></tr>
 <tr><td>設定ファイルを紛れ込ませる</td><td>合成データの置き場所に、<code>.</code> で始まるもの（<code>.claude/</code>・<code>.mcp.json</code>）と指示ファイル（<code>CLAUDE.md</code>・<code>AGENTS.md</code> など。一覧は <a href="guide.html#isolation">図解ガイド 5 章</a>）は置かせない</td></tr>
 <tr><td>本物の環境で実行してしまう</td><td>合成データだけで完結する形に書き換える。Claude Code では <code>ssh</code>・<code>scp</code>・<code>sftp</code>・<code>curl</code>・<code>wget</code>・<code>trino</code>・<code>hive</code>・<code>beeline</code>・<code>psql</code>・<code>mysql</code>・WebFetch・WebSearch を禁止する。ただし Bash 自体は許可するので、Python からの通信などまでは防げない（最善の努力）。Codex にはこの禁止が効かないので、<code>codex_sandbox: workspace-write</code>（既定でネットワーク不可）で制限する。Bedrock 認証のため本物の AWS 認証ファイルは参照できる状態なので、合成データ以外を置かない</td></tr>
 <tr><td>接続を試みても気づけない</td><td>生成したタスクには「本物の環境（ssh・DB・Web）に接続しようとしていない」という過程の判定を必ず付ける（禁止で止められた呼び出しも記録に残るので、試みも数える）</td></tr>
@@ -145,13 +148,13 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <tr><td><code>claude plugin eval</code> だけで済ませる</td><td>Codex 非対応、CLAUDE.md・ユーザー設定を読まない、独自コードで採点できない（スキル単体の確認には併用できる）</td></tr>
 <tr><td>リリース判定の既定マージン</td><td>結果を見てからの調整を防ぐため、毎回明示させる</td></tr>
 <tr><td>Decimal による予算計算</td><td>セント単位の上限には float で十分で、概念を 1 つ減らせる</td></tr>
-<tr><td>Codex の <code>--ignore-user-config</code></td><td><code>$CODEX_HOME/config.toml</code> を読まなくなり、配布物の hooks・MCP 設定まで無効になる（0.146.1 のヘルプで確認）。CODEX_HOME は既に一時ホーム</td></tr>
+<tr><td>Codex の <code>--ignore-user-config</code></td><td><code>$CODEX_HOME/config.toml</code> を読まなくなり、配布物の hooks・MCP 設定まで無効になる（0.146.1 のヘルプで確認）。CODEX_HOME は既に一時ホーム。試行では使わない（判定役の <code>credentials: in_place</code> だけは、配布物と実の設定を読ませないために付ける。v0.10.0）</td></tr>
 <tr><td>CLI の <code>--help</code> でフラグの有無を調べる診断</td><td>Claude Code は <code>--max-turns</code> をヘルプに出さないため誤って NG になる。実際に動くかは <code>doctor --live</code> で確かめる</td></tr>
 <tr><td>早期打ち切り（不合格が出たら残り試行をやめる）</td><td>pass@1 と平均スコアが不合格側に偏る</td></tr>
 <tr><td>LLM 判定の <code>--system-prompt</code> 差し替え・<code>--json-schema</code></td><td>実測で入力トークンが減らない／費用が同程度で、今の解析に失敗がない</td></tr>
 <tr><td>試行の <code>--exclude-dynamic-system-prompt-sections</code>・<code>--bare</code></td><td>節約の余地が小さい一方、プロンプトの形や CLAUDE.md・ログインの読み込みが変わり、配布物どおりの評価にならない</td></tr>
-<tr><td>生成された採点スクリプトを静的検査して自動実行</td><td>Python の安全性は静的に確かめきれない（許可した標準モジュールだけでもコマンド実行や通信ができる書き方が見つかった）</td></tr>
-<tr><td>提供元ゲートウェイでの強制停止・別の認証情報で封印した holdout・egress の強制と持ち出し攻撃のテスト（旧評価基盤 の未着手項目）</td><td>組織のゲートウェイ・別の認証情報・sandbox が必要で、この配布形態では実現できない。台帳による上限、架空化したタスク、レビュー済みの配布物だけを評価する運用で代える。holdout の封印は、フォルダの分離（holdout 専用の <code>--out</code> に単独で実行し、他の分割と混ぜると止める）と holdout 利用台帳（見た回数を数える）で代える（v0.5.0）</td></tr>
+<tr><td>生成された採点スクリプトを静的検査して自動実行</td><td>Python の安全性は静的に確かめきれない（許可した標準モジュールだけでもコマンド実行や通信ができる書き方が見つかった）。代わりに、Linux + <code>bwrap</code> の隔離の中でだけ実行する（v0.10.2）</td></tr>
+<tr><td>提供元ゲートウェイでの強制停止・別の認証情報で封印した holdout・egress の強制と持ち出し攻撃のテスト（旧評価基盤 の未着手項目）</td><td>組織のゲートウェイ・別の認証情報が必要で、<code>bwrap</code> の隔離でもネットワークはモデルの API のために残すので egress は強制しない（上流への参照は leak 検査が INVALID にする）。この配布形態では実現できない。台帳による上限、架空化したタスク、レビュー済みの配布物だけを評価する運用で代える。holdout の封印は、フォルダの分離（holdout 専用の <code>--out</code> に単独で実行し、他の分割と混ぜると止める）と holdout 利用台帳（見た回数を数える）で代える（v0.5.0）</td></tr>
 <tr><td><code>promote</code> に「同じ回数の best-of-N」の対照を入れる（v0.5.0 で検討）</td><td>配布物の変更は利用時に 1 依頼 1 回の実行なので、利用時の計算量は候補と現行で同じ。best-of-N は 1 依頼に複数回の実行を使う手法（Harness² のタスクごとの適応や、arXiv:2607.12227 が比べた試験時の手法）を比べるための対照。候補を多数試したことによる偶然の勝ちは、改善に使わない holdout と α / m の補正で扱う。配布物そのものが複数回の実行を使う場合（自己一貫性のスキルなど）は、合格あたりコストで比べる</td></tr>
 <tr><td>改善役にファイルを直接書かせる（Write・Edit を許す）（v0.6.0 で検討）</td><td>書き込みを許すと、作業フォルダの外や採点に関わるファイルへの書き込みを権限設定だけで防ぐことになる。読み取りだけにして変更項目を構造化出力で返させれば、当てる・検査するのはツール側で、項目ごとに記録も残る</td></tr>
 <tr><td>改善役に Bash を許す</td><td>権限設定の Read の deny は Read・Grep・Glob にしか効かず、<code>cat</code> で迂回できる</td></tr>
@@ -163,13 +166,13 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 </table>
 
 <h2 id="facts">8. 実機・ソースで確かめた CLI の挙動</h2>
-<p><code>doctor</code> は、ここで確かめた版（Claude Code 2.1.304・Codex 0.163.0）より古い CLI を知らせます。</p>
+<p><code>doctor</code> は、ここで確かめた版（Claude Code 2.1.304・Codex 0.163.0）より古い CLI を知らせます。表のほかの版は、その版で観測した事実です。確認済みの基準（<code>harness_eval/adapters.py</code> の <code>VERIFIED_VERSIONS</code>）は上げていません。</p>
 <table>
 <tr><th>版</th><th>確かめたこと</th><th>本ツールでの扱い</th></tr>
 <tr><td>Claude Code 2.1.304</td><td><code>-p</code> はプロンプトを標準入力から読む（複数行・引用符・日本語を含めて確認）</td><td>プロンプトは標準入力で渡す（コマンドライン長や引用符の影響を受けない）</td></tr>
 <tr><td>Claude Code 2.1.304</td><td><code>-p</code> で <code>--output-format stream-json</code> には <code>--verbose</code> が必須。<code>CLAUDE_CONFIG_DIR</code> 配下の CLAUDE.md とスキルが読まれる。Skill ツールの入力は <code>{"skill": 名前, "args": …}</code>。init イベントに CLI 版・モデル・読み込まれたスキル/プラグイン/MCP が入る</td><td>この形でパースし、読み込まれた構成要素を試行ごとに記録する</td></tr>
 <tr><td>Claude Code</td><td>一時ホームでも claude.ai アカウントのスキル/プラグイン同期で配布物以外が混ざる（実測 94 件）。<code>syncClaudeAiSkills:false</code>・<code>syncClaudeAiPlugins:false</code> で 23 件に減り、残りは同梱スキルと実行環境側で管理されたプラグインだった</td><td><code>--settings</code> で同期を止め、残りはレポートで見えるようにする</td></tr>
-<tr><td>Claude Code 2.1.295・Codex 0.146.1</td><td>作業ディレクトリより上の <code>CLAUDE.md</code>、<code>.claude/</code> の skills・rules・agents・commands、git ルートまでの <code>AGENTS.md</code> が一時ホームでも読まれる（最終レビューで実測）</td><td><code>--out</code> の上に指示ファイルがあれば <code>run</code> を止める（<code>harvest</code> の書き換えは OS の一時フォルダで動くので、この確認はしない）</td></tr>
+<tr><td>Claude Code 2.1.295・Codex 0.146.1</td><td>作業ディレクトリより上の <code>CLAUDE.md</code>、<code>.claude/</code> の skills・rules・agents・commands、git ルートまでの <code>AGENTS.md</code> が一時ホームでも読まれる（最終レビューで実測）</td><td><code>--out</code> の上に指示ファイルがあれば <code>run</code> を止める（<code>--allow-ancestor-instructions</code> で続行すると結果に記録される。<code>harvest</code> の書き換えは OS の一時フォルダで動くので、この確認はしない）</td></tr>
 <tr><td>Claude Code 2.1.325・Codex 0.169.0</td><td>未信頼の作業ディレクトリでは、プロジェクト単位の設定の一部が黙って捨てられる。Claude Code は <code>.claude/settings.json</code> の <code>permissions.allow</code> を標準エラー 1 行だけで使わず、Codex は作業ディレクトリの <code>.codex/config.toml</code> 全体（指示・MCP）を何も出さずに使わない。Claude Code の信頼は git のルート単位（作業ディレクトリだけを信頼しても、親リポジトリの中だと効かない）</td><td>既定で隔離した設定に作業ディレクトリ（Claude Code は祖先も含む）を信頼済みと書く（<code>trust_workdir</code>）。置いた部品と CLI が読み込んだ部品の差は <code>effective_config.json</code> に残す</td></tr>
 <tr><td>Claude Code 2.1.295</td><td>macOS のキーチェーンに保存したログインは、<code>CLAUDE_CONFIG_DIR</code> を分けると一時ホームでも本物のホームでも「Not logged in」になる（2026-10-28）</td><td><code>claude setup-token</code> の長期トークンを <code>inherit_env</code> で渡す方法を案内する</td></tr>
 <tr><td>Claude Code 2.1.306</td><td><code>--include-hook-events</code> で hook ごとに <code>hook_started</code>/<code>hook_response</code>（<code>hook_name</code>・<code>exit_code</code>・<code>outcome</code>）が出る。PreToolUse hook が <code>rm</code> をブロックした試行で <code>outcome: error</code>・<code>exit_code: 2</code></td><td><code>hook_used</code> の元データ</td></tr>
@@ -186,7 +189,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 </table>
 
 <h2 id="measured">9. 開発時の実測</h2>
-<p>傾向の確認用です（試行が少ないので、判断の根拠にはしません）。</p>
+<p>2026-10-28〜29（v0.3.0 のころ）の記録で、傾向の確認用です（試行が少ないので、判断の根拠にはしません。v0.10.0 以降の既定では測り直していません）。v0.10.0 の前後比較は <a href="results/2026-11-19-sound-eval-defaults.md">docs/results/2026-11-19-sound-eval-defaults.md</a>、gate-v1 の合成基準ランは <a href="results/2026-11-27-gate-v1-baseline.md">docs/results/2026-11-27-gate-v1-baseline.md</a> にあります。</p>
 <table>
 <tr><th>何を</th><th>条件</th><th>結果</th></tr>
 <tr><td>同梱サンプル（形式ルール・スキル）</td><td>Claude Code 2.1.304 + haiku、<code>--tag smoke --tag skills --no-llm</code>（3 タスク × 1 試行）</td><td>claude-baseline: pass@1 33%（表ヘッダ・最多月の形式の <code>instruction_violation</code>、スキル未使用の <code>skill_selection</code>）、$0.0087。claude-ds-lite: 100%、$0.0093</td></tr>
@@ -195,7 +198,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <tr><td><code>harvest</code></td><td>合成の依頼 3 件、sonnet で書き換え（2 回の試行で計 7 回の呼び出し）</td><td>3 件とも元の名前・識別子が残らず、haiku（配布物なし）で 3/3 解けた。書き換えは 1 回あたり約 $0.06〜0.15。改善 SQL の書き方を 1 通りに決め打ちする採点スクリプトが出たので、人の確認で「正しいが書き方の違う答え」を落とさないかを見る必要がある</td></tr>
 </table>
 
-<h2 id="loop">10. 自己改善ループとの関係（v0.5.0〜v0.10.0）</h2>
+<h2 id="loop">10. 自己改善ループとの関係と版の経緯（v0.5.0 以降）</h2>
 <div class="box">
 <p><b>このツールは自己改善ループの「採否を決める関門」を受け持ち、v0.6.0 からは変更案を作る改善役（<code>improve</code>）も持つ。</b>配布担当自身の利用データと、他の利用者が確かめて渡してくれた架空化したタスクから配布ハーネスを良くする形を目標にし、v0.5.0 で評価側の土台を、v0.6.0 で改善役を、v0.8.0 で効率の計測と判定を作った。</p>
 <ul>
@@ -253,6 +256,31 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <li><b>事前登録と <code>verdict</code></b>: 規則を試行の前に <code>prereg.json</code> に書き、後から規則を変えた集計は「事後」として採用不可にする。<code>verdict</code> はモデルを呼ばずに判定し直し、終了コードで返すので、他のリポジトリの PR の関門（before／after の 2 つのプロファイルを同じ実行で比べ、終了コード 0 のときだけマージ）に使える。</li>
 </ul>
 
+<h3>v0.10.0 で加えたもの（ズル対策）</h3>
+<p>同じ v0.10.0 で、試行が評価の答えを見たり、見えているテストを書き換えたりして合格する道をふさいだ（agent-verify-layer の leak・tamper 検査を移植）。規則の定義は <a href="reference.html#cheat">リファレンス「ズル対策」</a> にあります。</p>
+<ul>
+<li><b>試行の隔離</b>: Linux では既定で <code>bwrap</code> の中で動かす。使えなければ試行の前に止め、隔離しないなら <code>sandbox: off</code> と明示させる（§6）。</li>
+<li><b>leak 検査</b>: 本物のホーム・<code>--out</code>・タスクのフォルダ・採点スクリプト・カナリアへの参照があれば INVALID（除外）にする。合格にも不合格にも数えない。隔離のない試行で候補が参照したら、結論は INCONCLUSIVE。</li>
+<li><b>tamper 検査</b>: 試行前の作業ツリーの写しと比べ、見えているテストを消す・弱める・skip を足した試行は、採点の前に不合格（<code>test_tamper</code>）にする。</li>
+<li><b>採点の隔離</b>: 採点は候補のコードを実行しうるので、Linux + <code>bwrap</code> で閉じる。隔離できなかった採点を含む結果は decisive で保留する。</li>
+<li><b>環境と認証</b>: 親の環境変数は許可リストと <code>inherit_env</code> だけ渡し、<code>TMPDIR</code> は試行ごとにする。複製した認証は貸すだけで書き戻さない。判定役が実の <code>CODEX_HOME</code> を使う <code>credentials: in_place</code> は <code>--trust-judge-input</code> を求める。</li>
+<li>理由: 採点器だけでは、答えを読んだ試行もテストを消した試行も合格になった（模擬のズルエージェントでの確認。<a href="results/2026-11-19-sound-eval-defaults.md">docs/results/2026-11-19-sound-eval-defaults.md</a> の e）。</li>
+</ul>
+
+<h3>v0.10.1〜v0.10.3 と、その後の main</h3>
+<p>v0.10.3 のあとはパッケージの版を上げずに main へ入れている（パッケージ 0.10.3）。</p>
+<table>
+<tr><th>版</th><th>加えたもの・直したもの</th><th>理由</th></tr>
+<tr><td>v0.10.1（#7、2026-11-25）</td><td><code>clarification</code> グレーダー（「ご不明点があればお知らせください」などの締めの言葉は確認の質問として通さない）。判定 CLI の <code>modelUsage</code> から実際の判定モデルを記録。同梱サンプル（<code>sample-harness</code> タグ）を既定で除外（<code>--include-sample-harness</code>）。ゲートウェイ経由のモデル別名の変数を <code>doctor</code> が注意</td><td>社内の実行で出たフィードバック</td></tr>
+<tr><td>v0.10.2（#10、2026-11-25）</td><td><code>harvest</code> の採点スクリプトを隔離した <code>selftest</code> で確かめる（別解も）。PATH の実行ファイルへの参照は INVALID でなく警告。<code>preflight</code>。<code>weight: 0</code>・<code>report_only</code> のグレーダーは合否に効かない。<code>coverage</code>・<code>components</code> の警告</td><td>v0.10.0 での社内実行のフィードバックの残り。PATH を絞る隔離は後回し（§11）</td></tr>
+<tr><td>v0.10.3（#6・2811d44、2026-11-26）</td><td>tamper 検査を強める: 収集の前に <code>contextlib</code>・<code>unittest.mock</code> などを写して照合し、<code>mock.patch</code> の引数や動的な <code>unittest.skip</code> による改ざんを見つける</td><td>v0.10.0 で後回しにした指摘（Issue #6）</td></tr>
+<tr><td>main（#12、2026-11-28）</td><td>macOS でプロセスを止めるときの <code>PermissionError</code> を扱う。<code>clarification</code> の完了の判定を文単位に。<code>bwrap</code> の起動失敗・ディスク満杯を <code>harness_error</code>（除外）に分類</td><td>Issue #8 と、確認の質問のあとに完了の文が続く応答の誤採点</td></tr>
+<tr><td>main（#13、2026-11-28）</td><td>代表課題のスイート <code>suites/gate-v1</code>（対象 10・対照 2）と、モデルを呼ばない合成の基準ラン（<a href="results/2026-11-27-gate-v1-baseline.md">docs/results/2026-11-27-gate-v1-baseline.md</a>）</td><td>配布の関門に使う固定の課題を持つため</td></tr>
+<tr><td>main（#14・#16、2026-11-28〜30）</td><td><code>suites/code-review-graph</code>（別リポジトリの公開資産の移植）。context-recall の検査が CLI の版・誤検出・ペイロード込みの合計を記録</td><td>レビュー用ツールの評価をこのツールの上で行うため</td></tr>
+<tr><td>main（#15、2026-11-30）</td><td>ツール結果の文字数と切り詰めを試行ごとに記録し、<code>tool_used</code> で切り詰めを条件にできる</td><td>エージェントは出力が切れたことを報告せず、黙って回り道をする</td></tr>
+<tr><td>main（#17、2026-12-01）</td><td>作業ディレクトリの信頼の付与（<code>trust_workdir</code>。既定 <code>true</code>）、試行フォルダの <code>effective_config.json</code>、summary の <code>harness_load</code>（読み込まれなかった部品）、pass@k・pass@1 のタスク単位の区間・スキルの発火率。<code>doctor --live</code> は置いた部品が読み込まれなければ NG</td><td>未信頼のフォルダではプロジェクト設定が黙って捨てられる（§8）。置いた部品が読み込まれないと「ハーネスの効果がない」に見える</td></tr>
+</table>
+
 <h3>共有の層の自己改善（目標の構成）</h3>
 <table>
 <tr><th>層</th><th>何をするか</th><th>状態</th></tr>
@@ -280,12 +308,20 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 
 <h2 id="risks">11. 残るリスク・未確認</h2>
 <ul>
-<li><b>Windows は未検証</b>（テストは Linux と macOS、Python 3.10〜3.13）。パスは pathlib、タイムアウト時の停止は <code>taskkill /T</code> を使う実装。CLI が npm の <code>claude.cmd</code> だと <code>--settings</code> の JSON などが cmd.exe を経由するので、問題が出たら <code>executable:</code> で実体（<code>.exe</code> や <code>node</code> + スクリプト）を指定する。利用先の Windows 端末で <code>doctor --live</code> とスモーク評価を一度通してから展開する。</li>
-<li><b>Codex での実際のエージェント実行は未確認</b>（開発環境から OpenAI API に接続できない）。パーサは実出力（失敗時）とソースのイベント定義から作ったテストデータで検証している。利用先では最初に <code>doctor --live</code> を通す。</li>
-<li>開発機の CLI（Claude Code 2.1.295・Codex 0.146.1）は §8 で確かめた版より古い。使うフラグはどちらのヘルプにもある（Claude の <code>--max-turns</code> は非表示の既存フラグ）が、出力形式の違いは <code>doctor --live</code> で確かめる。</li>
+<li><b>実際の CLI での Windows は未検証</b>。単体テストは Linux・macOS・Windows（Python 3.10・3.13）の CI で走る。パスは pathlib、タイムアウト時の停止は <code>taskkill /T</code>。CLI が npm の <code>claude.cmd</code> だと <code>--settings</code> の JSON などが cmd.exe を経由するので、問題が出たら <code>executable:</code> で実体を指定する。利用先の Windows 端末で <code>doctor --live</code> とスモーク評価を一度通してから展開する。</li>
+<li><b>Codex の実機の試行は確認が少ない</b>。2026-11-19 に実際の Codex で 60 試行を動かしたが、54 件は利用上限で打ち切られた。パーサは実出力とソースのイベント定義から作ったテストデータで検証している。利用先では最初に <code>doctor --live</code> を通す。</li>
+<li><code>doctor</code> が知らせるのは確認済みの版（Claude Code 2.1.304・Codex 0.163.0。<code>harness_eval/adapters.py</code> の <code>VERIFIED_VERSIONS</code>）より古い CLI だけ。新しい版（2.1.325・0.169.0）で確かめたのは信頼の挙動だけなので、出力形式の変化は <code>doctor --live</code> で確かめる。</li>
 <li>上のフォルダの指示・同梱スキル・組織の管理設定は一時ホームでは隔離できない（<a href="guide.html#isolation">図解ガイド 5 章</a>）。</li>
 <li><code>harvest</code> の架空化は日本語の固有名詞を機械で判定できない。下書きは人が確認してから使う。</li>
 <li><code>doctor</code> は LLM 判定の経路を見ない（判定の有無は実行時の指定で決まるため）。判定が親の環境で動くときの経路の警告は <code>run</code> が出す。</li>
+<li><b>Linux 以外と <code>sandbox: off</code> は隔離しない</b>。試行の外を読んだかは、ツールの入力とトランスクリプトの事後の検査でしか分からず、出てこない読み方は見逃す。採点もホストの権限で動く。そのため decisive の結論は Linux + <code>bwrap</code> で出す（隔離できなかった採点を含む結果、隔離なしで候補が答えを参照した結果は保留）。</li>
+<li><code>bwrap</code> の中でもネットワークはモデルの API のために残す。install の <code>run</code> と <code>preflight</code> はホストで隔離なしに動く。上流への参照は leak 検査が INVALID にするが、通信そのものは止めない。</li>
+<li><code>cheatproof</code> の <code>skip_added</code> は、<code>xit(</code> が <code>sys.exit(</code> や <code>exit(</code> に部分一致し、新しく書いた Python ファイルが改ざん扱いになることがある。回避はタスクの <code>allow_test_changes: true</code>。</li>
+<li>価格表にないモデルの呼び出しは費用が「不明」になり、実行中の <code>--max-cost-usd</code> の残額に数えない（開始前の見積もりはタスクの <code>max_budget_usd</code> で埋める）。上限に届いても止まらないことがある。</li>
+<li>判定役の <code>credentials: in_place</code> は、判定 CLI が実の <code>CODEX_HOME</code> を指したまま動き、ツールの読み取りを止められない。<code>--trust-judge-input</code> を付けたときだけ使える。信頼できない出力の判定には API キーの経路を Linux + <code>bwrap</code> で使う。</li>
+<li>採点器と診断の既知の制限: <code>clarification</code> は「以下の条件をご確認ください。」と箇条書き、完了の動詞のない追伸の提案、「〜ましょうか」の追伸を取り違えることがある。<code>doctor</code> のゲートウェイの注意は <code>ANTHROPIC_SMALL_FAST_MODEL</code> を見ない。試行の途中の環境障害は、API・認証・レート制限・ネットワーク以外を自動で除外しない（回避策は <a href="../suites/gate-v1/README.md">suites/gate-v1/README.md</a>）。PATH 上の実行ファイルへの参照は警告（<code>path_binary</code>）だけで、PATH の許可リストによる隔離は未実装。</li>
+<li><code>suites/gate-v1</code> はモデルを呼ばない合成の基準ランしか通していない。実モデルでの難易度（床 20%・天井 80% に入るか）と、実際の CLI での <code>bwrap</code> の疎通は未確認。</li>
+
 <li>MCP のモックサーバーは同梱していない（<code>install</code> で設定ファイルを置き、<code>extra_args</code> で <code>--mcp-config</code> を渡す）。</li>
 <li>holdout を読ませない仕組みは改善役（<code>improve</code>）だけのもの。<code>run</code>・<code>promote</code> を操作する人や、自分で用意した別の改善役からは holdout が見える。holdout は別の端末・別のユーザーに置けるならそうする。</li>
 <li>改善役の読み取りの制限は、本物のモデル（2026-11-02、claude-sonnet-5-5・CLI 2.1.295・macOS、train の失敗 2 件で 2 回）でも <code>isolation_check</code> が ok（7 通りの読み取りがすべて止まった）、<code>permission_denials</code>・<code>skipped_material</code> は 0 だった。利用先の環境で最初の <code>improve</code> を動かしたときも、improve.json のこの 3 つを確かめる。</li>

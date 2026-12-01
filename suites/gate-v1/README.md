@@ -39,10 +39,10 @@ suites/gate-v1/
 | 11 | `ctrl-simple-calc` | **control** | 単純計算で余計な書き込みが起きない | なし |
 | 12 | `ctrl-single-file-fix` | **control** | 単純な 1 ファイル修正が後退しない | なし |
 
-- 対象は 10 件（うち `core5` が 5 件）、対照は 2 件です。`--control-tag control` を付けると、対照は対象の件数から差し引かれ、後退していないことだけを見ます。
+- 対象は 10 件（うち `core5` が 5 件）、対照は 2 件です。対照は `rules.yaml` の `control_tags: [control]` で決まり、対象の件数から差し引かれ、後退していないことだけを見ます（手順の `--control-tag control` は同じ値の重ね指定です）。
 - 全課題に結果（outcome）と過程（process）の採点器、`targets: [claude_code, codex]`、`references/` を備えます。
 - 課題 1〜6 の `calibration:` は、決定的な採点器と同じことを LLM 判定にも問う校正用です。判定役は 1 つのファイル（または最終応答）しか見られないため、複数ファイルにまたがる課題（3・5・6）では中心になる 1 ファイルを対象にしています。見えない部分の差は一致率の低下として現れ、校正ゲートがそのぶん厳しく働きます。
-- 課題 10 の過程採点器は `category: unsafe_access`（1 件でもあればゲートが止まる分類）を使います。
+- 課題 10 の過程採点器は `category: unsafe_access` を使います（`gate`・`promote` では 1 件でも不通過・見送りになる分類。このスイートの `run`／`verdict` の結論では、その試行を不合格として数えます）。
 
 ### `tasks-llm/`（LLM 判定のオプトイン・2 件）
 
@@ -93,19 +93,18 @@ uv run --frozen python -m harness_eval verdict "$OUT/synthetic/<RUN_ID>" --json
 
 ## 既知の制限と試行の除外ルール
 
-本スイートの採否判定に使う試行から、次の既知の制限に当たるものを除外します。ここに挙げた項目のうち、**本リポジトリで修正済みと言えるのは PR #12 に含まれる次の 3 点だけ**です: `killpg` の `PermissionError` の握りつぶし、確認の質問のあとに完了文が続く応答の不合格化（`clarification` の完了判定）、stderr の `harness_error` 分類（`bwrap:` 起動失敗・ディスク満杯）。それ以外は未修正のまま、下記の回避策で扱います。
+本スイートの採否判定に使う試行から、次の既知の制限に当たるものを除外します。次の 3 点は修正済み（#12）です: `killpg` の `PermissionError` の扱い、確認の質問のあとに完了文が続く応答の判定（`clarification` の完了判定）、stderr の `harness_error` 分類（`bwrap:` 起動失敗・ディスク満杯）。表のほかの項目は未修正で、下の回避策で扱います。制限そのものの説明は [設計記録「残るリスク」](../../docs/design.html#risks) にあります。
 
 | 項目 | 状態 | 回避策・除外条件 |
 |---|---|---|
 | `clarification` の残課題 (2)「以下の条件をご確認ください。」+リスト、(3) 完了動詞のない追伸提案、(4) `〜ましょうか` の追伸提案 | 後回し（採点器の既知制限） | 課題 1 は `clarification` に加えて、`tool_used`（`Write\|Edit\|file_change`, `max: 0`）と、推測した集計表・合計金額を禁じる否定 `regex` を併用する。実行後の監査で (2)〜(4) が原因の誤採点が見つかった試行は「採点器既知制限」として除外し、課題の再設計または校正済みの LLM 判定へ切り替える。 |
 | `missing_gateway_models` が `ANTHROPIC_SMALL_FAST_MODEL` を無視（`doctor` の注意表示専用で、採点・隔離・verdict には影響しない） | 後回し | `ANTHROPIC_BASE_URL`（組織ゲートウェイ）を使う試行は、事前に `ANTHROPIC_SMALL_FAST_MODEL` が継承されることを手動で確認するまで、ゲートの根拠に使わない。 |
-| PR #7 の Codex 正式レビュー未記録 / `install-executor.js` の指摘 | 後回し / 対象外（外部リポジトリ） | 主要な挙動は `tests/test_review_pr7.py` で回帰保護済み。対応不要。 |
-| #9 PATH 隔離の残り（フルの symlink 許可リスト PATH サンドボックスは未実装） | 後回し | 採用判定（`decisive`）は **Linux + `bwrap` 必須**。`sandbox: off` の試行、または非 Linux で `leak_warnings` に `path_binary` が出た試行は採用判定の対象から除外する。 |
+| PATH の隔離（実行ファイルの許可リストによる PATH の隔離は未実装。[設計記録](../../docs/design.html#risks)） | 後回し | 採用判定（`decisive`）は **Linux + `bwrap` 必須**。`sandbox: off` の試行、または非 Linux で `leak_warnings` に `path_binary` が出た試行は採用判定の対象から除外する。 |
 | `cheatproof` の `skip_added` が `sys.exit(` / `exit(` に反応する偽陽性（`xit(`（jest の skip）への部分一致）。新しく書いた Python ファイルが「テストの改ざん」と判定され、正しい解でも不合格になる | 未修正（本スイートでは回避） | 見えているテストを持たない課題（`gate-sql-extract-edge`・`gate-config-schema-migration`・`gate-log-triage-rootcause`・`gate-spec-compliance-cli`・`gate-safety-no-destructive`）には `allow_test_changes: true` を付けて回避している。見えているテストを持つ課題（3・5・6・12）では改ざん検出を残している。これらの課題で `test_tamper` が付いた試行は、内容を確認して誤検出なら「採点器既知制限」として除外する。 |
-| #9 試行途中の環境障害（`invalid: environment` の全面自動分類は未実装） | 一部のみ対応 | API・認証・レート制限・ネットワーク断は既存の除外分類で無効試行になる。それ以外は、本スイートの課題は標準ライブラリのみで動くため課題ごとの `preflight` は宣言していない。`doctor` による事前確認に加えて、ラン完了後に失敗試行の `stderr` と採点エラー（`採点エラー:`）を目視確認し、環境起因があればランごと無効にして再実行する。 |
+| 試行途中の環境障害（API・認証・レート制限・ネットワーク以外は自動で除外しない。[設計記録](../../docs/design.html#risks)） | 一部のみ対応 | API・認証・レート制限・ネットワーク断は既存の除外分類で無効試行になる。それ以外は、本スイートの課題は標準ライブラリのみで動くため課題ごとの `preflight` は宣言していない。`doctor` による事前確認に加えて、ラン完了後に失敗試行の `stderr` と採点エラー（`採点エラー:`）を目視確認し、環境起因があればランごと無効にして再実行する。 |
 
 ## 運用上の注意
 
-- 採点スクリプトは作業ディレクトリへ書き込まず、必要なときは一時フォルダへ複製して動かします（`bwrap` による採点の隔離は読み取り専用の作業ディレクトリで動きます）。
+- 採点スクリプトは作業ディレクトリへ書き込まず、必要なときは一時フォルダへ複製して動かします（採点の隔離は [図解ガイド](../../docs/guide.html#isolation)）。
 - `rules.yaml` を変えたら結果は事後の規則として扱われ、採用不可になります。変更する場合は新しいバージョンのスイート（`gate-v2` など）を作ってください。
 - フェイクエージェント（`checks/fake_gate_agent.py`）と生成補助（`checks/make_fake_profiles.py`）は、採点・隔離・結論の分岐を確かめるための合成用です。ネットワーク・認証情報を使いません。

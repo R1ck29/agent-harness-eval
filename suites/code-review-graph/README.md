@@ -11,7 +11,7 @@ AHE の課題形式に移植したものです（`git subtree` ではなく、�
 
 将来の比較（項目 4: グラフなし / `code-review-graph` 単体 / `callers_of` 併用）では、プロファイルの `install` で
 `{workdir}` を `git init && git commit` してから `code-review-graph build` を走らせる構成にします。
-**この PR ではその実機比較は行いません**（モデル呼び出し 0）。
+このスイートに含めたのはモデルを呼ばない検査と採点の移植です。グラフあり／なしの実機比較はまだ行っていません。
 
 本スイートは評価用です。[`tirth8205/code-review-graph`](https://github.com/tirth8205/code-review-graph) の hooks や MCP を置き換えるものではありません。
 
@@ -50,10 +50,10 @@ suites/code-review-graph/
 ## 検証のしかた
 
 ```bash
-python suites/code-review-graph/checks/verify_defects.py          # FIRES 9 / LATENT 2 / STATIC 1、verdicts.json と一致で exit 0
-python suites/code-review-graph/checks/string_contracts.py suites/code-review-graph/fixtures/repo   # H クラス 3 件・0 トークン
-python -m harness_eval validate --tasks suites/code-review-graph/tasks --profiles examples/profiles --selftest
-python -m pytest tests/test_crg_suite.py
+python3 suites/code-review-graph/checks/verify_defects.py          # FIRES 9 / LATENT 2 / STATIC 1、verdicts.json と一致で exit 0
+python3 suites/code-review-graph/checks/string_contracts.py suites/code-review-graph/fixtures/repo   # H クラス 3 件・0 トークン
+python3 -m harness_eval validate --tasks suites/code-review-graph/tasks --profiles examples/profiles --selftest
+python3 -m pytest tests/test_crg_suite.py
 ```
 
 `run_context_recall.py` は、文脈再現率とツール出力ペイロードのトークン数を決定的に測ります。実行には `code-review-graph` CLI が必要で、
