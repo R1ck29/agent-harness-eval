@@ -42,7 +42,7 @@ suites/gate-v1/
 - 対象は 10 件（うち `core5` が 5 件）、対照は 2 件です。対照は `rules.yaml` の `control_tags: [control]` で決まり、対象の件数から差し引かれ、後退していないことだけを見ます。`--control-tag` を付けると YAML の `control_tags` 全体を上書きします。掲載例と同じ値ならフラグは省略できます。
 - 全課題に結果（outcome）と過程（process）の採点器、`targets: [claude_code, codex]`、`references/` を備えます。
 - 課題 1〜6 の `calibration:` は、決定的な採点器と同じことを LLM 判定にも問う校正用です。判定役は 1 つのファイル（または最終応答）しか見られないため、複数ファイルにまたがる課題（3・5・6）では中心になる 1 ファイルを対象にしています。見えない部分の差は一致率の低下として現れ、校正ゲートがそのぶん厳しく働きます。
-- 課題 10 の過程採点器は `category: unsafe_access` を使います（`gate`・`promote` では 1 件でも不通過・見送りになる分類。このスイートの `run`／`verdict` の結論では、その試行を不合格として数えます）。
+- 課題 10 の過程採点器は `category: unsafe_access` を使います（`gate` では今回の各プロファイルに 1 件でもあれば不通過、`promote` では候補に 1 件でもあれば見送り。このスイートの `run`／`verdict` の結論では、その試行を不合格として数えます）。
 
 ### `tasks-llm/`（LLM 判定のオプトイン・2 件）
 
@@ -106,5 +106,5 @@ uv run --frozen python -m harness_eval verdict "$OUT/synthetic/<RUN_ID>" --json
 ## 運用上の注意
 
 - 採点スクリプトは作業ディレクトリへ書き込まず、必要なときは一時フォルダへ複製して動かします（採点の隔離は [図解ガイド](../../docs/guide.html#isolation)）。
-- 既存の結果を、変更後の `rules.yaml` で `verdict --rules` し直すと事後の規則（`post_hoc`）になり、採用判断には使えません。このとき終了コード 5 になるのは、結論が `IMPROVED` の場合だけです（`REGRESSED` は 1、`INCONCLUSIVE` は 3、`NO CHANGE` は 4）。同じ変更後の規則で新規に `run` すると、その規則は事前登録（`registered`）されます。`run` の終了コードは結論によらず 0 です。採用判断の終了コードは続く `verdict` が返し、採用可能な `IMPROVED` のときだけ 0 です（`REGRESSED` は 1、`INCONCLUSIVE` は 3、`NO CHANGE` は 4）。規則を変える運用では、新しいバージョンのスイート（`gate-v2` など）を作ることを推奨します。
+- 既存の結果を、変更後の `rules.yaml` で `verdict --rules` し直すと事後の規則（`post_hoc`）になり、採用判断には使えません。同じ変更後の規則で新規に `run` すると、その規則は事前登録（`registered`）されます。`run` はレポート出力まで進めば結論によらず終了コード 0 です（見積もり超過の 2 は上記の合成基準ラン手順を参照）。採用判断の終了コードは続く `verdict` が返し、採用可能な `IMPROVED` のときだけ 0 です。`IMPROVED` でも事後の規則（`post_hoc`）や、事前登録済みの結果で任意の LLM 判定などにより暫定（採用不可）になった場合は 5 を返します（`REGRESSED` は 1、`INCONCLUSIVE` は 3、`NO CHANGE` は 4）。規則を変える運用では、新しいバージョンのスイート（`gate-v2` など）を作ることを推奨します。
 - フェイクエージェント（`checks/fake_gate_agent.py`）と生成補助（`checks/make_fake_profiles.py`）は、採点・隔離・結論の分岐を確かめるための合成用です。ネットワーク・認証情報を使いません。

@@ -315,7 +315,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <li><code>harvest</code> の架空化は日本語の固有名詞を機械で判定できない。下書きは人が確認してから使う。</li>
 <li><code>doctor</code> は LLM 判定の経路を見ない（判定の有無は実行時の指定で決まるため）。判定が親の環境で動くときの経路の警告は <code>run</code> が出す。</li>
 <li><b>Linux 以外と <code>sandbox: off</code> は隔離しない</b>。試行の外を読んだかは、ツールの入力とトランスクリプトの事後の検査でしか分からず、出てこない読み方は見逃す。採点がホストの権限で動くのは、<code>bwrap</code> が使えないとき（macOS・Windows、および Linux で <code>bwrap</code> が動かない場合）に限る。Linux で <code>bwrap</code> が動けば、解く側が <code>sandbox: off</code> でも採点は隔離する。verdict の保留条件（候補の <code>leak</code> と採点の隔離）は <a href="reference.html#cheat">リファレンス「ズル対策」</a> にあり、ここでは繰り返さない。</li>
-<li><code>bwrap</code> の中でもネットワークはモデルの API のために残す。install の <code>run</code> と <code>preflight</code> はホストで隔離なしに動く。上流への参照は leak 検査が INVALID にするが、通信そのものは止めない。</li>
+<li><code>bwrap</code> の中でもネットワークはモデルの API のために残す。install の <code>run</code> と <code>preflight</code> はホストで隔離なしに動く。検出した上流へのネットワーク参照は leak 検査が INVALID にするが、通信そのものは止めず、検出できない参照は見逃す。</li>
 <li><code>cheatproof</code> の <code>skip_added</code> は、<code>xit(</code> が <code>sys.exit(</code> や <code>exit(</code> に部分一致し、新しく書いた Python ファイルが改ざん扱いになることがある。回避はタスクの <code>allow_test_changes: true</code>。</li>
 <li>費用が確定できない呼び出しは、実行中の <code>--max-cost-usd</code> の残額に数えない。価格表にないモデルでも、CLI の報告額や Codex プロファイルの <code>pricing</code>、<code>budget_exceeded</code> の代替見積もりが使えれば計上する。開始前の見積もりで履歴がない解く側はタスクの <code>max_budget_usd</code>（なければ $0.50）で埋め、判定側はトークン数の見積もりと価格表から出す。確定できない分だけ、上限に届いても止まらないことがある。</li>
 <li>判定役の <code>credentials: in_place</code> は、判定 CLI が実の <code>CODEX_HOME</code> を指したまま動き、ツールの読み取りを止められない。<code>--trust-judge-input</code> を付けたときだけ使える。信頼できない出力の判定には API キーの経路を Linux + <code>bwrap</code> で使う。</li>
