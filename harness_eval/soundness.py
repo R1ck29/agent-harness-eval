@@ -264,8 +264,9 @@ def _judge_checks(j: dict[str, Any], agents: set[str], decided: int, disagreemen
 
 
 def _integrity(recs: list[TrialRecord], cand: str, inconclusive: list[str], rules: Rules | None = None) -> dict[str, Any]:
-    """leak（INVALID。有効率に入る）・tamper（不合格）・隔離なしの試行を数える。隔離のない試行で候補が答えを見に行った形跡があれば、
-    トランスクリプトに出ない読み方もありうるので結論を出さない（隔離ありなら、見に行っても見えないので警告だけ）。"""
+    """leak（INVALID。有効率に入る）・tamper（不合格）・隔離なしの試行を数える。候補の leak は無効試行で、
+    sandbox が bwrap でない（off / unsupported / 記録なし）候補 leak は段階を問わず結論を保留する。
+    bwrap 内の leak は integrity では警告し該当試行を除外する（警告は参照を防げた証拠ではない。解く側はネットワークを残す）。"""
     leak = [r for r in recs if invalid_reason(r) == "leak"]
     tamper = [r for r in recs if "test_tamper" in (r.failure_tags or [])]
     modes = [(r.meta or {}).get("sandbox") for r in recs]

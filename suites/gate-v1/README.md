@@ -106,5 +106,5 @@ uv run --frozen python -m harness_eval verdict "$OUT/synthetic/<RUN_ID>" --json
 ## 運用上の注意
 
 - 採点スクリプトは作業ディレクトリへ書き込まず、必要なときは一時フォルダへ複製して動かします（採点の隔離は [図解ガイド](../../docs/guide.html#isolation)）。
-- 既存の結果を、変更後の `rules.yaml` で `verdict --rules` し直すと事後の規則（`post_hoc`）になり、採用判断には使えません。このとき終了コード 5 になるのは、結論が `IMPROVED` の場合だけです（`REGRESSED` は 1、`INCONCLUSIVE` は 3、`NO CHANGE` は 4）。同じ変更後の規則で新規に `run` すると、その規則は事前登録（`registered`）されます。`run` の終了コードは結論によらず 0 です。採用判断の終了コードは続く `verdict` が返し、採用可能な `IMPROVED` のときだけ 0 です（`REGRESSED` は 1、`INCONCLUSIVE` は 3、`NO CHANGE` は 4）。規則を変える運用では、新しいバージョンのスイート（`gate-v2` など）を作ることを推奨します。
+- 既存の結果を、変更後の `rules.yaml` で `verdict --rules` し直すと事後の規則（`post_hoc`）になり、採用判断には使えません。同じ変更後の規則で新規に `run` すると、その規則は事前登録（`registered`）されます。`run` はレポート出力まで進めば結論によらず終了コード 0 です（見積もり超過の 2 は上記の合成基準ラン手順を参照）。採用判断の終了コードは続く `verdict` が返し、採用可能な `IMPROVED` のときだけ 0 です。`IMPROVED` でも事後の規則（`post_hoc`）や、事前登録済みの結果で任意の LLM 判定などにより暫定（採用不可）になった場合は 5 を返します（`REGRESSED` は 1、`INCONCLUSIVE` は 3、`NO CHANGE` は 4）。規則を変える運用では、新しいバージョンのスイート（`gate-v2` など）を作ることを推奨します。
 - フェイクエージェント（`checks/fake_gate_agent.py`）と生成補助（`checks/make_fake_profiles.py`）は、採点・隔離・結論の分岐を確かめるための合成用です。ネットワーク・認証情報を使いません。

@@ -477,8 +477,8 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <li>LLM 判定の費用は判定エージェントの口座に入ります。<code>billing: subscription</code> のプロファイルは呼び出しごとの請求がないため、月の予算には数えません（<code>--max-cost-usd</code> には数えます）。</li>
 <li>実行前に、解く側（solver）と判定側（judge）を分けて、dev と decisive の両方の見積もりを出します（<code>plan</code> も同じ）。判定側は全出力が決定的な検査に合格した場合の上限で、1 回あたりは判定キャッシュの実測、なければ多めの仮定です。<code>--max-cost-usd</code> は判定の費用を含み、見積もりが上限を超えると何も実行せずに止まります（終了コード 2）。実行中に上限に達したら判定もやめます（<code>budget_stop</code>）。</li>
 <li>判定の費用は、指定モデルで公開価格表（<code>harness_eval/prices.json</code>。出典 URL と取得日つき）を引き、できなければ実際に返されたモデルで引き、それもできなければ CLI の報告額を使います。どれでも確定できなければ推測せず「不明」にします。実行後は solver・judge 別のトークン・回数・費用・判定の割合を CLI と summary.json の <code>usage</code> に出します。</li>
-<li>解く側の実行中の費用は、記録されたモデル（なければ指定モデル）で公開価格表を引き、できなければ CLI の報告額（Claude Code の <code>client_estimate</code>、Codex プロファイルの <code>pricing</code> による <code>token_estimate</code>）を使います。指定モデルの単価があっても、記録モデルが表になければ指定モデルでは換算しません。<code>budget_exceeded</code> で額が欠けるか 0 のときは、タスクの <code>max_budget_usd</code> を <code>budget_cap_estimate</code> として計上します。実行中の上限に入るのは、こうして確定できた額だけです。実行前の見積もりでは、解く側の履歴なし呼び出しをタスク上限（なければ $0.50）で数え、判定側で単価が分からない件数は別掲します。<code>--jobs</code> が 2 以上だと、実行中の分だけ上限を超えることがあります（実行前に注意を表示）。</li>
-<li>総額はエージェントと LLM 判定の合計です。どちらかが不明な試行が 1 つでもあれば「不明」と表示します。費用の出どころ（<code>cost_source</code>）は <a href="reference.html#cost">リファレンス「費用の出どころ」</a> にあります。</li>
+<li>解く側の実行中の費用は、記録されたモデル（なければ指定モデル）で公開価格表を引き、できなければ Claude Code の CLI 報告額（<code>client_estimate</code>）、またはハーネスが Codex プロファイルの <code>pricing</code> とトークン数から算出する概算（<code>token_estimate</code>）を使います。指定モデルの単価があっても、記録モデルが表になければ指定モデルでは換算しません。<code>budget_exceeded</code> で額が欠けるか 0 のときは、タスクの <code>max_budget_usd</code> が正の値なら、その上限額を <code>budget_cap_estimate</code> として計上します。実行中の上限に入るのは、こうして確定できた額だけです。実行前の見積もりでは、解く側の履歴なし呼び出しをタスク上限（なければ $0.50）で数え、判定側で単価が分からない件数は別掲します。<code>--jobs</code> が 2 以上だと、実行中の分だけ上限を超えることがあります（実行前に注意を表示）。</li>
+<li>プロファイル集計表の総コストはエージェントと LLM 判定の合計で、どちらかが不明な試行が 1 つでもあれば「不明」と表示します。一方、実行時の <code>usage</code>（CLI のトークン段落・summary.json の <code>usage</code>）は、判明分の合計額と不明件数を分けて出します。費用の出どころ（<code>cost_source</code>）や詳細は <a href="reference.html#cost">リファレンス「費用の出どころ」</a> にあります。</li>
 </ul>
 
 <h3>そのほかの節約</h3>
