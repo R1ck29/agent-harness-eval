@@ -306,6 +306,14 @@ def _print_summary(summary) -> None:
         f = lambda x: "  —  " if x is None else f"{x * 100:4.0f}%"
         c = "不明" if s["total_cost_usd"] is None else f"${s['total_cost_usd']:.4f}"
         print(f"{pid:22} {f(s['pass_hat_k'])}  {f(s['pass_at_1'])}  {s['valid']:>3}/{s['trials']:<3}  {c}")
+    for pid, s in summary["profiles"].items():
+        hl = s.get("harness_load") or {}
+        if hl.get("with_missing"):
+            miss = "; ".join(
+                f"{kind}: {', '.join(f'{n} ({c})' for n, c in names.items())}"
+                for kind, names in (hl.get("missing") or {}).items())
+            print(f"注意: {pid} は {hl['with_missing']}/{hl['checked']} 試行で、置いた部品が読み込まれていません（{miss}）。"
+                  "置き場所・frontmatter を確かめてください（試行フォルダの effective_config.json）", file=sys.stderr)
 
 
 def cmd_report(a) -> int:
@@ -576,6 +584,13 @@ def cmd_doctor(a) -> int:
             items = r.meta.get(key)
             if items is not None:
                 print(f"  読み込まれた{label} ({len(items)}): {', '.join(items)[:600]}")
+        miss = (r.effective or {}).get("missing") or {}
+        for kind, names in miss.items():
+            if names:
+                ok = False
+                print(f"  NG: 置いたのに読み込まれなかった {kind}: {', '.join(names)}（置き場所・frontmatter を確認。試行の effective_config.json）")
+        for note in (r.effective or {}).get("misplaced") or []:
+            print(f"  注意: {note}")
     shutil.rmtree(run_dir, ignore_errors=True)
     return 0 if ok else 1
 

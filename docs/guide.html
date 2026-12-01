@@ -246,6 +246,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><td><code>TMPDIR</code>・<code>TEMP</code>・<code>TMP</code></td><td>試行の <code>tmp/</code>（隔離の中では空の <code>/tmp</code>）</td><td>一時ファイルを OS の <code>/tmp</code> に残さず、前の試行の残りも見せない。試行のあとに消す</td></tr>
 </table>
 <p>Claude Code にはさらに <code>--settings {"syncClaudeAiSkills":false,"syncClaudeAiPlugins":false}</code> を渡し、claude.ai アカウントから同期されるスキル・プラグインが混ざるのを防ぎます。</p>
+<p>さらに、隔離した設定の中で作業ディレクトリを信頼済みにします（プロファイルの <code>trust_workdir</code>。既定 <code>true</code>）。未信頼のフォルダでは、Claude Code が <code>.claude/settings.json</code> の <code>permissions.allow</code> を（標準エラーに 1 行出すだけで）使わず、Codex が作業ディレクトリの <code>.codex/config.toml</code> 全体を何も出さずに使わないことがあるためです。未信頼のままの挙動を測るときは <code>trust_workdir: false</code> と書きます。置いた部品と CLI が実際に読み込んだ部品の差は、各試行の <code>effective_config.json</code> と <code>summary.json</code> の <code>harness_load</code> に残り、<code>run</code> の終了時と <code>doctor --live</code> でも知らせます。</p>
 
 <h3>隔離できないもの</h3>
 <ul>
@@ -325,6 +326,10 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><td>pass^k</td><td>タスクごとに k 回続けて合格する確率。有効試行 n 回中 c 回合格なら C(c,k) ÷ C(n,k)。n ＝ k なら「全部合格で 1、それ以外 0」。n &lt; k のタスクは計算せず、計算できたタスク数をレポートに出す。全体はタスク平均。<b>同じ人が何度も使う配布物では主指標</b></td></tr>
 <tr><td>Δ</td><td>比較プロファイル − 基準プロファイル（両方に値があるタスクだけ）。配布物がないと通らない判定を両側とも除いた値で計算し、95% 区間を付ける（区間が 0 をまたげば差があるとは言えない）。あわせて pass@1 が上がった・下がったタスクの数と、正確な両側符号検定の p 値を出す（平均が上がっても一部のタスクが壊れていないかを見る。試行ではなくタスクを単位に数える）</td></tr>
 <tr><td>合格あたりのコスト</td><td>総コスト ÷ 合格試行数。コスト不明の試行があれば出さない（0 で埋めない）</td></tr>
+<tr><td>pass@k</td><td>タスクごとに「k 回のうち少なくとも 1 回合格する」確率の不偏推定。有効試行 n 回中 c 回合格なら、n−c &lt; k なら 1、そうでなければ 1 − C(n−c,k) ÷ C(n,k)。既存の pass^k（k 回すべて合格する確率）とは別の指標。全体はタスク平均。n &lt; k のタスクは算出しない</td></tr>
+<tr><td>pass@1 の 95% 区間</td><td>タスクごとの pass@1 を復元抽出するブートストラップ（試行を独立な標本としては数えない）</td></tr>
+<tr><td>スキルの呼び出し率・誤発火率</td><td><code>skill_used</code> 判定ごと（使うべき／使うべきでない）に、対象スキルを呼んだ割合。合否とは独立に数え、Wilson の 95% 区間を付ける</td></tr>
+<tr><td>読み込みの検査（harness_load）</td><td>置いた部品のうち CLI が読み込まなかったものがある試行の数。観測できた試行だけを数える</td></tr>
 <tr><td>失敗分類</td><td>不合格の試行に付くタグ。異常終了の種類（<code>timeout</code>・<code>max_turns</code>・<code>budget_exceeded</code>・<code>agent_error</code>・<code>agent_crash</code>）と、落ちたグレーダーの <code>category</code>（既定値は <a href="reference.html#graders">リファレンス「グレーダー」</a>）</td></tr>
 </table>
 <h3>pass@1 と pass^k の違い</h3>

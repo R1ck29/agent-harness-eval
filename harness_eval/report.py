@@ -55,6 +55,55 @@ def _ci(ci: list[float] | None) -> str:
     return "" if not ci else f"<br><span class='mut'>[{ci[0] * 100:+.0f}, {ci[1] * 100:+.0f}]</span>"
 
 
+
+def _rate(x: float | None, ci: list[float] | None, n: int) -> str:
+    if x is None:
+        return "<span class='mut'>—</span>"
+    band = f"<br><span class='mut'>[{ci[0] * 100:.0f}, {ci[1] * 100:.0f}]</span>" if ci else ""
+    return f"{x * 100:.0f}% <span class='mut'>(n={n})</span>{band}"
+
+
+def _load_cell(hl: dict[str, Any]) -> str:
+    if not hl.get("with_missing"):
+        checked = hl.get("checked")
+        return "<span class='mut'>—</span>" if not checked else f"<span class='ok'>0/{checked} 試行</span>"
+    bits = []
+    for kind, names in (hl.get("missing") or {}).items():
+        bits.append(f"{kind}: " + ", ".join(f"{n} ({c})" for n, c in names.items()))
+    return (f"<span class='ng'>{hl['with_missing']}/{hl['checked']} 試行</span>"
+            + (f" {_e('; '.join(bits))}" if bits else ""))
+
+
+def _trigger_and_load(P: dict[str, Any], k: int) -> list[str]:
+    """pass@k・pass@1 の区間・スキルの呼び出し率／誤発火率・読み込みの検査（古い結果では — になる）。"""
+    out = [f"<h2>反復・スキルの発火・読み込み</h2><div class='wrap'><table><tr><th>プロファイル</th><th class='n'>pass@{k}</th>"
+           "<th class='n'>pass@1 の 95% 区間</th><th class='n'>呼び出し率</th><th class='n'>誤発火率</th><th>検出</th><th>読み込まれなかった部品</th></tr>"]
+    warn = []
+    for pid, s in P.items():
+        t = s.get("trigger") or {}
+        hl = s.get("harness_load") or {}
+        ci = s.get("pass_at_1_ci")
+        band = "—" if not ci else f"[{ci[0] * 100:.0f}, {ci[1] * 100:.0f}]"
+        if hl.get("with_missing"):
+            warn.append(pid)
+        det = t.get("detection")
+        out.append(
+            f"<tr><td>{_e(pid)}</td><td class='n'>{_pct(s.get('pass_at_k'))}</td>"
+            f"<td class='n'>{_e(band)}</td>"
+            f"<td class='n'>{_rate(t.get('invocation_rate'), t.get('invocation_rate_ci'), t.get('positive') or 0)}</td>"
+            f"<td class='n'>{_rate(t.get('false_trigger_rate'), t.get('false_trigger_rate_ci'), t.get('negative') or 0)}</td>"
+            f"<td>{_e(det) if det else '—'}</td><td>{_load_cell(hl)}</td></tr>")
+    out.append("</table></div>")
+    out.append("<div class='mut'>pass@k は「k 回のうち少なくとも 1 回合格する」不偏推定（既存の pass^k とは別）。"
+               "pass@1 の区間はタスク平均をブートストラップした 95% 区間。"
+               "呼び出し率・誤発火率は skill_used 判定ごと（合否とは独立。Wilson の 95% 区間）。"
+               "読み込まれなかった部品 = 置いたのに CLI が読み込まなかったスキルなど（試行の effective_config.json）。</div>")
+    if warn:
+        out.append(f"<div class='warn'>注意: {_e(', '.join(warn))} は、置いた部品の一部が CLI に読み込まれていない試行があります。"
+                   "置き場所・frontmatter を確かめてください。</div>")
+    return out
+
+
 CONCLUSION_CLASS = {"IMPROVED": "ok", "REGRESSED": "ng", "INCONCLUSIVE": "warn", "NO CHANGE": "mut"}
 
 
@@ -203,6 +252,8 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
         out.append(f"<tr><td>{_e(t)}</td>{''.join(cells)}</tr>")
     out.append("</table></div>")
 
+    out += _trigger_and_load(P, k)
+
     out.append("<h2>失敗分類（不合格の有効試行に付いたタグ）</h2><table><tr><th>プロファイル</th><th>タグ（件数）</th></tr>")
     for pid, s in P.items():
         tags = ", ".join(f"{_e(k2)} ({v})" for k2, v in s["failure_tags"].items()) or "<span class='mut'>なし</span>"
@@ -217,7 +268,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
                 f"\nagents: {_e(', '.join(c.get('agents', [])))}</pre></details>")
         out.append(f"<tr><td>{_e(pid)}</td><td>{_e(s['cli_version'])}</td><td>{_e(', '.join(s['models']))}</td>"
                    f"<td><code>{_e(s['profile_hash'])}</code></td><td>{comp}</td></tr>")
-    out.append("</table><div class='mut'>構成要素は Claude Code の init イベントから取得（Codex は取得できないため空）。"
+    out.append("</table><div class='mut'>構成要素の一覧は Claude Code の init イベントから取得する（Codex の exec ログには同等の一覧が出ないため空になりうる）。Codex は費用 0 の観測コマンドでも照合し、置いた部品との差は上の「読み込まれなかった部品」と各試行の effective_config.json に残る。"
                "配布物以外が混入していないかをここで確認してください。</div>")
 
     out.append("<h2>試行の詳細</h2>")

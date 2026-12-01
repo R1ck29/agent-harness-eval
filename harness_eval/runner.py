@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import __version__, credentials
+from . import __version__, credentials, effective
 from .adapters import ClaudeAdapter, CodexAdapter, classify_stderr, get_adapter
 from .cheatproof import capture_tests, leak_check, rebound_report, summarize_hits, tamper_check, tamper_result
 from .costs import add_usage, empty_usage, solver_call_estimate, solver_cost, usage_summary
@@ -34,7 +34,8 @@ from .graders import JudgeConfig, blocks_score, grade_all, judge_content, rescor
 from .judge_phase import JudgePhase
 from .judging import FAMILIES, JudgeSettings, make_settings
 from .isolation import (LOG_LIMIT, fresh_dir, ancestor_instructions, build_env, bwrap_problem, copy_credentials, fill, kill_running, make_trial_paths,
-                        placeholders, release_home, route_signature, run_install, run_process, sandbox_cmd, sandbox_mode, snapshot)
+                        placeholders, release_home, replace_text, route_signature, route_variables, run_install,
+                        run_process, sandbox_cmd, sandbox_mode, snapshot)
 from .metrics import summarize
 from .record import EXCLUDED_ERRORS, TrialRecord
 from .spec import NO_SPLIT, ROUTE_VARS, Profile, SpecError, Task, load_profile, reject_in_place, split_mixing
@@ -55,7 +56,7 @@ def _solver_accounting_lines(path: Path) -> Iterator[str]:
                     while line and not line.endswith(b"\n"):
                         line = fh.readline(64 * 1024)
 
-CACHE_SCHEMA = "12"  # 12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
+CACHE_SCHEMA = "13"  # 13: 作業ディレクトリの信頼を付け、有効設定とスキル発火の集計用項目を記録。12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
 
 
 @dataclass
@@ -492,39 +493,62 @@ class Runner(JudgePhase):
                     shutil.copytree(task.fixture, tp.workdir, dirs_exist_ok=True)
                 else:
                     shutil.copy2(task.fixture, tp.workdir / task.fixture.name)
+            fixture_before = snapshot(tp.workdir) if profile.install else {}
             env = build_env(profile, tp, adapter.config_env)
             if profile.copy_credentials:
                 copy_credentials(profile.agent, tp)
             run_install(profile, tp, env)
+            if profile.trust_workdir and tp.config_dir.resolve() != tp.config_dir:
+                raise RuntimeError(f"{tp.config_dir}: 信頼の設定先が一時設定ディレクトリを指していません")
+            trust = effective.seed_trust(profile.agent, tp.config_dir, tp.workdir) if profile.trust_workdir else []
+            before = snapshot(tp.workdir)
+            expected = effective.expected_parts(profile.agent, tp.home, tp.config_dir, tp.workdir, trusted=bool(trust))
+            installed = effective.installed_files(tp.home, tp.workdir, fixture_before if profile.install else before, before)
+            misplaced = effective.misplaced(profile.agent, tp.home, tp.config_dir, profile.isolate_home)
         except Exception as e:
             rec.error = {"type": "harness_error", "message": str(e)[:1000]}
             rec.valid = False
             return rec
-        before = snapshot(tp.workdir)
         tests_before = capture_tests(tp.workdir)  # 改ざんの基準（エージェントを起動する直前の作業ツリー）
         ph = placeholders(tp, profile)
-        cmd = adapter.build_cmd(task, profile, tp.workdir, [fill(a, ph) for a in profile.extra_args])
-        if sandbox_mode(profile) == "bwrap":
-            cmd = sandbox_cmd(cmd, tp, env, profile, n_exe=len(adapter.exe))
-        if self.interrupted.is_set():  # 準備（install など）の間に Ctrl-C された → エージェントを起動しない
-            rec.valid, rec.error = False, {"type": "interrupted", "message": "Ctrl-C で中断"}
-            return rec
-        pr = run_process(cmd, tp.workdir, env, task.prompt, tp.stdout, tp.stderr, task.timeout_s)
-        rec.wall_ms = pr.wall_ms
-        rec.meta["sandbox"] = sandbox_mode(profile)
-        if pr.log_truncated or any(log.is_file() and log.stat().st_size > _SOLVER_LOG_LIMIT for log in (tp.stdout, tp.stderr)):
-            parsed = adapter.parse(_solver_accounting_lines(tp.stdout), profile, usage_only=True)
-            rec.tokens, rec.cost_usd, rec.cost_source = parsed.tokens, parsed.cost_usd, parsed.cost_source
-            # 出力量は solver（エージェント・評価対象のフック・スキル）が決める。失敗しそうな試行で大量に出力すれば除外される、という
-            # 抜け道を作らないため、除外（harness_error）にはせず、有効な試行の不合格として数える（使用量は上で計上済み）
-            rec.error = {"type": "log_overflow", "message": "solver のログが解析上限（16 MiB）を超えたため不合格として数えます"}
-            rec.valid, rec.invalid_reason = True, None
-            rec.passed, rec.cmp_passed, rec.score, rec.cmp_score = False, False, 0.0, 0.0
-            rec.failure_tags = ["log_overflow"]
-            return rec
-        out_lines = tp.stdout.read_text(encoding="utf-8", errors="replace").splitlines() if tp.stdout.exists() else []
-        stderr = tp.stderr.read_text(encoding="utf-8", errors="replace") if tp.stderr.exists() else ""
-        parsed = adapter.parse(out_lines, profile)
+        extra = [fill(a, ph) for a in profile.extra_args]
+        argv = adapter.build_cmd(task, profile, tp.workdir, extra)
+        chosen, undeclared = route_variables(profile, dict(os.environ))
+        observed, stderr = None, ""
+        try:
+            if profile.agent == "codex" and not self.interrupted.is_set():
+                # 読み込みだけを調べる費用 0 のコマンドは、試行の環境を使ってホスト側で実行する
+                observed = effective.observe_codex(adapter.exe, env, tp.workdir, extra)
+            if self.interrupted.is_set():  # 準備の間に Ctrl-C された → エージェントを起動しない
+                rec.valid, rec.error = False, {"type": "interrupted", "message": "Ctrl-C で中断"}
+                return rec
+            cmd = sandbox_cmd(argv, tp, env, profile, n_exe=len(adapter.exe)) if sandbox_mode(profile) == "bwrap" else argv
+            pr = run_process(cmd, tp.workdir, env, task.prompt, tp.stdout, tp.stderr, task.timeout_s)
+            rec.wall_ms = pr.wall_ms
+            rec.meta["sandbox"] = sandbox_mode(profile)
+            if pr.log_truncated or any(log.is_file() and log.stat().st_size > _SOLVER_LOG_LIMIT for log in (tp.stdout, tp.stderr)):
+                parsed = adapter.parse(_solver_accounting_lines(tp.stdout), profile, usage_only=True)
+                rec.tokens, rec.cost_usd, rec.cost_source = parsed.tokens, parsed.cost_usd, parsed.cost_source
+                # 出力量は solver（エージェント・評価対象のフック・スキル）が決める。失敗しそうな試行で大量に出力すれば除外される、という
+                # 抜け道を作らないため、除外（harness_error）にはせず、有効な試行の不合格として数える（使用量は上で計上済み）
+                rec.error = {"type": "log_overflow", "message": "solver のログが解析上限（16 MiB）を超えたため不合格として数えます"}
+                rec.valid, rec.invalid_reason = True, None
+                rec.passed, rec.cmp_passed, rec.score, rec.cmp_score = False, False, 0.0, 0.0
+                rec.failure_tags = ["log_overflow"]
+                return rec
+            out_lines = tp.stdout.read_text(encoding="utf-8", errors="replace").splitlines() if tp.stdout.exists() else []
+            stderr = tp.stderr.read_text(encoding="utf-8", errors="replace") if tp.stderr.exists() else ""
+            parsed = adapter.parse(out_lines, profile)
+            if profile.agent == "claude_code":
+                observed = effective.observed_from_init(parsed.meta)
+        finally:
+            rec.effective = effective.record(
+                agent=profile.agent, cli_version=rec.cli_version, argv=argv, isolate_home=profile.isolate_home,
+                config_env=adapter.config_env, env_set=list(profile.env), env_unset=profile.env_unset,
+                route_vars=chosen + undeclared, trust_paths=trust, trust_enabled=profile.trust_workdir,
+                installed=installed, expected=expected, observed=observed, misplaced_notes=misplaced, stderr=stderr,
+            )
+            replace_text(tp.root / "effective_config.json", json.dumps(rec.effective, ensure_ascii=False, indent=2))
         etype, emsg = parsed.error_type, parsed.error_message
         if pr.launch_error:
             etype, emsg = "launch_failed", pr.launch_error

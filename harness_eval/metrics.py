@@ -3,6 +3,7 @@
 - 試行スコア   = 合格したグレーダーの重み付き割合（not_run は分母から除外）
 - 試行の合格   = スコア 1.0 かつ 失敗扱いの異常終了なし
 - pass@1       = タスク内の有効試行のうち合格した割合（全体はタスク平均）
+- pass@k       = k 回のうち少なくとも 1 回合格する確率。1 − C(n−c,k)/C(n,k) のタスク平均
 - pass^k       = タスク内で k 回連続で合格する確率。有効試行 n 回・合格 c 回のとき C(c,k)/C(n,k)。
                  n = k なら「k 試行すべて合格なら 1、そうでなければ 0」と同じ。n < k のタスクは算出しない。
 - 比較用（*_cmp）= 配布物がないと通らない判定（skill_used / subagent_used / hook_used で 1 回以上を要求）を
@@ -164,6 +165,75 @@ def pass_hat_k(n: int, c: int, k: int) -> float | None:
     return comb(c, k) / comb(n, k)
 
 
+def pass_at_k(n: int, c: int, k: int) -> float | None:
+    """k 回のうち少なくとも 1 回合格する確率の不偏推定。有効試行 n 回、合格 c 回。"""
+    if k <= 0 or n < k:
+        return None
+    return 1.0 if n - c < k else 1 - comb(n - c, k) / comb(n, k)
+
+
+def wilson(c: int, n: int) -> list[float] | None:
+    """割合 c/n の Wilson スコア区間（95%）。"""
+    if n <= 0:
+        return None
+    z = 1.959964
+    p = c / n
+    den = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / den
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return [0.0 if c == 0 else mid - half, 1.0 if c == n else mid + half]
+
+
+def trigger_stats(records: list[TrialRecord]) -> dict[str, Any]:
+    """有効試行の skill_used 判定ごとに、対象を呼び出したかを数える。"""
+    positive = invoked = negative = false_triggers = 0
+    detections: set[str] = set()
+    for rec in records:
+        if not rec.valid:
+            continue
+        for grader in rec.grader_results or []:
+            if not isinstance(grader, dict):
+                continue
+            target, trigger = grader.get("target"), grader.get("trigger")
+            if grader.get("type") != "skill_used" or not isinstance(target, str) or trigger not in ("positive", "negative"):
+                continue
+            called = any(name == target or name.endswith(":" + target) for name in rec.skill_calls)
+            detections.add(rec.skill_detection)
+            if trigger == "positive":
+                positive += 1
+                invoked += called
+            else:
+                negative += 1
+                false_triggers += called
+    detection = "mixed" if len(detections) > 1 else next(iter(detections), None)
+    return {
+        "positive": positive, "invoked": invoked,
+        "invocation_rate": invoked / positive if positive else None,
+        "invocation_rate_ci": wilson(invoked, positive),
+        "negative": negative, "false_triggers": false_triggers,
+        "false_trigger_rate": false_triggers / negative if negative else None,
+        "false_trigger_rate_ci": wilson(false_triggers, negative),
+        "detection": detection,
+    }
+
+
+def harness_load(records: list[TrialRecord]) -> dict[str, Any]:
+    """読み込みを確認できた試行と、期待した部品が足りなかった試行を数える。"""
+    checked = with_missing = 0
+    missing: dict[str, Counter[str]] = defaultdict(Counter)
+    for rec in records:
+        parts = (rec.effective or {}).get("missing")
+        if not isinstance(parts, dict) or all(names is None for names in parts.values()):
+            continue
+        checked += 1
+        with_missing += any(parts.values())
+        for kind, names in parts.items():
+            if names:
+                missing[kind].update(dict.fromkeys(names, 1))
+    return {"checked": checked, "with_missing": with_missing,
+            "missing": {kind: dict(counts) for kind, counts in missing.items()}}
+
+
 def _mean(xs: Iterable[float | None]) -> float | None:
     v = [x for x in xs if x is not None]
     return mean(v) if v else None
@@ -195,6 +265,7 @@ def summarize(records: list[TrialRecord], k: int) -> dict[str, Any]:
         tasks.setdefault(pid, {})[tid] = {
             "trials": len(rs), "valid": n, "passed": c, "excluded": len(rs) - n,
             "pass_at_1": (c / n) if n else None, "pass_hat_k": pass_hat_k(n, c, k),
+            "pass_at_k": pass_at_k(n, c, k),
             "mean_score": _mean(r.score for r in valid),
             "pass_at_1_cmp": (cc / nc) if nc else None, "pass_hat_k_cmp": pass_hat_k(nc, cc, k),
             "mean_score_cmp": _mean(r.cmp_score for r in cmp),
@@ -223,12 +294,16 @@ def summarize(records: list[TrialRecord], k: int) -> dict[str, Any]:
             comps["mcp"].update(r.meta.get("mcp_servers") or [])
             comps["agents"].update(map(str, r.meta.get("loaded_agents") or []))
         tv = tasks.get(pid, {})
+        # 有効なタスクごとの pass@1 を復元抽出する。
+        pass_at_1_ci = paired_bootstrap([v["pass_at_1"] for v in tv.values() if v["pass_at_1"] is not None])
         profiles[pid] = {
             "agent": rs[0].agent, "cli_version": rs[0].cli_version, "profile_hash": rs[0].profile_hash,
             "models": sorted({str(r.meta.get("model")) for r in rs if r.meta.get("model")}),
             "trials": len(rs), "valid": len(valid), "excluded": len(rs) - len(valid),
             "excluded_reasons": dict(excl), "passed": len(passed),
             "pass_at_1": _mean(v["pass_at_1"] for v in tv.values()),
+            "pass_at_1_ci": [pass_at_1_ci.low, pass_at_1_ci.high] if pass_at_1_ci.low is not None else None,
+            "pass_at_k": _mean(v["pass_at_k"] for v in tv.values()),
             "pass_hat_k": _mean(v["pass_hat_k"] for v in tv.values()),
             "pass_hat_k_tasks": sum(1 for v in tv.values() if v["pass_hat_k"] is not None),
             "tasks": len(tv), "mean_score": _mean(r.score for r in valid),
@@ -243,6 +318,8 @@ def summarize(records: list[TrialRecord], k: int) -> dict[str, Any]:
             "failure_tags": dict(tags.most_common()),
             "cached_trials": sum(r.from_cache for r in rs),
             "components": {k2: sorted(v) for k2, v in comps.items()},
+            "trigger": trigger_stats(rs),
+            "harness_load": harness_load(rs),
         }
     return {"k": k, "profiles": profiles, "tasks": tasks}
 

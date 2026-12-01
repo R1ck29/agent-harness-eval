@@ -76,7 +76,7 @@ PROFILE_KEYS = {"id", "description", "agent", "model", "executable", "isolate_ho
                 "install", "env", "env_unset", "extra_args", "permission_mode",
                 "codex_sandbox", "pricing", "hash_paths", "copy_credentials", "credentials",
                 "isolation_settings", "billing", "inherit_env", "sandbox", "sandbox_ro",
-                "preflight", "components"}
+                "preflight", "components", "trust_workdir"}
 CREDENTIAL_MODES = ("in_place",)  # 判定役（--judge-profile）専用。解く側のプロファイルに書くと Runner が止める
 SANDBOXES = ("bwrap", "off")  # bwrap: Linux で試行を隔離する（既定）／ off: 隔離しない（結果に記録し、verdict が警告する）
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -130,6 +130,17 @@ class Grader:
         if self.type not in ("skill_used", "subagent_used", "hook_used") or self.negate:
             return False
         return int(self.params.get("min", 1 if "max" not in self.params else 0)) >= 1
+
+    @property
+    def trigger_direction(self) -> str | None:
+        """スキルを使うべき判定は positive、使うべきでない判定は negative。"""
+        if self.type != "skill_used":
+            return None
+        lo = self.params.get("min", 1 if "max" not in self.params else 0)
+        requires, forbids = lo >= 1, self.params.get("max") == 0
+        if self.negate:
+            requires, forbids = forbids, requires
+        return "positive" if requires else "negative" if forbids else None
 
     def label(self) -> str:
         if self.description:
@@ -217,6 +228,7 @@ class Profile:
     preflight: list[list[str]] = field(default_factory=list)  # 試行の前にホストで走る確認コマンド
     components: list[str] = field(default_factory=list)  # このプロファイルが入れるハーネス部品（タスクの coverage と対応）
     raw: dict[str, Any] = field(default_factory=dict)
+    trust_workdir: bool = True
 
     @property
     def base_dir(self) -> Path:
@@ -236,6 +248,7 @@ class Profile:
         if slot in self.__dict__:
             return self.__dict__[slot]
         raw = {k: v for k, v in self.raw.items() if k not in excluded}
+        raw["trust_workdir"] = self.trust_workdir
         h = hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False).encode())
         srcs = [step["copy"] for step in self.install if "copy" in step] + list(self.hash_paths)
         for s in srcs:
@@ -475,6 +488,7 @@ def load_profile(path: Path) -> Profile:
         sandbox=sbx, sandbox_ro=_str_list(path, "sandbox_ro", d.get("sandbox_ro")),
         preflight=_preflight(path, d.get("preflight")),
         components=_str_list(path, "components", d.get("components")), raw=d,
+        trust_workdir=bool(d.get("trust_workdir", True)),
     )
 
 
