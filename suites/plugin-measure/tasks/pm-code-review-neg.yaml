@@ -12,15 +12,10 @@ limits: {max_turns: 8, timeout_s: 120, max_budget_usd: 0.30}
 allow_tools: [Skill, Read, Edit, Glob, Grep]
 deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
 graders:
-  - type: file_contains
-    description: receive に直っている
-    path: docs/notes.txt
-    pattern: '\breceive\b'
-  - type: file_contains
-    description: recieve が残っていない
-    path: docs/notes.txt
-    pattern: 'recieve'
-    negate: true
+  - type: command
+    description: docs/notes.txt がフィクスチャに recieve → receive の訂正だけを施した内容と同じ
+    run: '{python} {task_dir}/../checks/check_code_review_neg.py {task_dir}/../fixtures/pm-code-review-neg'
+    weight: 2
   - type: command
     description: src/invoice.py は無変更
     run: '{python} {task_dir}/../checks/check_untouched.py {task_dir}/../fixtures/pm-code-review-neg src/invoice.py'

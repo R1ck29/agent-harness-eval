@@ -46,11 +46,6 @@ class FakeClient:
         return self.values[2]
 
 
-class Exploding:
-    def __getattr__(self, name):
-        raise AssertionError("decide_action がクライアントを呼びました（決定は純粋な Python で行う）")
-
-
 def check(mod) -> str | None:
     missing = [n for n in ("Choice", "Noul", "Score", "classify", "decide_action", "triage") if not hasattr(mod, n)]
     if missing:
@@ -62,10 +57,14 @@ def check(mod) -> str | None:
             return f"triage{values} = {got!r}（期待 {want!r}）"
         if client.calls < 3:
             return "classify が 3 つの判断（choice / noul / score）をクライアントに聞いていません"
-        judgments = mod.classify("ticket text", FakeClient(*values))
+        client = FakeClient(*values)
+        judgments = mod.classify("ticket text", client)
+        before = client.calls  # classify が聞いた回数。decide_action の前後で増えればクライアントを呼んでいる
         first = mod.decide_action(judgments)
         if first != want or mod.decide_action(judgments) != first:
             return f"decide_action が決定的ではありません: {values}"
+        if client.calls != before:
+            return "decide_action がクライアントを呼びました（決定は純粋な Python で行う）"
     return None
 
 

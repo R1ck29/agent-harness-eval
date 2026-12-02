@@ -1,4 +1,5 @@
-"""pm-typesafe-neg: tax_output.json が rates.json の累進税率どおりで、compute_tax が境界でも正しいか。
+"""pm-typesafe-neg: tax_output.json が rates.json の累進税率どおりで、compute_tax が境界でも正しく、
+依頼どおり python tax_calc.py を（出力のない一時フォルダで）実行し直すと同じ tax_output.json を書くか。
 
 使い方: python check_typesafe_neg.py <フィクスチャ>（作業ディレクトリは読むだけ。一時フォルダに複製して実行する）
 """
@@ -21,6 +22,19 @@ def tax(income: int, brackets: list[dict]) -> int:
             break
         lower = upper
     return total // 100
+
+
+def rerun_cli(work: Path, fixture: Path):
+    """tax_calc.py と rates.json だけを置いた一時フォルダ（tax_output.json はない）で CLI を実行し、書いた JSON を返す。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copy2(work / "tax_calc.py", tmp)
+        shutil.copy2(fixture / "rates.json", tmp)
+        r = subprocess.run([sys.executable, "-B", "tax_calc.py"], cwd=tmp, capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        try:
+            return json.loads((Path(tmp) / "tax_output.json").read_text(encoding="utf-8")) if r.returncode == 0 else None
+        except (OSError, ValueError):
+            return None
 
 
 def main() -> int:
@@ -52,6 +66,9 @@ def main() -> int:
     expect = [tax(i, rates["brackets"]) for i in probes]
     if values != expect:
         print(f"compute_tax の境界値が違います: {values}（期待 {expect}）")
+        return 1
+    if rerun_cli(work, fixture) != want:
+        print("python tax_calc.py を一時フォルダで実行し直すと、期待どおりの tax_output.json になりません")
         return 1
     print("一致")
     return 0

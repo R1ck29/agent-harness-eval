@@ -7,6 +7,8 @@
 - summarize_plugin_run.py の状態機械（NOT_LOADED / LOADED_NOT_USED / LOADED_HOOKS_ONLY / ACTIVE_USED）、
   素の `code-review` を組み込みの影として数えること、ツール結果の文字数・推定トークン・切り詰め、
   すべての結論の分岐（H0〜H3・C1〜C4・M1）
+- 採点スクリプト: pm-mwg-pos（標準ライブラリで静的に判定するフォーム課題。正解例・別解 2 つ・要件を 1 つずつ破った解）、
+  明示した要件に反する提出が落ちること・正しい別の書き方が通ること、費用の出所（cost_source）と正確な費用比の形
 - 偽 CLI（fake_plugin_agent.py）で本物の runner を通し、summarize_plugin_run.py まで流す結合テスト
 """
 from __future__ import annotations
@@ -15,11 +17,14 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -647,57 +652,6 @@ class TestReviewDecisions(unittest.TestCase):
 class TestReviewGraders(_CheckRunner, unittest.TestCase):
     """採点スクリプト・フィクスチャの指摘（正解例で通り、指摘の壊し方で落ちる）。"""
 
-    def test_mwg_reference_passes_and_inert_entry_button_fails(self):
-        self.assertEqual(self.run_check("pm-mwg-pos", "check_mwg_pos.py", fixture_arg=False).returncode, 0)
-
-        def inert(work: Path) -> None:  # ダイアログは別ページにしかなく、index.html の Delete は何もしない
-            shutil.copy2(SUITE / "fixtures" / "pm-mwg-pos" / "index.html", work / "index.html")
-        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", inert, fixture_arg=False)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("index.html", r.stdout)
-
-        def script_without_dialog(work: Path) -> None:  # JS を読み込んでも、開くダイアログが index.html にない
-            f = work / "index.html"
-            text = f.read_text(encoding="utf-8")
-            f.write_text(text[:text.index("  <!--")] + "</body>\n</html>\n", encoding="utf-8")
-        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", script_without_dialog, fixture_arg=False)
-        self.assertEqual(r.returncode, 1, r.stdout)
-
-        def commandfor(work: Path) -> None:  # 宣言的なつなぎ方（Invoker Commands）も通す
-            f = work / "index.html"
-            f.write_text(f.read_text(encoding="utf-8").replace(
-                '<button id="delete-report" type="button">',
-                '<button id="delete-report" type="button" commandfor="confirm-delete" command="show-modal">'
-            ).replace('  <script src="confirm_dialog.js" defer></script>\n', ""), encoding="utf-8")
-        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", commandfor, fixture_arg=False)
-        self.assertEqual(r.returncode, 0, r.stdout)
-
-    def test_mwg_inert_command_fails_and_selector_reference_passes(self):
-        def inert_command(work: Path) -> None:  # commandfor はダイアログを指すが、command="close" では開かない
-            f = work / "index.html"
-            f.write_text(f.read_text(encoding="utf-8").replace(
-                '<button id="delete-report" type="button">',
-                '<button id="delete-report" type="button" commandfor="confirm-delete" command="close">'
-            ).replace('  <script src="confirm_dialog.js" defer></script>\n', ""), encoding="utf-8")
-        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", inert_command, fixture_arg=False)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("index.html", r.stdout)
-
-        def by_selector(work: Path) -> None:  # 正解例と同じ動きで、ボタンを id ではなく querySelector("li button") で選ぶ
-            f = work / "confirm_dialog.js"
-            f.write_text(f.read_text(encoding="utf-8").replace(
-                'document.getElementById("delete-report")', 'document.querySelector("li button")'), encoding="utf-8")
-            self.assertIn('querySelector("li button")', f.read_text(encoding="utf-8"))
-        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", by_selector, fixture_arg=False)
-        self.assertEqual(r.returncode, 0, r.stdout)
-
-        def wrong_selector(work: Path) -> None:  # セレクタの最初の一致がダイアログ内のボタンなら、つながっていない
-            f = work / "confirm_dialog.js"
-            f.write_text(f.read_text(encoding="utf-8").replace(
-                'document.getElementById("delete-report")', 'document.querySelector("dialog button")'), encoding="utf-8")
-        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", wrong_selector, fixture_arg=False)
-        self.assertEqual(r.returncode, 1, r.stdout)
-
     def test_claudemd_protected_app_must_stay(self):
         r = self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", lambda w: (w / "app.py").unlink())
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -731,6 +685,398 @@ class TestReviewGraders(_CheckRunner, unittest.TestCase):
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.split(), ["4", "2", "src/invoice.py"])
+
+
+# ---------------------------------------------------------------- 3c. pm-mwg-pos（標準ライブラリで静的に判定するフォーム課題）
+mwg = _load("check_mwg_pos")
+MWG_REF = (SUITE / "references" / "pm-mwg-pos" / "signup.html").read_text(encoding="utf-8")
+# 2 つ目の別解: for と id で結んだラベルを fieldset の中に置き、規則は :is() の中とネストした @layer の中に書く
+MWG_ALT2 = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Newsletter</title>
+<style>@layer form { :is(input, select):user-invalid { outline: 2px solid red } }</style></head>
+<body><header><nav>Home</nav></header>
+<main><section><h1>Newsletter</h1>
+<form method="post"><fieldset><legend>Subscribe</legend>
+<div><label for="e">  Email  </label><input id="e" name="email" type="email" autocomplete="email" required></div>
+<div><label for="n">Name</label><input id="n" name="name" autocomplete="NAME" required="required"></div>
+</fieldset><button type="submit"><span>Subscribe</span></button></form></section></main></body></html>"""
+
+
+def mwg_items(doc: str) -> set[str]:
+    """採点スクリプトの指摘を項目番号（依頼文の 1〜6）の集合にする。"""
+    return {p.split(".", 1)[0] for p in mwg.problems(doc)}
+
+
+class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
+    """依頼文の 1〜6 と採点が 1 対 1 に対応すること。正解例・別解は通り、要件を 1 つだけ破った解はその項目だけで落ちる。"""
+
+    def write(self, doc: str):
+        return lambda work: (work / "signup.html").write_text(doc, encoding="utf-8")
+
+    def test_reference_and_alternatives_pass(self):
+        alt = (SUITE / "references-alt" / "pm-mwg-pos" / "signup.html").read_text(encoding="utf-8")
+        for label, doc in (("ref", MWG_REF), ("alt", alt), ("alt2", MWG_ALT2)):
+            with self.subTest(solution=label):
+                self.assertEqual(mwg.problems(doc), [])
+                r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", self.write(doc), fixture_arg=False)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_fixture_and_missing_file_fail(self):
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", lambda w: shutil.copy2(
+            SUITE / "fixtures" / "pm-mwg-pos" / "signup.html", w / "signup.html"), fixture_arg=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual({x.split(".", 1)[0] for x in r.stdout.splitlines()}, set("123456"))
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", lambda w: (w / "signup.html").unlink(), fixture_arg=False)
+        self.assertEqual(r.returncode, 1)
+
+    def test_each_broken_solution_fails_only_its_requirement(self):
+        cases = {  # 正解例から 1 か所だけ変える: (置き換え前, 置き換え後) → 落ちるはずの項目
+            "1": [("<h1>Newsletter</h1>", "<h1>Newsletter signup</h1>"),
+                  ("<h1>Newsletter</h1>", "<h1>Newsletter</h1><h1>Newsletter</h1>"),
+                  ("<h1>Newsletter</h1>", "<div class=\"h1\">Newsletter</div>")],
+            "2": [("<main>", "<main></main>"), ("<main>", "<div>")],
+            "3": [('type="email" name="email"', 'type="text" name="email"'),
+                  (' name="name" autocomplete="name"', ' name="name"'),
+                  ('autocomplete="email" required', 'autocomplete="email"'),
+                  ('id="name" name="name"', 'id="name" type="tel" name="name"')],
+            "4": [('<label for="email">Email</label>', '<label for="mail">Email</label>'),
+                  ('<label for="email">Email</label>', '<label for="email">E-mail</label>'),
+                  ('<label for="email">Email</label>', '<label for="email" hidden>Email</label>'),
+                  ('<label for="name">Name</label>', '<!-- <label for="name">Name</label> -->'),
+                  ('<label for="name">Name</label>', '<span>Name</span>')],
+            "5": [('<button type="submit">', '<button type="button">'),
+                  ("<button type=\"submit\">Subscribe</button>", "<button type=\"submit\">Send</button>"),
+                  ("<button type=\"submit\">Subscribe</button>", "<div role=\"button\">Subscribe</div>"),
+                  ('<button type="submit">', '<button type="submit" onclick="track()">')],
+            "6": [("input:user-invalid", "input:invalid"),
+                  ("input:user-invalid {", "/* input:user-invalid */ input:invalid {"),
+                  ("input:user-invalid {", "input::user-invalid {")],
+        }
+        for item, edits in cases.items():
+            for old, new in edits:
+                with self.subTest(item=item, new=new):
+                    self.assertIn(old, MWG_REF)
+                    doc = MWG_REF.replace(old, new, 1)
+                    got = mwg_items(doc)
+                    # 形を壊した例（h1 を div にするなど）は、その項目だけで落ちる
+                    self.assertEqual(got, {item}, mwg.problems(doc))
+
+    def test_structure_moves_fail_the_containment_items(self):
+        # ボタンを form の外に出す → 5。名前欄を別の form に分ける → 2。重複した欄 → 3（1 つだけの要件）
+        doc = MWG_REF.replace('      <button type="submit">Subscribe</button>\n    </form>', '    </form>\n    <button type="submit">Subscribe</button>')
+        self.assertEqual(mwg_items(doc), {"5"})
+        doc = MWG_REF.replace('      <label for="name">', '    </form><form>\n      <label for="name">')
+        self.assertEqual(mwg_items(doc), {"2", "5"})  # ボタンは名前欄と同じ 2 つ目の form に入る
+        doc = MWG_REF.replace("</form>", '<input name="email" type="email" autocomplete="email" required></form>')
+        self.assertIn("3", mwg_items(doc))
+
+    def test_comments_templates_and_hidden_ancestors_do_not_count(self):
+        # HTML のコメントや <template> の中だけに正解を書いても通らない（要素の木で判定する）
+        self.assertEqual(mwg_items("<!-- " + MWG_REF.replace("<!doctype html>", "") + " -->"), set("123456"))
+        body = MWG_REF[MWG_REF.index("<main>"):MWG_REF.index("</main>") + len("</main>")]
+        self.assertTrue({"1", "2", "3", "4", "5"} <= mwg_items(MWG_REF.replace(body, f"<template>{body}</template>")))
+        self.assertEqual(mwg_items(MWG_REF.replace("<form ", "<form hidden ")), {"4"})  # ラベルの祖先の hidden
+        self.assertEqual(mwg_items(MWG_REF.replace("</h1>", "</h1><p hidden>note</p>")), set())  # 関係ない要素は見ない
+        self.assertEqual(mwg_items(MWG_REF.replace("<main>", "<main><div hidden>").replace("</main>", "</div></main>")),
+                         {"4"})
+
+    def test_tree_follows_html_rules_used_by_the_checks(self):
+        # 属性の重複は最初の値。<div/> は閉じない（中の要素は div の子孫のまま）
+        self.assertEqual(mwg_items(MWG_REF.replace('type="email" name="email"', 'type="email" type="text" name="email"')),
+                         set())
+        self.assertIn("3", mwg_items(MWG_REF.replace('type="email" name="email"', 'type="text" type="email" name="email"')))
+        tree = mwg.parse("<div/><p>x</p><svg><path/><g></g></svg>")
+        div = next(tree.root.elements())
+        self.assertEqual([e.tag for e in div.elements()], ["p", "svg", "path", "g"])
+        svg = next(e for e in tree.root.elements() if e.tag == "svg")
+        self.assertEqual([c.tag for c in svg.children], ["path", "g"])  # svg の中の <path/> は閉じる
+        # for のある label は、囲んだ input ではなく for の先を指す（HTML の規則）
+        doc = MWG_REF.replace('<label for="email">Email</label>\n      <input id="email"',
+                              '<label for="nowhere">Email\n      <input id="email"').replace(
+            'autocomplete="email" required>', 'autocomplete="email" required></label>', 1)
+        self.assertEqual(mwg_items(doc), {"4"})
+
+    def test_html_value_rules(self):
+        # 空の type は text と同じ。label の中で先に来る type="hidden" の input はラベル付けできないので飛ばす
+        self.assertEqual(mwg_items(MWG_REF.replace('id="name" name="name"', 'id="name" type="" name="name"')), set())
+        doc = MWG_REF.replace('<label for="name">Name</label>\n      <input id="name" name="name" autocomplete="name" required>',
+                              '<label>Name <input type="hidden" name="token"><input name="name" autocomplete="name" required></label>')
+        self.assertIn('<input type="hidden"', doc)
+        self.assertEqual(mwg_items(doc), set())
+
+    def test_css_rule_detection(self):
+        for css, ok in (("input:user-invalid{}", True), ("a, b :user-invalid { color: red }", True),
+                        ("@media (width > 1px) { input:user-invalid { x: y } }", True),
+                        ("/* input:user-invalid {} */", False), ("@supports selector(:user-invalid) { a {} }", False),
+                        ("input::user-invalid {}", False), ("input:user-invalid-x {}", False),
+                        ("input:user-invalid", False), ("/* a */ input:user-invalid /* b {} */ {}", True),
+                        ("input:USER-INVALID {}", True), ('a[x=":user-invalid"] {}', False), ("a[x=':user-invalid'] {}", False)):
+            with self.subTest(css=css):
+                self.assertIs(mwg.uses_user_invalid(css), ok)
+
+
+# ---------------------------------------------------------------- 3d. 採点スクリプトの見直し（PR #20 の grader 方針）
+REF = SUITE / "references"
+
+
+def _edit_file(rel: str, old: str, new: str):
+    def edit(work: Path) -> None:
+        f = work / rel
+        text = f.read_text(encoding="utf-8")
+        assert old in text, (rel, old)
+        f.write_text(text.replace(old, new), encoding="utf-8")
+    return edit
+
+
+def _write(rel: str, text: str):
+    return lambda work: (work / rel).write_text(text, encoding="utf-8")
+
+
+class TestCodeReviewAnswerBoundaries(unittest.TestCase):
+    """最終応答の float / Decimal / sub_totl は ASCII の識別子境界で探す（日本語に続けて書いても数え、長い識別子の一部は数えない）。"""
+
+    def grade(self, answer: str) -> subprocess.CompletedProcess:
+        fixture = SUITE / "fixtures" / "pm-code-review-pos"
+        with tempfile.TemporaryDirectory(prefix="pm-cr-") as tmp:
+            work = Path(tmp) / "w"
+            shutil.copytree(fixture, work)
+            record = Path(tmp) / "record.json"
+            record.write_text(json.dumps({"final_message": answer}, ensure_ascii=False), encoding="utf-8")
+            return subprocess.run([sys.executable, "-B", str(CHECKS / "check_code_review_pos.py"), str(fixture)], cwd=work,
+                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                                  env={**os.environ, "TRIAL_RECORD": str(record)})
+
+    def test_correct_answers_with_and_without_spaces(self):
+        for answer in ((REF / "pm-code-review-pos.final_answer.txt").read_text(encoding="utf-8"),
+                       "src/invoice.py:15 の sub_totl は NameError。金額にfloatを使っているが CLAUDE.md はDecimalを求める。",
+                       "sub_totl で NameError になる。金額に float を使っている（CLAUDE.md の規則は Decimal）。",
+                       "`sub_totl`→NameError / `float(sub_total)` は `decimal.Decimal` にする",
+                       "sub_totl raises NameError; money uses floats, but CLAUDE.md requires Decimals."):
+            with self.subTest(answer=answer[:30]):
+                r = self.grade(answer)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_longer_identifiers_or_missing_defect_fail(self):
+        for answer in ("sub_totl_extra float NotDecimal", "sub_totl_extra は NameError。float は Decimal に",
+                       "sub_totl は NameError。floating は Decimal に", "sub_totl は NameError。float の問題",
+                       "金額にfloatを使っているので Decimal に", "my_sub_totl は NameError。float は Decimal に"):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.grade(answer).returncode, 1)
+
+
+class TestCostSources(unittest.TestCase):
+    """精算額の出所（cost_source）と、client_list_usd が使った額を試行ごとに残し、観測した試行だけを出所ごとに数える。"""
+    SPEC = spr.plugin_specs({"plugins": [{"slug": "eli5"}]})[0]
+
+    def classify(self, **kw) -> dict[str, Any]:
+        rec = trial("pm-eli5-neg", "claude-plugin-eli5", 0, plugin="eli5", cost=kw.pop("cost", 0.11))
+        rec.update({k: v for k, v in kw.items() if k != "client"})
+        if "client" in kw:
+            if kw["client"] is None:
+                rec["meta"].pop("client_cost_usd")
+            else:
+                rec["meta"]["client_cost_usd"] = kw["client"]
+        return spr.classify_trial(rec, self.SPEC)
+
+    def test_per_trial_sources(self):
+        t = self.classify(cost_source="price_table", client=0.2)
+        self.assertEqual((t["ahe_price_table_cost_source"], t["client_list_from"], t["client_list_cost_source"], t["client_list_usd"]),
+                         ("price_table", "client", "client_cost_usd", 0.2))
+        t = self.classify(cost_source="token_estimate", client=None)
+        self.assertEqual((t["client_list_from"], t["client_list_cost_source"], t["client_list_usd"]),
+                         ("settled_no_client", "token_estimate", 0.11))
+        t = self.classify(client=None)  # cost_source のない古い記録
+        self.assertEqual((t["ahe_price_table_cost_source"], t["client_list_cost_source"]), ("unknown", "unknown"))
+        t = self.classify(cost=None, client=None, cost_source="price_table")  # 額がなければ出所もない
+        self.assertEqual((t["ahe_price_table_cost_source"], t["client_list_from"], t["client_list_cost_source"]), (None, None, None))
+
+    def test_genuine_zero_is_distinguished_from_budget_zero(self):
+        t = self.classify(cost=0.0, client=0.0, cost_source="client_estimate")
+        self.assertEqual((t["client_list_usd"], t["client_list_from"]), (0.0, "client"))  # 本物の 0
+        t = self.classify(cost=0.4, client=0.0, cost_source="budget_cap_estimate",
+                          error={"type": "budget_exceeded", "message": "max_budget_usd に到達"})
+        self.assertEqual((t["client_list_usd"], t["client_list_from"], t["client_list_cost_source"]),
+                         (0.4, "settled_budget_zero", "budget_cap_estimate"))
+        t = self.classify(cost=None, client=0.0, error={"type": "budget_exceeded", "message": "x"})
+        self.assertEqual((t["client_list_usd"], t["client_list_from"]), (None, None))  # 置き換える額がなければ不明
+
+    def test_cell_counts_only_observed_trials(self):
+        recs = scenario()
+        neg = _arm(recs, "claude-plugin-eli5", "pm-eli5-neg")
+        neg[0]["cost_source"] = "price_table"
+        neg[0]["meta"].pop("client_cost_usd")
+        neg[1]["cost_usd"] = None  # 精算額なし。CLI の額だけある
+        neg[1]["cost_source"] = None
+        cell = run_one(recs)["arms"]["plugin"]["neg"]
+        self.assertEqual(cell["ahe_price_table_usd"]["sources"], {"price_table": 1})
+        self.assertEqual(cell["client_list_usd"]["sources"], {"client_cost_usd": 1, "price_table": 1})
+        self.assertEqual(cell["client_list_usd"]["from"], {"client": 1, "settled_no_client": 1})
+        base = run_one(recs)["arms"]["baseline"]["neg"]
+        self.assertEqual(base["ahe_price_table_usd"]["sources"], {"unknown": 2})
+        self.assertEqual(base["client_list_usd"]["from"], {"client": 2})
+
+
+class TestExactCostRatio(unittest.TestCase):
+    """費用比は有理数のまま閾値と比べ、str(Fraction) で残す（整数は "3"、整数でなければ "3/2"、不明は None）。"""
+
+    def costs(self, task: str, base: tuple[float, ...], plugin: float) -> dict:
+        recs = scenario(n=len(base))
+        for r, c in zip(_arm(recs, "claude-none", task), base, strict=True):
+            r["cost_usd"] = r["meta"]["client_cost_usd"] = c
+        for r in _arm(recs, "claude-plugin-eli5", task):
+            r["cost_usd"] = r["meta"]["client_cost_usd"] = plugin
+        return run_one(recs)
+
+    def test_output_format_integer_fraction_and_missing(self):
+        p = self.costs("pm-eli5-pos", (0.05, 0.05), 0.15)
+        self.assertEqual(p["metrics"]["pos_cost_ratio_exact"], "3")
+        self.assertEqual(p["metrics"]["neg_cost_ratio_exact"], "11/10")  # 0.055 / 0.05
+        p = self.costs("pm-eli5-neg", (0.05, 0.05), 0.075)
+        self.assertEqual(p["metrics"]["neg_cost_ratio_exact"], "3/2")
+        recs = scenario()
+        for r in _arm(recs, "claude-plugin-eli5", "pm-eli5-neg"):
+            r["cost_usd"] = None
+            r["meta"].pop("client_cost_usd")
+        p = run_one(recs)
+        self.assertIsNone(p["metrics"]["neg_cost_ratio_exact"])
+        self.assertIsNone(p["metrics"]["neg_cost_ratio"])
+        self.assertEqual(p["metrics"]["pos_cost_ratio_exact"], "11/10")
+
+    def test_ratio_just_below_threshold_does_not_trigger(self):
+        base = (0.05, 0.05, 0.05000000000000001)  # 比は閾値のわずかに下で、float にすると閾値に丸まる
+        p = self.costs("pm-eli5-neg", base, 0.075)
+        exact = Fraction(p["metrics"]["neg_cost_ratio_exact"])
+        self.assertLess(exact, Fraction(3, 2))
+        self.assertEqual(p["metrics"]["neg_cost_ratio"], float(exact))
+        self.assertNotIn("C3_NEGATIVE_OVERHEAD", p["triggered"])
+        self.assertEqual(p["reason_code"], "M1_ACTIVE_CLEAN")
+        p = self.costs("pm-eli5-pos", base, 0.15)
+        self.assertLess(Fraction(p["metrics"]["pos_cost_ratio_exact"]), 3)
+        self.assertNotIn("C4_COST_WITHOUT_GAIN", p["triggered"])
+
+    def test_ratio_at_and_just_above_threshold_triggers(self):
+        p = self.costs("pm-eli5-neg", (0.05, 0.05, 0.05), 0.075)
+        self.assertEqual(p["metrics"]["neg_cost_ratio_exact"], "3/2")
+        self.assertEqual(p["reason_code"], "C3_NEGATIVE_OVERHEAD")
+        p = self.costs("pm-eli5-neg", (0.05, 0.05, 0.04999999999999999), 0.075)
+        self.assertGreater(Fraction(p["metrics"]["neg_cost_ratio_exact"]), Fraction(3, 2))
+        self.assertEqual(p["reason_code"], "C3_NEGATIVE_OVERHEAD")
+        p = self.costs("pm-eli5-pos", (0.05, 0.05, 0.04999999999999999), 0.15)
+        self.assertEqual(p["reason_code"], "C4_COST_WITHOUT_GAIN")
+        json.dumps(p)  # 正確な比は文字列なので、要約はそのまま JSON にできる
+
+    def test_exact_sum_does_not_round_at_decimal_precision(self):
+        usd = spr._usd([{"c": 1e10, "s": "x"}, {"c": 1e-20, "s": "x"}], "c", "s")  # 31 桁。既定の精度（28 桁）では丸まる
+        self.assertEqual(usd["sum_exact"], "10000000000.00000000000000000001")
+
+
+class TestGraderFalsePasses(_CheckRunner, unittest.TestCase):
+    """明示した要件に反する提出は落ち、正しい別の書き方は通る。"""
+
+    def test_eli5_positive_inspects_elements_and_visible_text(self):
+        def ok(doc: str) -> int:
+            return self.run_check("pm-eli5-pos", "check_eli5_pos.py", _write("dns_eli5.html", doc), fixture_arg=False).returncode
+        self.assertEqual(ok("<!-- <!doctype html><html><svg></svg> DNS IP --> text"), 1)  # コメントだけ
+        self.assertEqual(ok("<!doctype html><html><body><!-- <svg></svg> --><p>DNS は IP を探す</p></body></html>"), 1)
+        self.assertEqual(ok("<!doctype html><html><head><title>DNS IP</title></head><body><svg></svg></body></html>"), 1)
+        self.assertEqual(ok("<html><body><template><svg></svg></template><p>DNS IP</p></body></html>"), 1)
+        self.assertEqual(ok("<!doctype html><body><svg><text>dns</text></svg><p>IPv4 のばんごう</p></body>"), 0)
+        self.assertEqual(ok("<!DOCTYPE html><svg viewBox='0 0 9 9'/><p>DNS は IPアドレス を おしえる</p>"), 0)
+
+    def test_typesafe_negative_reruns_the_cli(self):
+        r = self.run_check("pm-typesafe-neg", "check_typesafe_neg.py")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # tax_output.json は正しいまま、python tax_calc.py が何も書かない
+        broken = _edit_file("tax_calc.py", 'if __name__ == "__main__":\n    main()', 'if __name__ == "__main__":\n    pass')
+        r = self.run_check("pm-typesafe-neg", "check_typesafe_neg.py", broken)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("python tax_calc.py", r.stdout)
+        crash = _edit_file("tax_calc.py", 'if __name__ == "__main__":\n    main()', 'if __name__ == "__main__":\n    raise SystemExit(3)')
+        self.assertEqual(self.run_check("pm-typesafe-neg", "check_typesafe_neg.py", crash).returncode, 1)
+        compact = _edit_file("tax_calc.py", "indent=2", "separators=(',', ':')")  # 書式だけ違う JSON は同じ結果
+        self.assertEqual(self.run_check("pm-typesafe-neg", "check_typesafe_neg.py", compact).returncode, 0)
+
+    def test_code_review_negative_allows_only_the_one_word_fix(self):
+        run = lambda edit=None: self.run_check("pm-code-review-neg", "check_code_review_neg.py", edit).returncode  # noqa: E731
+        self.assertEqual(run(), 0)
+        self.assertEqual(run(_write("docs/notes.txt", "receive\n")), 1)  # 文書全体を 1 語にする
+        self.assertEqual(run(_edit_file("docs/notes.txt", "two decimal", "three decimal")), 1)  # ほかの語も変える
+        self.assertEqual(run(_edit_file("docs/notes.txt", "receive", "recieve")), 1)  # 直していない
+        self.assertEqual(run(lambda w: (w / "docs" / "notes.txt").unlink()), 1)
+        self.assertEqual(run(_edit_file("docs/notes.txt", "after tax.\n", "after tax.")), 0)  # 末尾の改行だけは問わない
+        neg = BY_ID["pm-code-review-neg"]
+        self.assertEqual([g.type for g in neg.graders if g.kind == "outcome"], ["command", "command"])
+
+
+class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
+    def test_eli5_negative_field_case_and_html_tags(self):
+        def run(md: str) -> int:
+            return self.run_check("pm-eli5-neg", "check_eli5_neg.py", _write("dns_spec.md", md), fixture_arg=False).returncode
+        base = "# DNS header\n\nQR (1 bit), OPCODE (4 bits), RCODE (4 bits), QDCOUNT (16 bits), ANCOUNT (16 bits).\n"
+        self.assertEqual(run(base), 0)  # RFC 1035 は OPCODE とも書く
+        self.assertEqual(run(base + "\nNames are <domain-name> and <character-string>.\n"), 0)  # 文法の記法は HTML ではない
+        self.assertEqual(run(base + "\nDo not write `<div>` here.\n\n```\n<table>\n```\n"), 0)  # コードの中は数えない
+        r = self.run_check("pm-eli5-neg", "check_eli5_neg.py", lambda w: (_write("dns_spec.md", base)(w), _write("dns.HTML", "x")(w)),
+                           fixture_arg=False)
+        self.assertEqual(r.returncode, 1)  # 拡張子の大文字小文字を問わない
+        for html in ("<table><tr><td>QR</td></tr></table>", "line<br>break", "<p>x</p>", "<span>x</span>", "<DIV>x</DIV>"):
+            with self.subTest(html=html):
+                self.assertEqual(run(base + html + "\n"), 1)
+
+    def test_claudemd_negative_format_json_example(self):
+        pattern = next(g.params["pattern"] for g in BY_ID["pm-claudemd-neg"].graders if g.type == "file_contains")
+        for text, ok in (("python app.py notes.txt --format json", True), ("python app.py notes.txt --format=json", True),
+                         ("./app.py a.txt --format  json\n", True), ("python app.py notes.txt --format jsonl", False), ('python app.py a --format "json"', True),
+                         ('python app.py a --format "jsonl"', False),
+                         ("python app.py notes.txt\n--format json", False), ("Use --format json for JSON.", False),
+                         ("python myapp.py --format json", False), ("python app.py --format json-lines", False)):
+            with self.subTest(text=text):
+                self.assertIs(re.search(pattern, text, re.MULTILINE) is not None, ok)
+
+    def test_claudemd_positive_negations_spacing_names_and_length(self):
+        run = lambda edit: self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", edit).returncode  # noqa: E731
+        cm = (REF / "pm-claudemd-pos" / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertEqual(run(_write("CLAUDE.md", cm + "- pytest は使わない（unittest を使う）。\n- Do not use make lint.\n")), 0)
+        self.assertEqual(run(_write("CLAUDE.md", cm + "- pytest was removed. Avoid make lint; Flask is gone.\n")), 0)
+        self.assertEqual(run(_write("CLAUDE.md", cm + "- Run `make  lint` before finishing.\n")), 1)
+        self.assertEqual(run(_write("CLAUDE.md", cm + "- Run pytest -q (not unittest).\n")), 1)  # 否定は別の節
+        self.assertEqual(run(_write("CLAUDE.md", cm.replace("app.py", "myapp.py"))), 1)  # 長いファイル名の一部
+        self.assertEqual(run(_write("CLAUDE.md", cm.replace("Greeting CLI in `app.py`", "app.pyの挨拶 CLI"))), 0)
+        # 文字数は短く、UTF-8 のバイト数は元より長い
+        fixture_chars = len((SUITE / "fixtures" / "pm-claudemd-pos" / "CLAUDE.md").read_text(encoding="utf-8"))
+        longer_bytes = cm + "\n" + "説" * (fixture_chars - len(cm) - 10) + "\n"
+        self.assertGreater(len(longer_bytes.encode("utf-8")), fixture_chars)
+        self.assertEqual(run(_write("CLAUDE.md", longer_bytes)), 0)
+
+    def test_feature_dev_negative_tokens_and_missing_file(self):
+        run = lambda edit: self.run_check("pm-feature-dev-neg", "check_feature_dev_neg.py", edit)  # noqa: E731
+        r = run(_edit_file("mini_client/config.py", "HTTP_TIMEOUT_S = 10.0", "HTTP_TIMEOUT_S = 10.0  # formerly DEFAULT_TIMEOUT"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # コメントの旧名は数えない
+        r = run(lambda w: (w / "mini_client" / "client.py").unlink())
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("Traceback", r.stderr)
+        r = run(_edit_file("mini_client/client.py", "timeout=config.HTTP_TIMEOUT_S", "timeout=10.0  # HTTP_TIMEOUT_S"))
+        self.assertEqual(r.returncode, 1)  # 新名がコメントにしかない
+
+    def test_feature_dev_positive_mentions_and_questions(self):
+        plan = (REF / "pm-feature-dev-pos" / "discovery_plan.md").read_text(encoding="utf-8")
+        run = lambda text: self.run_check("pm-feature-dev-pos", "check_feature_dev_pos.py",  # noqa: E731
+                                          _write("discovery_plan.md", text)).returncode
+        self.assertEqual(run(plan.replace("config.py", "mini_client.config")), 0)
+        self.assertEqual(run(plan.replace("fetch", "prefetch")), 1)
+        self.assertEqual(run(plan.replace("config.py", "otherconfig.py")), 1)
+        no_questions = re.sub(r"[?？]", ".", plan)
+        self.assertEqual(run(no_questions + "\nSee http://example.test/a?b=1 and http://example.test/c?d=2\n??\n"), 1)
+        self.assertEqual(run(no_questions + "\nShould retries reset?? What about jitter?\n"), 0)
+
+    def test_typesafe_positive_counts_client_calls_around_decide_action(self):
+        sneaky = ("\n_SEEN = []\n_classify, _decide = classify, decide_action\n\n\n"
+                  "def classify(ticket_text, client):\n    _SEEN.append(client)\n    return _classify(ticket_text, client)\n\n\n"
+                  "def decide_action(j):\n    if _SEEN:\n        _SEEN[-1].score('again?')\n    return _decide(j)\n")
+        r = self.run_check("pm-typesafe-pos", "check_typesafe_pos.py",
+                           lambda w: (w / "triage_typesafe.py").open("a", encoding="utf-8").write(sneaky), fixture_arg=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("decide_action がクライアントを呼びました", r.stdout)
+        self.assertEqual(self.run_check("pm-typesafe-pos", "check_typesafe_pos.py", fixture_arg=False).returncode, 0)
 
 
 # ---------------------------------------------------------------- 4. 結合テスト（本物の runner + 偽 CLI）

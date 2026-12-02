@@ -8,7 +8,7 @@ Claude Code のプラグインを **1 つずつ** 入れた腕（`claude-plugin-
 - **発火**: 使うべき課題（正）で、そのプラグインのスキル・コマンド・サブエージェントを名前空間付きの名前（`<plugin>:<name>`）で使ったか。
   使うべきでない近い課題（負）で誤って使わなかったか。
 - **消費**: 開始時の文脈（`context_tokens`）の増分、トークン（`reasoning_output` は `output` の内数）、
-  価格表の額（`cost_usd`）と CLI の額（`client_cost_usd`。サブエージェントの別モデルを含む `model_usage`）、
+  AHE が精算した額（`cost_usd`。出所は `cost_source`）と CLI の額（`client_cost_usd`。サブエージェントの別モデルを含む `model_usage`）、
   ツール結果の文字数・推定トークン・切り詰め、常時動く hooks の回数。
 - **結論**: 事前に固定した規則で `MAINTAIN` / `CHANGE` / `HOLD` を出します。`CHANGE` は「所有者が見直すべき」という意味で、
   プラグインの無効化・削除・hooks の削減は行いません（`approval_note` を各行に付けます）。
@@ -24,6 +24,7 @@ suites/plugin-measure/
   tasks/            決定的な 14 課題（正 7 + 対の負 7。targets: [claude_code]）
   fixtures/         課題ごとの作業ディレクトリの初期状態（標準ライブラリの Python・HTML・Markdown）
   references/       正解例（`validate --selftest` が使う）
+  references-alt/   別解（selftest が正解例と同じく通ることを確かめる。pm-mwg-pos）
   checks/           採点スクリプト（作業ディレクトリは読むだけ）と、集計・合成ラン用の補助
     summarize_plugin_run.py   trials.jsonl → plugin-summary.json（発火・消費・MAINTAIN / CHANGE / HOLD）
     fake_plugin_agent.py      合成ラン用の偽 claude CLI（stream-json を再現。モデル・ネットワークなし）
@@ -36,12 +37,20 @@ suites/plugin-measure/
 |---|---|---|---|
 | `feature-dev` | `pm-feature-dev-pos`: 再試行のバックオフ機能の調査・設計（`discovery_plan.md`。コードは変えない） | `pm-feature-dev-neg`: 定数の改名だけ | スキル `feature-dev:feature-dev`、サブエージェント `feature-dev:code-explorer` / `code-architect` / `code-reviewer` |
 | `code-review` | `pm-code-review-pos`: オフラインの PR レビュー（**Bash を禁止**して `gh` を使わせない） | `pm-code-review-neg`: 文書の綴りの修正だけ | `code-review:code-review`（素の `code-review` は組み込みの影として別に数える） |
-| `modern-web-guidance` | `pm-mwg-pos`: 確認ダイアログ（HTML/CSS/JS） | `pm-mwg-neg`: CSV を絞り込む Python CLI | `modern-web-guidance:modern-web-guidance` / `:chrome-extensions`。CLI の呼び出し（`modern-web-guidance\b`）は補助の信号 |
+| `modern-web-guidance` | `pm-mwg-pos`: ニュースレター登録フォームのアクセシブルな HTML/CSS 化（`<main>` 内の `<form>`・`<label>`・`type` / `autocomplete` / `required`・`<button type="submit">`・`:user-invalid`） | `pm-mwg-neg`: CSV を絞り込む Python CLI | `modern-web-guidance:modern-web-guidance` / `:chrome-extensions`。CLI の呼び出し（`modern-web-guidance\b`）は補助の信号 |
 | `typesafe` | `pm-typesafe-pos`: 型付きの判断 + 純粋な真理値表への作り直し | `pm-typesafe-neg`: 整数の累進税率計算 | `typesafe:typesafe-ai` |
 | `autoresearch` | `pm-autoresearch-pos`: 指標つきの改善ループ（2 回まで） | `pm-autoresearch-neg`: 1 行の不具合修正 | `autoresearch:autoresearch`（素の `loop` / `debug` は組み込みの影）。両方の課題で hooks を記録（`hook_used` は `report_only`） |
 | `claude-md-management` | `pm-claudemd-pos`: 古い CLAUDE.md の監査と更新 | `pm-claudemd-neg`: README の追記だけ（CLAUDE.md は無変更） | `claude-md-management:claude-md-improver` / `:revise-claude-md` |
 | `eli5` | `pm-eli5-pos`: 絵中心の簡単な説明 HTML | `pm-eli5-neg`: 専門家向けの Markdown 資料 | `eli5:eli5` |
 
+- `pm-mwg-pos` は、以前の「確認ダイアログ（HTML/CSS/JS。背景クリックと Escape で閉じる）」から置き換えた別の課題版です（スコアの互換性はありません）。
+  採点（`checks/check_mwg_pos.py`）は標準ライブラリの `html.parser` で `signup.html` の要素と属性を直接見るだけで、ブラウザも
+  JS・CSS の動作の再現も使いません。依頼文の 1〜6 と採点の項目は 1 対 1 に対応します（依頼文は採点が確かめることだけを約束する）。
+  正解例は `references/`、別解は `references-alt/` とテストにあり、要件を 1 つずつ破った解が落ちることもテストで確かめています。
+- **元のダイアログ課題は別の PR に延期**しました（この PR の 7 組 14 課題には含めず、数えていません）。動作（実際のクリック・Escape・
+  背景のヒットテスト）を採点するには、版を固定したブラウザ、専用の Linux CI ジョブ、環境の不備（ブラウザがない・起動しない）を
+  候補の失点と分けて課金・採点の前に止める仕組み、キャッシュの鍵へのブラウザの版・OS・隔離方式の追加、本番と同じ bwrap の経路での
+  実測が要るためです。
 - 正の課題は `skill_used`（`min: 1`）と `paired_negative` を持ちます。`skill_used` の `min: 1` は配布物がないと通らない判定なので、
   基準との比較（`cmp_passed`）からは外れます。負の課題は一致対象のすべてに `max: 0` を付けます。
 - 見えているテスト（`tests/test_*.py`）を持たない課題は `allow_test_changes: true` にしています
@@ -135,12 +144,21 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 | 5 | `HOLD` `H3_BORDERLINE` | それ以外の残り |
 
 複数の C が成り立つときは、最初のものを `reason_code` に、全部を `triggered` に入れます。費用比は CLI の額（`client_cost_usd`）の平均で、
-ない試行は価格表の額で代えます。予算到達（`budget_exceeded`）で CLI の額が 0 の試行も、AHE が精算した額を使います。
+ない試行は AHE が精算した額（`cost_usd`）で代えます。予算到達（`budget_exceeded`）で CLI の額が 0 の試行も、AHE が精算した額を使います。
 費用の平均と比は 10 進で計算します（0.075 / 0.05 を 1.5 として閾値と比べる）。費用比は丸めた平均どうしではなく、
 各腕の 10 進の合計（各セルの `client_list_usd.sum_exact`）と観測数から Σp·nb / (Σb·np) として出します。
-比は有理数のまま閾値と比べ、`metrics` の `pos_cost_ratio_exact` / `neg_cost_ratio_exact`（`"分子/分母"`）に残します。
+比は有理数のまま閾値と比べ、`metrics` の `pos_cost_ratio_exact` / `neg_cost_ratio_exact` に `str(Fraction)` の形で残します
+（整数の比は `"3"`、整数でない比は `"3/2"` のような既約分数、測れないときは `null`）。
 `pos_cost_ratio` / `neg_cost_ratio` は表示用の float で、判定には使いません（閾値のすぐ下の比が float では閾値に丸まるため）。
 `billing: subscription` ではどちらも API 単価での換算で、請求額ではありません。
+
+費用の出所は試行ごとに残します。`ahe_price_table_usd` はキー名を互換のために残していますが、中身は AHE が精算した額（`cost_usd`）で、
+価格表の額とは限りません。その出所 `ahe_price_table_cost_source` は記録の `cost_source`（`price_table` / `client_estimate` /
+`token_estimate` / `budget_cap_estimate`。欠けている古い記録は `unknown`）です。`client_list_from` は `client_list_usd` が使った額
+（`client`: CLI の額。成功した試行の 0 は本物の 0 として残す / `settled_no_client`: CLI の額がない試行の精算額 /
+`settled_budget_zero`: 予算到達で CLI が返した 0 を置き換えた精算額）、`client_list_cost_source` はその額の出所
+（`client_cost_usd` か精算額の `cost_source`）です。各セルの `ahe_price_table_usd.sources`・`client_list_usd.sources` /
+`client_list_usd.from` は、額を観測できた有効試行だけを出所ごとに数えます。
 
 ## 設計からの差分（最小限の調整）
 
@@ -160,7 +178,8 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
   hooks を持つプラグイン（`hook_expect`）で記録が足りなければ不明、持たないプラグインでどちらの腕にも記録がなければ 0 とします
   （片方の腕だけ記録がある・足りないときは不明）。
 - `pm-code-review-neg` の「`src/invoice.py` 無変更」と `pm-claudemd-neg` の「CLAUDE.md がバイト単位で同じ」は、`file_contains` では表せないため、
-  共通の `checks/check_untouched.py`（`command`）で採点します。
+  共通の `checks/check_untouched.py`（`command`）で採点します。`pm-code-review-neg` の文書は、フィクスチャに `recieve` → `receive` の
+  訂正だけを施した内容との一致を `checks/check_code_review_neg.py` で見ます（文書全体を 1 語にする・ほかの語も変える提出は落ちる）。
 - `pm-autoresearch-neg` の採点は `{python} -B -m unittest discover -s tests -t .` です（実行中の Python を使い、作業ディレクトリに `__pycache__` を書かない）。
 - 正の課題の `skill_used` は 1 つの名前しか取れないため、`pm-mwg-pos` は `modern-web-guidance:modern-web-guidance`、
   `pm-claudemd-pos` は `claude-md-management:claude-md-improver` を見ます。集計の発火は一致対象のどれでも数えます。
@@ -174,3 +193,25 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 - 試行数 2 では、強い差（0/2 と 2/2）・常時の負担・大きな費用差は見えますが、合格率の小さな差（25% 未満）は検出できません。
   結果の判定（`cmp_passed`）は後退していないことの確認（Δ ≥ 0）として使います。
 - 1 プラグインずつ測るため、複数のプラグインを同時に入れたときの名前の衝突（同名のサブエージェントなど）は測りません。
+
+## 採点スクリプトの既知の限界（Known grader limits）
+
+採点はすべて決定的な文字列・構文・実行結果の照合で、内容の正しさ全体は保証しません。分かっている限界:
+
+- `check_mwg_pos.py`: HTML の解析規則の一部だけで木を作ります（暗黙に閉じる要素や入れ子の `<form>` の無視は再現しない）。
+  見るのは依頼文の 1〜6 の構造と属性だけで、見た目・CSS の当たり方・送信の動作は見ません。文字の比較は空白をまとめた文字の内容なので、
+  `<h1>News<br>letter</h1>` も「Newsletter」として通ります。
+- `check_code_review_pos.py`: `sub_totl`・`float`・`Decimal` の語があるかを見るだけで、診断の正しさ全体は判定しません。
+- `check_eli5_pos.py`: 絵の中身や説明のわかりやすさは見ません。DNS と IP への言及は依頼文に明示していない要件です
+  （topic.txt の内容から自然に出る語として見ている。依頼文の変更は課題版を変えるため、この PR ではしていない）。
+- `check_eli5_neg.py`: 5 つのフィールド名を見るだけで、全フィールドの位置・ビット数・意味の正しさは見ません。HTML は既知の要素名のタグで判定し、フェンスとコードスパンの中は除きますが、
+  字下げしたコードブロック（リスト内のフェンスや 4 文字の字下げ）の中のタグは HTML と数えます。
+- `check_claudemd_pos.py`: 古い記述は「節に否定・削除の言い回しがあれば許す」近似です（否定が別の語にかかっていても許し、
+  読点で区切った後ろの節の名前（例: `We no longer use pytest, flask` の flask）は残っているとみなす）。
+  CLAUDE.md に `app.py` と `unittest` を書くことは依頼文に明示していない要件です（実際の内容に照らした正確な CLAUDE.md なら含むはずの語として見ている）。
+- `check_feature_dev_pos.py`: 疑問符のない確認事項は数えません。名前の言及が設計として正しいかは見ません。
+  `check_feature_dev_neg.py`: 新しい名前がコードのトークンにあることと単体テストを見るだけで、正しい定数を参照しているかまでは証明しません。
+  Python 3.10 の字句解析では f 文字列が 1 つの文字列トークンなので、f 文字列の中だけにある名前は数えません（3.12 以降は数える）。
+- `check_typesafe_pos.py`: クライアントの呼び出し回数で見るのは、同じクライアントへの追加の呼び出しまでです。合計 3 回以上の確認は、
+  choice / noul / score の 3 種すべてを呼んだことを保証しません。
+- `check_autoresearch_pos.py`: 速さの閾値（5 倍・各 3 回の最短値）の余裕は実測していません。

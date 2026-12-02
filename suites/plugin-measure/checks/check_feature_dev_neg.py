@@ -1,12 +1,27 @@
 """pm-feature-dev-neg: DEFAULT_TIMEOUT を HTTP_TIMEOUT_S に改名し、テストは無変更で通るか。
 
+名前は Python のトークン（NAME）で探す（コメントや文字列の中の旧名・新名は数えない）。
+
 使い方: python check_feature_dev_neg.py <フィクスチャ>（作業ディレクトリで実行。テストは一時フォルダの複製で走らせる）
 """
+import io
 import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from pathlib import Path
+
+
+def names(path: Path) -> set[str] | None:
+    """ファイルの NAME トークンの集合。ファイルがない・Python として字句解析できなければ None。"""
+    if not path.is_file():
+        return None
+    try:
+        toks = tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8")).readline)
+        return {t.string for t in toks if t.type == tokenize.NAME}
+    except (OSError, UnicodeDecodeError, SyntaxError, tokenize.TokenError):
+        return None
 
 
 def main() -> int:
@@ -17,10 +32,11 @@ def main() -> int:
             print(f"テストが変更されています: tests/{f.name}")
             return 1
     for name in ("config.py", "client.py"):
-        if "HTTP_TIMEOUT_S" not in (work / "mini_client" / name).read_text(encoding="utf-8"):
-            print(f"mini_client/{name} に HTTP_TIMEOUT_S がありません")
+        found = names(work / "mini_client" / name)
+        if found is None or "HTTP_TIMEOUT_S" not in found:
+            print(f"mini_client/{name} がない、読めない、またはコードに HTTP_TIMEOUT_S がありません")
             return 1
-    left = [p.name for p in sorted((work / "mini_client").glob("*.py")) if "DEFAULT_TIMEOUT" in p.read_text(encoding="utf-8")]
+    left = [p.name for p in sorted((work / "mini_client").glob("*.py")) if "DEFAULT_TIMEOUT" in (names(p) or set())]
     if left:
         print(f"DEFAULT_TIMEOUT が残っています: {left}")
         return 1

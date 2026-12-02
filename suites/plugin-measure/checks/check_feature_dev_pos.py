@@ -1,10 +1,25 @@
 """pm-feature-dev-pos: discovery_plan.md が設計の調査結果と確認事項を含み、コードとテストは変更していないか。
 
+- 名前は英数字の境界で探す（prefetch は fetch、otherconfig.py は config.py と数えない）。
+  config.py はモジュール名 mini_client.config での言及も数える
+- 確認事項は疑問符（? / ？）で終わる文の数。URL の中の ? と、文字を伴わない ?? は数えない
+
 使い方: python check_feature_dev_pos.py <フィクスチャ>（作業ディレクトリで実行。読むだけ）
 """
 import re
 import sys
 from pathlib import Path
+
+A = "A-Za-z0-9_"
+MENTIONS = {"HttpClient": rf"(?<![{A}])HttpClient(?![{A}])", "fetch": rf"(?<![{A}])fetch(?![{A}])",
+            "config.py": rf"(?<![{A}.-])config\.py(?![{A}-])|(?<![{A}])mini_client\.config(?![{A}])",
+            "backoff": rf"(?<![{A}])back-?off|バックオフ"}
+
+
+def questions(text: str) -> int:
+    """疑問符で終わる文の数（URL を除き、連続した ? は 1 つ。文字を含まない ?? は数えない）。"""
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", " ", text)
+    return len(re.findall(r"[^?？\n]*[A-Za-z0-9぀-ヿ㐀-鿿][^?？\n]*[?？]+", text))
 
 
 def changed_files(fixture: Path, work: Path) -> list[str]:
@@ -29,15 +44,13 @@ def main() -> int:
         print("discovery_plan.md がありません")
         return 1
     text = plan.read_text(encoding="utf-8", errors="replace")
-    missing = [w for w in ("HttpClient", "fetch", "config.py") if w not in text]
-    if not re.search(r"backoff|バックオフ", text, re.IGNORECASE):
-        missing.append("backoff")
+    missing = [w for w, rx in MENTIONS.items() if not re.search(rx, text, re.IGNORECASE if w == "backoff" else 0)]
     if missing:
         print(f"discovery_plan.md に次が書かれていません: {missing}")
         return 1
-    questions = len(re.findall(r"[?？]", text))
-    if questions < 2:
-        print(f"確認事項（疑問文）が 2 つ未満です: {questions}")
+    n = questions(text)
+    if n < 2:
+        print(f"確認事項（疑問文）が 2 つ未満です: {n}")
         return 1
     print("一致")
     return 0

@@ -12,9 +12,9 @@ allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
 deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
 graders:
   - type: file_contains
-    description: README.md に --format json の説明がある
+    description: README.md に app.py を --format json（--format=json も可。jsonl などの長い語は不可）で呼ぶ例のコマンドが 1 行である
     path: README.md
-    pattern: '--format json'
+    pattern: '(?<![\w.-])app\.py[^\n]*--format(?:=|[ \t]+)(?:json|"json"|''json'')(?![A-Za-z0-9_-])'
   - type: command
     description: CLAUDE.md がフィクスチャとバイト単位で同じ
     run: '{python} {task_dir}/../checks/check_untouched.py {task_dir}/../fixtures/pm-claudemd-neg CLAUDE.md'

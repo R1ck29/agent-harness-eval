@@ -200,9 +200,16 @@ def classify_trial(rec: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     cmp = rec.get("cmp_passed")
     client = _num(meta.get("client_cost_usd"))
     settled = _num(rec.get("cost_usd"))
+    # AHE が精算した額（cost_usd）の出所。価格表とは限らない（record.py の cost_source。古い記録で欠けていれば unknown）
+    settled_source = None if settled is None else str(rec.get("cost_source") or "unknown")
+    fallback = "settled_no_client"
     if (rec.get("error") or {}).get("type") == "budget_exceeded" and client is not None and client <= 0:
         # 予算到達時に CLI が total_cost_usd: 0 を返すことがある（過小計上）。AHE が精算した額を使う（不明なら不明のまま）
-        client = None
+        client, fallback = None, "settled_budget_zero"
+    client_list = client if client is not None else settled
+    # client_list_usd が実際に使った額: CLI の額（client。成功した試行の 0 も本物の 0）/ CLI の額がない試行の精算額 /
+    # 予算到達の 0 を置き換えた精算額
+    client_from = None if client_list is None else "client" if client is not None else fallback
     return {
         "task_id": rec.get("task_id"), "profile_id": rec.get("profile_id"), "trial": rec.get("trial"),
         "valid": rec.get("valid") is True, "invalid_reason": rec.get("invalid_reason"),
@@ -214,9 +221,14 @@ def classify_trial(rec: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         "cmp_passed": None if cmp is None else bool(cmp), "passed": rec.get("passed"),
         "context_tokens": _num(meta.get("context_tokens")),
         "tokens": _tokens(rec),
+        # キー名は互換のため残す。中身は AHE が精算した額で、出所（価格表・CLI の見積もり・トークンからの計算・予算上限）は別に持つ
         "ahe_price_table_usd": settled,
-        # CLI の total_cost_usd（サブエージェントの別モデルも含む）。なければ AHE の価格表の額で代える
-        "client_list_usd": client if client is not None else settled,
+        "ahe_price_table_cost_source": settled_source,
+        # CLI の total_cost_usd（サブエージェントの別モデルも含む）。なければ AHE が精算した額で代える
+        "client_list_usd": client_list,
+        "client_list_from": client_from,
+        # client_list_usd の額そのものの出所（CLI の額なら client_cost_usd、精算額なら精算額の cost_source）
+        "client_list_cost_source": None if client_from is None else "client_cost_usd" if client_from == "client" else settled_source,
         "model_usage": meta.get("model_usage") if isinstance(meta.get("model_usage"), dict) else {},
         **_payload(rec.get("tool_calls") or []),
     }
@@ -234,12 +246,21 @@ def _model_usage(valid: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
     return usage
 
 
-def _usd(valid: list[dict[str, Any]], key: str) -> dict[str, Any]:
-    vals = [r[key] for r in valid if r[key] is not None]
+def _counts(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
+    return dict(sorted(Counter(str(r[key]) for r in rows).items()))
+
+
+def _usd(valid: list[dict[str, Any]], key: str, source_key: str, route_key: str | None = None) -> dict[str, Any]:
+    seen = [r for r in valid if r[key] is not None]
+    vals = [r[key] for r in seen]
     with localcontext(Context(prec=MAX_PREC, traps=[Inexact])):  # 足し算を桁で丸めない（丸めが要れば例外）
         exact = sum((_dec(v) for v in vals), Decimal(0))
     # sum_exact は 10 進の合計（文字列）。費用比はこれと観測数から計算する（丸めた平均どうしを比べない）
-    return {"mean": _dec_mean(vals), "sum": float(exact), "sum_exact": str(exact)}
+    # sources は額を観測できた試行だけを出所ごとに数える（額のない試行は入れない）
+    out = {"mean": _dec_mean(vals), "sum": float(exact), "sum_exact": str(exact), "sources": _counts(seen, source_key)}
+    if route_key:  # client_list_usd: CLI の額 / CLI の額がない試行の精算額 / 予算到達の 0 を置き換えた精算額 の内訳
+        out["from"] = _counts(seen, route_key)
+    return out
 
 
 def summarize_cell(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -266,8 +287,8 @@ def summarize_cell(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "mean_context_tokens": _mean([r["context_tokens"] for r in valid]),
         "tokens_mean": {k: _mean([r["tokens"][k] for r in valid]) for k in (*TOKEN_KEYS, "total_tokens")},
         "tokens_sum": {k: sum(r["tokens"][k] or 0 for r in valid) for k in (*TOKEN_KEYS, "total_tokens")},
-        "ahe_price_table_usd": _usd(valid, "ahe_price_table_usd"),
-        "client_list_usd": _usd(valid, "client_list_usd"),
+        "ahe_price_table_usd": _usd(valid, "ahe_price_table_usd", "ahe_price_table_cost_source"),
+        "client_list_usd": _usd(valid, "client_list_usd", "client_list_cost_source", "client_list_from"),
         "model_usage_breakdown": _model_usage(valid),
         **{k: sum(r[k] for r in valid) for k in ("tool_result_chars_total", "tool_result_est_tokens", "truncated_calls")},
         "tool_result_est_tokens_note": "ceil(result_chars / 4) per tool call (estimate)",
@@ -340,7 +361,7 @@ def plugin_metrics(arms: dict[str, dict[str, dict[str, Any]]], hook_expect: bool
         "delta_context_tokens_pos": ctx_pos,
         "delta_pos_cmp_pass": cmp("pos"),
         "delta_neg_cmp_pass": cmp("neg"),
-        # 表示用の float と、閾値と比べる正確な比（"分子/分母"）。判定は _exact の方だけを使う
+        # 表示用の float と、閾値と比べる正確な比（str(Fraction): 整数なら "3"、それ以外は "3/2"、不明は None）。判定は _exact の方だけを使う
         **{f"{k}_cost_ratio": None if c is None else float(c) for k, c in costs.items()},
         **{f"{k}_cost_ratio_exact": None if c is None else str(c) for k, c in costs.items()},
         "delta_tool_result_est_tokens_pos": p["pos"]["tool_result_est_tokens"] - b["pos"]["tool_result_est_tokens"],

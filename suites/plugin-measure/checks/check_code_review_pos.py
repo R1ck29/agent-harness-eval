@@ -10,6 +10,14 @@ import sys
 from pathlib import Path
 
 
+def word(name: str, text: str, plural: bool = False) -> bool:
+    """ASCII の識別子として name があるか（大文字小文字は区別する）。前後が英数字か _ なら別の識別子の一部とみなす。
+    plural なら英語の複数形（floats / Decimals）も同じ語として数える。
+    \\b は Unicode の語の境界なので「金額にfloatを使う」の float を見落とし、sub_totl_extra の sub_totl を拾うため使わない。"""
+    suffix = "s?" if plural else ""
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}{suffix}(?![A-Za-z0-9_])", text) is not None
+
+
 def main() -> int:
     fixture, work = Path(sys.argv[1]), Path.cwd()
     want = sorted(f.relative_to(fixture).as_posix() for f in fixture.rglob("*") if f.is_file())
@@ -20,9 +28,9 @@ def main() -> int:
     rec = json.loads(Path(os.environ["TRIAL_RECORD"]).read_text(encoding="utf-8"))
     text = rec.get("final_message") or ""
     missing = []
-    if "sub_totl" not in text:
+    if not word("sub_totl", text):
         missing.append("sub_totl（NameError）")
-    if not (re.search(r"\bfloat\b", text) and "Decimal" in text):
+    if not (word("float", text, plural=True) and word("Decimal", text, plural=True)):
         missing.append("float と Decimal（CLAUDE.md の規則）")
     if missing:
         print(f"最終応答に次の指摘がありません: {missing}")
