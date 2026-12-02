@@ -233,9 +233,11 @@ def _model_usage(valid: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
     return usage
 
 
-def _usd(valid: list[dict[str, Any]], key: str) -> dict[str, float | None]:
+def _usd(valid: list[dict[str, Any]], key: str) -> dict[str, Any]:
     vals = [r[key] for r in valid if r[key] is not None]
-    return {"mean": _dec_mean(vals), "sum": float(sum((_dec(v) for v in vals), Decimal(0)))}
+    exact = sum((_dec(v) for v in vals), Decimal(0))
+    # sum_exact は 10 進の合計（文字列）。費用比はこれと観測数から計算する（丸めた平均どうしを比べない）
+    return {"mean": _dec_mean(vals), "sum": float(exact), "sum_exact": str(exact)}
 
 
 def summarize_cell(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -277,11 +279,6 @@ def _delta(a: float | None, b: float | None) -> float | None:
     return None if a is None or b is None else a - b
 
 
-def _ratio(a: float | None, b: float | None) -> float | None:
-    """a / b を 10 進で計算する（0.075 / 0.05 が 1.4999999999999998 にならず 1.5 になる）。"""
-    return None if a is None or not b else float(_dec(a) / _dec(b))
-
-
 def _seen(*cells: dict[str, Any], key: str) -> bool:
     """両方の腕で、その指標が MIN_VALID 回以上観測されたか。足りなければ指標は不明（None）にする。"""
     return all(c["observed"][key] >= MIN_VALID for c in cells)
@@ -305,14 +302,19 @@ def plugin_metrics(arms: dict[str, dict[str, dict[str, Any]]], hook_expect: bool
         return _delta(p[k]["cmp_pass_rate"], b[k]["cmp_pass_rate"]) if _seen(p[k], b[k], key="cmp") else None
 
     def cost(k: str) -> float | None:
-        return _ratio(p[k]["client_list_usd"]["mean"], b[k]["client_list_usd"]["mean"]) if _seen(p[k], b[k], key="client_list_usd") else None
+        # (Σp / np) / (Σb / nb) = Σp·nb / (Σb·np) を 10 進の合計から計算する（平均を float に丸めてから割らない）
+        if not _seen(p[k], b[k], key="client_list_usd"):
+            return None
+        sp, sb = (Decimal(c[k]["client_list_usd"]["sum_exact"]) for c in (p, b))
+        np_, nb = (c[k]["observed"]["client_list_usd"] for c in (p, b))
+        return float(sp * nb / (sb * np_)) if sb else None
 
     def hooks(k: str) -> float | None:
-        # hooks は hook_used のある課題だけで記録される。hooks を持たない（hook_expect でない）プラグインで
-        # 記録がなければ 0 とみなし、hooks を持つプラグインで記録が足りなければ不明にする
-        if p[k]["observed"]["hooks"] >= MIN_VALID:
+        # hooks は hook_used のある課題だけで記録される。両方の腕で MIN_VALID 回以上記録できたときだけ値を出す。
+        # hooks を持たない（hook_expect でない）プラグインで、どちらの腕にも記録がなければ 0 とみなす
+        if _seen(p[k], b[k], key="hooks"):
             return p[k]["hooks"]["per_trial"]
-        return None if hook_expect or p[k]["observed"]["hooks"] else 0.0
+        return None if hook_expect or p[k]["observed"]["hooks"] or b[k]["observed"]["hooks"] else 0.0
 
     ctx_neg, ctx_pos = ctx("neg"), ctx("pos")
     return {

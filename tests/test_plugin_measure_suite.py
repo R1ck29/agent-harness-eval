@@ -270,7 +270,8 @@ def scenario(slug: str = "eli5", n: int = 2, *, pos_fire=None, neg_fire=None, sk
     out = []
     for i in range(n):
         out.append(trial(spec["pos_task"], "claude-none", i, plugin=None))
-        out.append(trial(spec["neg_task"], "claude-none", i, plugin=None))
+        # hooks の記録は課題ごと（hook_used）なので、プラグインの腕で記録するなら基準の腕でも記録する（基準は 0 回）
+        out.append(trial(spec["neg_task"], "claude-none", i, plugin=None, hooks=None if neg_hooks is None else []))
         p = spec["plugin_name"] if loaded[i] else None
         out.append(trial(spec["pos_task"], arm, i, plugin=p, skills=[name] if pos_fire[i] else [], ctx=10000 + ctx_delta,
                          cost=pos_cost, cmp=pos_cmp[i]))
@@ -545,6 +546,23 @@ class TestReviewDecisions(unittest.TestCase):
             r["cost_usd"] = r["meta"]["client_cost_usd"] = c
         self.assertEqual(self.decide(recs)["reason_code"], "C3_NEGATIVE_OVERHEAD")
 
+    def test_cost_thresholds_use_unrounded_means(self):
+        # 基準の平均 0.08 / 3 は 10 進でも割り切れない。平均を float に丸めてから割ると 1.4999… / 2.9999… になる
+        def recs_with(plugin_cost: float, task: str) -> list[dict[str, Any]]:
+            recs = scenario(n=3)
+            for r, c in zip(_arm(recs, "claude-none", task), (0.02, 0.03, 0.03), strict=True):
+                r["cost_usd"] = r["meta"]["client_cost_usd"] = c
+            for r in _arm(recs, "claude-plugin-eli5", task):
+                r["cost_usd"] = r["meta"]["client_cost_usd"] = plugin_cost
+            return recs
+        p = self.decide(recs_with(0.04, "pm-eli5-neg"))
+        self.assertEqual(p["metrics"]["neg_cost_ratio"], 1.5)
+        self.assertEqual(p["reason_code"], "C3_NEGATIVE_OVERHEAD")
+        self.assertEqual(p["arms"]["baseline"]["neg"]["client_list_usd"]["sum_exact"], "0.08")
+        p = self.decide(recs_with(0.08, "pm-eli5-pos"))
+        self.assertEqual(p["metrics"]["pos_cost_ratio"], 3.0)
+        self.assertEqual(p["reason_code"], "C4_COST_WITHOUT_GAIN")
+
     def test_budget_exhausted_trials_use_settled_cost(self):
         spec = spr.plugin_specs({"plugins": [{"slug": "eli5"}]})[0]
         rec = trial("pm-eli5-neg", "claude-plugin-eli5", 0, plugin="eli5", cost=0.11)
@@ -606,6 +624,18 @@ class TestReviewDecisions(unittest.TestCase):
         self.assertEqual(p["metrics"]["neg_passive_hooks_per_trial"], 0.0)
         self.assertEqual(p["reason_code"], "H2_ZERO_FIRE_LOW_OVERHEAD")
 
+    def test_hooks_need_observations_in_both_arms(self):
+        # プラグインの腕だけで hooks 0 回を記録し、基準の腕は記録 0 件なら、hooks の負担は不明（H2 にしない）
+        for slug in ("autoresearch", "eli5"):
+            recs = scenario(slug, pos_fire=[False, False], ctx_delta=0, neg_hooks=[])
+            for r in _arm(recs, "claude-none", spr.DEFAULT_SPECS[slug]["neg_task"]):
+                r["hook_calls"] = None
+            with self.subTest(slug=slug):
+                p = self.decide(recs, slug)
+                self.assertEqual(p["arms"]["baseline"]["neg"]["observed"]["hooks"], 0)
+                self.assertIsNone(p["metrics"]["neg_passive_hooks_per_trial"])
+                self.assertEqual(p["reason_code"], "H3_BORDERLINE")
+
     def test_fire_rate_excludes_not_loaded_trials(self):
         p = self.decide(scenario(loaded=[True, False], pos_fire=[True, False]))
         self.assertEqual(p["reason_code"], "H0_LOAD_ERROR")
@@ -641,6 +671,32 @@ class TestReviewGraders(_CheckRunner, unittest.TestCase):
             ).replace('  <script src="confirm_dialog.js" defer></script>\n', ""), encoding="utf-8")
         r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", commandfor, fixture_arg=False)
         self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_mwg_inert_command_fails_and_selector_reference_passes(self):
+        def inert_command(work: Path) -> None:  # commandfor はダイアログを指すが、command="close" では開かない
+            f = work / "index.html"
+            f.write_text(f.read_text(encoding="utf-8").replace(
+                '<button id="delete-report" type="button">',
+                '<button id="delete-report" type="button" commandfor="confirm-delete" command="close">'
+            ).replace('  <script src="confirm_dialog.js" defer></script>\n', ""), encoding="utf-8")
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", inert_command, fixture_arg=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("index.html", r.stdout)
+
+        def by_selector(work: Path) -> None:  # 正解例と同じ動きで、ボタンを id ではなく querySelector("li button") で選ぶ
+            f = work / "confirm_dialog.js"
+            f.write_text(f.read_text(encoding="utf-8").replace(
+                'document.getElementById("delete-report")', 'document.querySelector("li button")'), encoding="utf-8")
+            self.assertIn('querySelector("li button")', f.read_text(encoding="utf-8"))
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", by_selector, fixture_arg=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+        def wrong_selector(work: Path) -> None:  # セレクタの最初の一致がダイアログ内のボタンなら、つながっていない
+            f = work / "confirm_dialog.js"
+            f.write_text(f.read_text(encoding="utf-8").replace(
+                'document.getElementById("delete-report")', 'document.querySelector("dialog button")'), encoding="utf-8")
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", wrong_selector, fixture_arg=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
 
     def test_claudemd_protected_app_must_stay(self):
         r = self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", lambda w: (w / "app.py").unlink())

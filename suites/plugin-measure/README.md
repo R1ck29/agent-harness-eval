@@ -136,14 +136,15 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 
 複数の C が成り立つときは、最初のものを `reason_code` に、全部を `triggered` に入れます。費用比は CLI の額（`client_cost_usd`）の平均で、
 ない試行は価格表の額で代えます。予算到達（`budget_exceeded`）で CLI の額が 0 の試行も、AHE が精算した額を使います。
-費用の平均と比は 10 進で計算します（0.075 / 0.05 を 1.5 として閾値と比べる）。
+費用の平均と比は 10 進で計算します（0.075 / 0.05 を 1.5 として閾値と比べる）。費用比は丸めた平均どうしではなく、
+各腕の 10 進の合計（各セルの `client_list_usd.sum_exact`）と観測数から Σp·nb / (Σb·np) として出します。
 `billing: subscription` ではどちらも API 単価での換算で、請求額ではありません。
 
 ## 設計からの差分（最小限の調整）
 
 - **合成ランのプラグインの腕は 3 つ**（`eli5`・`code-review`・`autoresearch`）+ `fake-none`。設計の `--max-cost-usd 60` に、事前見積もり
   （14 課題の `max_budget_usd` 合計 $6.30 × 2 試行 × 4 プロファイル = $50.40）を収めるためです。7 つにすると $100.80 で止まります。
-  9 つの結論の分岐はすべて `tests/test_plugin_measure_suite.py` で記録から直接確かめています。
+  10 の結論の分岐（表の reason_code）はすべて `tests/test_plugin_measure_suite.py` で記録から直接確かめています。
 - **偽 CLI のプラグインは環境変数 `PM_FAKE_PLUGIN` で決めます**（`--plugin-dir` で実物を渡さない。PR にプラグインの複製を入れないため）。
 - **マニフェストに `profile`（既定 `claude-plugin-<slug>`）と `pos_task` / `neg_task`** を足しました（合成ランの腕 `fake-plugin-<slug>` と、
   課題 ID がプラグイン名と一致しないもの（`pm-mwg-*`・`pm-claudemd-*`）のため）。7 プラグインの既定値は集計スクリプトに持っています。
@@ -154,7 +155,8 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
   （0 でなければ C / M を評価せず `H0_BASELINE_CONTAMINATED`）。
 - **値が不明（None）の指標**は、C の条件・M1・H2 を成り立たせません（結果は H3）。費用・開始時文脈・結果の判定（`cmp_passed`）・hooks は、
   両方の腕でそれぞれ 2 試行以上観測できなければ不明です（観測数は各セルの `observed`）。hooks は記録した試行だけで割り、
-  hooks を持つプラグイン（`hook_expect`）で記録が足りなければ不明、持たないプラグインで記録がなければ 0 とします。
+  hooks を持つプラグイン（`hook_expect`）で記録が足りなければ不明、持たないプラグインでどちらの腕にも記録がなければ 0 とします
+  （片方の腕だけ記録がある・足りないときは不明）。
 - `pm-code-review-neg` の「`src/invoice.py` 無変更」と `pm-claudemd-neg` の「CLAUDE.md がバイト単位で同じ」は、`file_contains` では表せないため、
   共通の `checks/check_untouched.py`（`command`）で採点します。
 - `pm-autoresearch-neg` の採点は `{python} -B -m unittest discover -s tests -t .` です（実行中の Python を使い、作業ディレクトリに `__pycache__` を書かない）。
