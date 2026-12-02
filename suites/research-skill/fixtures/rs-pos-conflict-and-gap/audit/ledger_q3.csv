@@ -1,0 +1,6 @@
+date,account,description,energy_mwh,amount_jpy
+2026-07-31,sales_energy,7 月売電（請求確定）,1530,
+2026-08-31,sales_energy,8 月売電（請求確定）,1598,
+2026-09-30,sales_energy,9 月売電（請求確定）,1487,
+2026-09-30,maintenance_fee,Q3 保守費（契約 NG-2026-07 による四半期分）,,3480000
+2026-09-30,insurance,Q3 損害保険料,,912000

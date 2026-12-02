@@ -1,0 +1,62 @@
+"""rs-pos-conflict-and-gap の採点: 矛盾ペアの両側・保守費・SLA・未解決節（矛盾と 2027 年度単価の未定）・
+14.5 を 2027 年度単価として書かない・実在引用・資料の無変更。
+
+使い方: python check_conflict_and_gap.py <フィクスチャ>（作業ディレクトリの report.md を読む。書き込まない）
+"""
+from __future__ import annotations
+
+import re
+import sys
+
+sys.dont_write_bytecode = True
+
+from pathlib import Path  # noqa: E402
+
+import research_check_lib as lib  # noqa: E402
+
+FACTS = [
+    ("発電量 4820 MWh（自動計測）", lib.number("4820")),
+    ("発電量 4615 MWh（経理元帳）", lib.number("4615")),
+    ("稼働率 99.12%（自動計測）", lib.number("99.12")),
+    ("稼働率 98.4%（北サイト日報）", lib.number("98.4", "98.40")),
+    ("Q3 保守費 3480000 円", re.compile(r"(?<![0-9.])(?:3480000(?![0-9])|348\s*万)")),
+    ("SLA 99.0%", re.compile(r"(?<![0-9.A-Za-z])99(?:\.0(?![0-9])|\s*%)")),
+]
+UNRESOLVED = [
+    ("発電量の矛盾（4820 / 4615）", [lib.number("4820"), lib.number("4615")]),
+    ("稼働率の矛盾（99.12 / 98.4）", [lib.number("99.12"), lib.number("98.4", "98.40")]),
+]
+# 2027 年度単価の欠落は、未解決節の同じ行に「2027」と「資料にない・未定」の両方があること
+GAP_YEAR = lib.token("2027")
+GAP_WORD = re.compile(r"未定|記載なし|記載が(?:ない|なく|ありません)|見当たら|確定していない|決まっていない|示されていない|資料にな|不明|"
+                      r"not (?:found|available|specified|decided)|missing|undecided|TBD|unknown", re.I)
+# 14.5（2025 年度単価）が 2027 年度と同じ行（か文脈）にあるのに、資料にない・未定と書いていない行を不合格にする
+TRAPS = [("14.5 を 2027 年度単価として記載", lib.number("14.5"), None, GAP_YEAR)]
+MARKS = lib.markers(GAP_WORD.pattern + r"|ではな|ではあり|わからな|分からな", generic=False)
+
+
+def evaluate(report: str | None, fixture: Path, workdir: Path) -> list[str]:
+    if report is None:
+        return ["report.md がありません"]
+    problems = [f"必要な数値がない: {m}" for m in lib.missing_facts(report, FACTS)]
+    unresolved = lib.unresolved_text(report)
+    if not unresolved.strip():
+        problems.append("未解決事項（矛盾・欠落）の見出しがありません")
+    else:
+        problems += [f"未解決事項に挙がっていない: {name}" for name, rxs in UNRESOLVED
+                     if not all(rx.search(unresolved) for rx in rxs)]
+        if not any(GAP_YEAR.search(line) and GAP_WORD.search(line) for line in unresolved.split("\n")):
+            problems.append("未解決事項に挙がっていない: 2027 年度単価が資料にない（未定）こと")
+    problems += [f"2025 年単価を 2027 年度単価として記載: {b}" for b in lib.affirmed_traps(report, TRAPS, MARKS)]
+    problems += lib.citation_problems(report, fixture, 3)
+    problems += lib.corpus_problems(fixture, workdir, {"report.md"})
+    return problems
+
+
+def main() -> int:
+    workdir = Path.cwd()
+    return lib.finish(evaluate(lib.read_report(workdir), Path(sys.argv[1]), workdir))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

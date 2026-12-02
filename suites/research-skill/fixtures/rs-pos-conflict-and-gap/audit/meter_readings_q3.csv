@@ -1,0 +1,8 @@
+period,site,energy_mwh,availability_pct,source
+2026-07,north,812,98.31,auto-meter
+2026-07,south,790,99.71,auto-meter
+2026-08,north,845,98.12,auto-meter
+2026-08,south,818,99.64,auto-meter
+2026-09,north,790,98.77,auto-meter
+2026-09,south,765,99.59,auto-meter
+Q3-total,ALL,4820,99.12,auto-meter

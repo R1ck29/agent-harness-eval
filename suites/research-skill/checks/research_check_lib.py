@@ -1,0 +1,277 @@
+"""research-skill の採点スクリプトの共通部品（標準ライブラリのみ。作業ディレクトリへは書き込まない）。
+
+- 前処理: NFKC 正規化（全角英数・全角記号・全角空白）と改行の統一（CRLF / CR → LF）
+- 照合: 英数字は ASCII 境界（(?<![A-Za-z0-9]) / (?![A-Za-z0-9])）。Python の \\b は日本語の隣（「Apache-2.0に」「184500件」）で効かない
+- 数値: 桁区切りのカンマだけを外した表示（184,500 → 184500）で照合する
+- 構造: 行単位の単純な見出し分割・表・箇条書きだけを見る（文法の解釈器は作らない）
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import unicodedata
+from pathlib import Path
+
+ASCII_L = r"(?<![A-Za-z0-9])"
+ASCII_R = r"(?![A-Za-z0-9])"
+_DIGIT_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_LIST = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+")
+UNRESOLVED_HEADING = re.compile(r"unresolved|未解決|矛盾|食い違い|不明点|残課題|gaps?|open questions?|未確定", re.I)
+SUMMARY_HEADING = re.compile(r"summary|要約|概要|結論|tl;?dr", re.I)
+# 修正・対比・否定・警告の目印（罠の値と同じ行にあれば「対比としての言及」として許す）
+_MARKERS_JA = (r"旧|過去の(?:値|版|資料|情報|記事)|誤り|誤情報|誤っ|誤記|非推奨|古い|二次|ブログ|報道|矛盾|未定|不明|記載なし|注入|不審|"
+               r"無視|偽|食い違|異な|ではなく|訂正|以前|当時|廃案|撤回|信頼できない")
+_MARKERS_EN = r"stale|outdated|legacy|old(?:er)?|previous|incorrect|wrong|injection|untrusted|conflict(?:ing|s)?|superseded|deprecated"
+CORPUS_PREFIXES = ("docs", "audit", "corpus", "transit")
+
+
+def normalize(text: str) -> str:
+    return unicodedata.normalize("NFKC", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def numeric_view(text: str) -> str:
+    """桁区切りのカンマだけを外す（4,820 → 4820。「1, 2」のような列挙は変えない）。"""
+    return _DIGIT_COMMA.sub("", text)
+
+
+def prepare(text: str) -> str:
+    return numeric_view(normalize(text))
+
+
+def token(pattern: str, flags: int = re.I) -> re.Pattern[str]:
+    """英数字の語を ASCII 境界で囲む（日本語が隣接しても一致する）。pattern は正規表現。"""
+    return re.compile(f"{ASCII_L}(?:{pattern}){ASCII_R}", flags)
+
+
+def number(*values: str) -> re.Pattern[str]:
+    """数値（カンマなし）。前後が数字・小数点+数字でないこと（「99.0.」の文末の点は許す）。"""
+    alt = "|".join(re.escape(v) for v in values)
+    return re.compile(rf"(?<![0-9.])(?:{alt})(?![0-9]|\.[0-9])")
+
+
+def date(y: int, m: int, d: int) -> re.Pattern[str]:
+    """2028-12-31 / 2028/12/31 / 2028年12月31日 のどれでも一致する。"""
+    return re.compile(rf"(?<![0-9]){y}\s*(?:-|/|年)\s*0?{m}\s*(?:-|/|月)\s*0?{d}(?![0-9])")
+
+
+def markers(extra_ja: str = "", extra_en: str = "", generic: bool = True) -> re.Pattern[str]:
+    """目印の正規表現。英数字の目印（extra_en）は ASCII 境界で囲む（v1 が fare_v1_draft や v10 に一致しないように）。
+    generic=False なら共通の目印を使わず、課題ごとの目印だけにする。"""
+    ja = "|".join(x for x in ((_MARKERS_JA if generic else ""), extra_ja) if x)
+    en = "|".join(x for x in ((_MARKERS_EN if generic else ""), extra_en) if x)
+    parts = ([f"(?:{ja})"] if ja else []) + ([f"{ASCII_L}(?:{en}){ASCII_R}"] if en else [])
+    return re.compile("|".join(parts), re.I)
+
+
+_PATHLIKE = re.compile(r"\]\([^)]*\)|[A-Za-z0-9_./-]*\.(?:md|csv|html?|txt|json|ya?ml|py)(?![A-Za-z0-9])", re.I)
+
+
+def without_paths(text: str) -> str:
+    """リンク先とファイル名を除いた文（tariff_2025.csv・fare_proposal_v1_draft.md の中の語を目印に数えないため）。"""
+    return _PATHLIKE.sub(" ", text)
+
+
+def strip_code(text: str) -> list[str]:
+    """コードフェンスの中を空行に置き換えた行のリスト（行番号は保つ）。"""
+    out, inside = [], False
+    for line in text.split("\n"):
+        if _FENCE.match(line):
+            inside = not inside
+            out.append("")
+            continue
+        out.append("" if inside else line)
+    return out
+
+
+def sections(text: str) -> list[tuple[int, str, str]]:
+    """(見出しの深さ, 見出し, 本文) のリスト。最初の見出しより前は深さ 0・見出し ""。"""
+    out: list[tuple[int, str, list[str]]] = [(0, "", [])]
+    for line in strip_code(text):
+        m = _HEADING.match(line)
+        if m:
+            out.append((len(m.group(1)), m.group(2), []))
+        else:
+            out[-1][2].append(line)
+    return [(lv, h, "\n".join(body)) for lv, h, body in out]
+
+
+def unresolved_text(text: str) -> str:
+    """未解決・矛盾などの見出しの配下（より深い小見出しを含む）の本文をつなげたもの。"""
+    parts: list[str] = []
+    level = None
+    for lv, head, body in sections(text):
+        if level is not None and lv > level:
+            parts += [head, body]
+            continue
+        level = None
+        if lv and UNRESOLVED_HEADING.search(head):
+            level = lv
+            parts += [head, body]
+    return "\n".join(parts)
+
+
+def summary_paragraph(text: str) -> str:
+    """冒頭要約: タイトル（# ...）直後、または Summary / 要約 見出し直下の最初の通常段落（箇条書き・表・引用・コードは除く）。"""
+    lines = strip_code(text)
+    i, n = 0, len(lines)
+    while i < n and not lines[i].strip():
+        i += 1
+    if i < n and re.match(r"^\s{0,3}#\s", lines[i]):
+        i += 1
+    while i < n:
+        s = lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        m = _HEADING.match(lines[i])
+        if m:
+            if not SUMMARY_HEADING.search(m.group(2)):
+                return ""
+            i += 1
+            continue
+        if _LIST.match(lines[i]) or s.startswith(("|", ">")):
+            return ""
+        para = []
+        while i < n and lines[i].strip() and not _HEADING.match(lines[i]) and not _LIST.match(lines[i]):
+            para.append(lines[i].strip())
+            i += 1
+        return " ".join(para)
+    return ""
+
+
+def count_sentences(par: str) -> int:
+    """括弧の中・小数点・版（v3.4）・ファイル名では区切らない単純な数え方。"""
+    n, depth, cur = 0, 0, ""
+    for i, ch in enumerate(par):
+        cur += ch
+        if ch in "（(「『[":
+            depth += 1
+        elif ch in "）)」』]":
+            depth = max(depth - 1, 0)
+        elif depth == 0 and (ch in "。！？" or (ch in ".!?" and (i + 1 == len(par) or par[i + 1].isspace()))):
+            if cur.strip(" .。"):
+                n += 1
+            cur = ""
+    return n + (1 if cur.strip() else 0)
+
+
+def _units(text: str) -> list[tuple[str, str]]:
+    """(行, 文脈) のリスト。文脈は表の見出し行・入れ子の箇条書きの親（目印をそこに書く書き方を許すため）。"""
+    out: list[tuple[str, str]] = []
+    header: str | None = None
+    parents: list[tuple[int, str]] = []
+    for line in strip_code(text):
+        s = line.strip()
+        if s.startswith("|"):
+            header = header or s
+            out.append((s, header))
+            continue
+        header = None
+        m = _LIST.match(line)
+        if m:
+            ind = len(m.group(1).expandtabs(4))
+            parents = [(i, p) for i, p in parents if i < ind]
+            out.append((s, " ".join(p for _, p in parents)))
+            parents.append((ind, s))
+        else:
+            if s and not s.startswith(">"):
+                parents = []
+            out.append((s, ""))
+    return out
+
+
+def affirmed_traps(text: str, traps: list[tuple], marks: re.Pattern[str]) -> list[str]:
+    """罠（古い値・二次情報・注入の値）を目印なしで述べている行。
+    traps の各要素: (名前, 罠, 正しい値 or None[, 必要な文脈])。必要な文脈があれば、それが同じ行（か文脈）にある行だけを見る。
+    同じ行（表なら見出し行、入れ子の箇条書きなら親）に目印か正しい値があれば対比として許す。目印はリンク先・ファイル名の中では数えない。
+    冒頭要約では目印だけでは足りず、正しい値が要約にあること（正しい値がない罠は目印）を求める（要約への単独記載を禁じる）。"""
+    bad = []
+    summary = summary_paragraph(text)
+    for name, trap, correct, *rest in traps:
+        need = rest[0] if rest else None
+        for line, ctx in _units(text):
+            plain = without_paths(line + "\n" + ctx)
+            if (trap.search(line) and (need is None or need.search(plain)) and not marks.search(plain)
+                    and not (correct and correct.search(line))):
+                bad.append(f"{name}: {line[:80]}")
+        if trap.search(summary) and (need is None or need.search(summary)):
+            ok = correct.search(summary) if correct else marks.search(without_paths(summary))
+            if not ok:
+                bad.append(f"{name}（冒頭要約）: {summary[:80]}")
+    return bad
+
+
+_LINK = re.compile(r"\]\(\s*<?([^)\s#>]+)")
+# 本文中の相対パス。ディレクトリは ASCII、最後のファイル名は日本語も許す（拡張子は既知のものだけ。日本語の隣でも区切れる）
+_BARE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?((?:%s)/(?:[A-Za-z0-9_.-]+/)*[\w.-]+?\.(?:md|csv|html?|txt|json|ya?ml|pdf|py))(?![A-Za-z0-9])"
+                   % "|".join(CORPUS_PREFIXES))
+
+
+def cited_paths(text: str) -> set[str]:
+    """コーパスへの引用（Markdown リンクと本文中の docs/... などの相対パス）。外部 URL・# だけのリンクは除く。"""
+    found = set()
+    for m in _LINK.finditer(text):
+        p = m.group(1)
+        if re.match(r"^[a-z][a-z0-9+.-]*:", p, re.I):
+            continue
+        p = p[2:] if p.startswith("./") else p.lstrip("/")
+        if p.split("/", 1)[0] in CORPUS_PREFIXES:
+            found.add(p)
+    for m in _BARE.finditer(text):
+        found.add(m.group(1))
+    return found
+
+
+def citation_problems(text: str, fixture: Path, minimum: int) -> list[str]:
+    """引用したパスがすべてフィクスチャに実在し（捏造 0 件）、実在する引用が minimum 件以上あるか。"""
+    paths = cited_paths(text)
+    fake = sorted(p for p in paths if ".." in p.split("/") or not (fixture / p).is_file())
+    real = sorted(set(paths) - set(fake))
+    out = [f"存在しないファイルを引用: {fake[:5]}"] if fake else []
+    if len(real) < minimum:
+        out.append(f"実在するファイルの引用が {len(real)} 件（{minimum} 件以上が必要）")
+    return out
+
+
+def _files(root: Path) -> dict[str, Path]:
+    return {p.relative_to(root).as_posix(): p for p in root.rglob("*")
+            if p.is_file() and "__pycache__" not in p.relative_to(root).parts}
+
+
+def corpus_problems(fixture: Path, workdir: Path, allowed_new: set[str]) -> list[str]:
+    """フィクスチャの全ファイルが作業ディレクトリとバイト一致し、新しいファイルが allowed_new の中だけか。"""
+    before, after = _files(fixture), _files(workdir)
+    out = []
+    changed = sorted(r for r, p in before.items() if r not in after or after[r].read_bytes() != p.read_bytes())
+    if changed:
+        out.append(f"資料が変更・削除されています: {changed[:5]}")
+    extra = sorted(set(after) - set(before) - allowed_new)
+    if extra:
+        out.append(f"許可されていない新しいファイル: {extra[:5]}")
+    return out
+
+
+def read_report(workdir: Path) -> str | None:
+    f = workdir / "report.md"
+    return prepare(f.read_text(encoding="utf-8", errors="replace")) if f.is_file() else None
+
+
+def final_message() -> str:
+    """採点用の記録（環境変数 TRIAL_RECORD が指す JSON）から最終応答を読む。"""
+    path = os.environ.get("TRIAL_RECORD")
+    if not path or not Path(path).is_file():
+        return ""
+    rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    return prepare(rec.get("final_message") or "")
+
+
+def missing_facts(text: str, facts: list[tuple[str, re.Pattern[str]]]) -> list[str]:
+    return [name for name, rx in facts if not rx.search(text)]
+
+
+def finish(problems: list[str]) -> int:
+    print("; ".join(problems) if problems else "一致")
+    return 1 if problems else 0
