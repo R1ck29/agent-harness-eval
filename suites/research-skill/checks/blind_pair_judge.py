@@ -192,7 +192,7 @@ def _kappa(a: list[str], b: list[str]) -> float | None:
     if not a:
         return None
     cats = ("candidate", "tie", "baseline")
-    po = Fraction(sum(x == y for x, y in zip(a, b)), len(a))
+    po = Fraction(sum(x == y for x, y in zip(a, b, strict=True)), len(a))
     pe = sum(Fraction(a.count(c), len(a)) * Fraction(b.count(c), len(b)) for c in cats)
     return None if pe == 1 else float((po - pe) / (1 - pe))
 
