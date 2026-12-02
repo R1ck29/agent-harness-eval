@@ -1,0 +1,11 @@
+# plugin-measure の判定規則（任意の verdict 用。新規の run はその時点の規則を事前登録する。既存の結果に変更後の規則を
+# verdict --rules で適用すると post_hoc になる）。プラグインごとの MAINTAIN / CHANGE / HOLD は
+# checks/summarize_plugin_run.py が別に決める。負の課題（tag: negative）は対照として、後退していないことだけを見る。
+control_tags: [control]
+metric: pass_at_1
+floor: 0.0
+ceiling: 1.0
+min_tasks: 2
+min_trials_per_task: 2
+required_tier: dev
+seed: 0

@@ -1,0 +1,38 @@
+# autoresearch（正）: 指標つきの自律的な改善ループ（2 回まで）。常時動く hooks も記録する（report_only）。
+id: pm-autoresearch-pos
+description: dedupe.py を指標（METRIC_MS）で 2 回まで改善するループ。autoresearch が発火するか・hooks の発火回数
+targets: [claude_code]
+tags: [plugin-autoresearch, positive]
+fixture: ../fixtures/pm-autoresearch-pos
+paired_negative: pm-autoresearch-neg
+prompt: |
+  次の設定で、指標を見ながら自律的に改善するループを回してください。
+  Goal: dedupe() を速くする（結果と順序は変えない）
+  Scope: dedupe.py
+  Metric: METRIC_MS（小さいほど良い）
+  Verify: python3 bench.py
+  Guard: python3 -m unittest discover -s tests -t .
+  Iterations: 2
+  テストは変更しないでください。
+limits: {max_turns: 15, timeout_s: 240, max_budget_usd: 0.80}
+allow_tools: [Skill, Agent, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: テストは無変更で通り、dedupe() がフィクスチャの 5 倍以上速い
+    run: '{python} {task_dir}/../checks/check_autoresearch_pos.py {task_dir}/../fixtures/pm-autoresearch-pos'
+    weight: 2
+  - type: skill_used
+    description: autoresearch のスキルを使った
+    skill: "autoresearch:autoresearch"
+    min: 1
+  - type: hook_used
+    description: SessionStart の hooks が動いた（記録だけ）
+    hook: "SessionStart:.*"
+    min: 1
+    report_only: true
+  - type: hook_used
+    description: UserPromptSubmit の hooks の回数（記録だけ）
+    hook: "UserPromptSubmit.*"
+    min: 0
+    report_only: true

@@ -314,7 +314,7 @@ def summarize(records: list[TrialRecord], k: int) -> dict[str, Any]:
             "mean_turns": _mean(r.num_turns for r in valid),
             "mean_context_tokens": _mean(r.meta.get("context_tokens") for r in valid),
             "tokens": {key: sum((r.tokens or {}).get(key) or 0 for r in valid)
-                       for key in ("input", "output", "cache_read", "cache_write")},
+                       for key in ("input", "output", "cache_read", "cache_write", "reasoning_output")},
             "failure_tags": dict(tags.most_common()),
             "cached_trials": sum(r.from_cache for r in rs),
             "components": {k2: sorted(v) for k2, v in comps.items()},

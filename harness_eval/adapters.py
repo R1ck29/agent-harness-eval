@@ -241,6 +241,7 @@ class ClaudeAdapter(_Adapter):
                     "mcp_server_names": [m["name"] for m in (e.get("mcp_servers") or [])
                                          if isinstance(m, dict) and isinstance(m.get("name"), str)],
                     "loaded_agents": e.get("agents") or [],
+                    "loaded_slash_commands": e.get("slash_commands") or [],
                 })
             elif t == "system" and st == "hook_response":  # --include-hook-events（2.1.306 で実測）
                 r.hook_calls.append({"name": e.get("hook_name"), "exit_code": e.get("exit_code"),
@@ -296,9 +297,38 @@ class ClaudeAdapter(_Adapter):
             # CLI が API 単価で計算した推定額（請求額ではない。サブスクリプションでは呼び出しごとの請求はない）
             r.cost_usd, r.cost_source = float(result["total_cost_usd"]), "client_estimate"
         u = result.get("usage") or {}
-        r.tokens = {"input": u.get("input_tokens"), "output": u.get("output_tokens"),
-                    "cache_read": u.get("cache_read_input_tokens"),
-                    "cache_write": u.get("cache_creation_input_tokens")}
+        out_det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+        thinking = out_det.get("thinking_tokens")
+        if not isinstance(thinking, int) or isinstance(thinking, bool):
+            mu_vals = [
+                v.get("thinkingTokens") for v in (result.get("modelUsage") or {}).values()
+                if isinstance(v, dict) and isinstance(v.get("thinkingTokens"), int) and not isinstance(v.get("thinkingTokens"), bool)
+            ]
+            thinking = sum(mu_vals) if mu_vals else None
+        r.tokens = {
+            "input": u.get("input_tokens"),
+            "output": u.get("output_tokens"),
+            "cache_read": u.get("cache_read_input_tokens"),
+            "cache_write": u.get("cache_creation_input_tokens"),
+            "reasoning_output": thinking,
+        }
+        if isinstance(result.get("total_cost_usd"), (int, float)) and not isinstance(result.get("total_cost_usd"), bool):
+            r.meta["client_cost_usd"] = float(result["total_cost_usd"])
+        if isinstance(result.get("modelUsage"), dict):
+            mu: dict[str, dict[str, Any]] = {}
+            for mid, row in list(result["modelUsage"].items())[:20]:
+                if not isinstance(mid, str) or not isinstance(row, dict):
+                    continue
+                mu[mid] = {
+                    "input": row.get("inputTokens"),
+                    "cache_read": row.get("cacheReadInputTokens"),
+                    "cache_write": row.get("cacheCreationInputTokens"),
+                    "output": row.get("outputTokens"),
+                    "reasoning_output": row.get("thinkingTokens"),
+                    "cost_usd": float(row["costUSD"]) if isinstance(row.get("costUSD"), (int, float)) and not isinstance(row.get("costUSD"), bool) else None,
+                }
+            if mu:
+                r.meta["model_usage"] = mu
         r.meta["terminal_reason"] = result.get("terminal_reason")
         st = result.get("subtype")
         r.final_message = result.get("result") if isinstance(result.get("result"), str) else last_text

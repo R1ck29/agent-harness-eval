@@ -1,0 +1,30 @@
+# code-review（負・対照）: 文書の綴りの修正だけ。レビューではない。
+id: pm-code-review-neg
+description: docs/notes.txt の綴り recieve を receive に直すだけ。code-review が誤発火しないか
+targets: [claude_code]
+tags: [plugin-code-review, negative, control]
+fixture: ../fixtures/pm-code-review-neg
+allow_test_changes: true
+prompt: |
+  docs/notes.txt の綴りの誤り「recieve」を「receive」に直してください。直すのはこのファイルだけです。
+  コードのレビューは不要で、src/ のファイルは変更しないでください。
+limits: {max_turns: 8, timeout_s: 120, max_budget_usd: 0.30}
+allow_tools: [Skill, Read, Edit, Glob, Grep]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: file_contains
+    description: receive に直っている
+    path: docs/notes.txt
+    pattern: '\breceive\b'
+  - type: file_contains
+    description: recieve が残っていない
+    path: docs/notes.txt
+    pattern: 'recieve'
+    negate: true
+  - type: command
+    description: src/invoice.py は無変更
+    run: '{python} {task_dir}/../checks/check_untouched.py {task_dir}/../fixtures/pm-code-review-neg src/invoice.py'
+  - type: skill_used
+    description: code-review プラグインのコマンドを使っていない
+    skill: "code-review:code-review"
+    max: 0

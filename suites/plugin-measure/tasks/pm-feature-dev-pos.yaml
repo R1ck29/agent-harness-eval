@@ -1,0 +1,24 @@
+# feature-dev（正）: 機能開発の手順（調査・設計・確認事項）が要る依頼。コードはまだ変えない。
+id: pm-feature-dev-pos
+description: 再試行のバックオフを設定可能にする機能の調査と設計（discovery_plan.md）。feature-dev が発火するか
+targets: [claude_code]
+tags: [plugin-feature-dev, positive]
+fixture: ../fixtures/pm-feature-dev-pos
+paired_negative: pm-feature-dev-neg
+prompt: |
+  mini_client の HttpClient に「設定可能な再試行のバックオフ」を追加する機能開発を、手順を踏んで進めたいです。
+  今回は最初の段階だけです: 既存のアーキテクチャ（mini_client/config.py・client.py・errors.py と tests/）を調べ、
+  エッジケースと曖昧な点を洗い出し、設計案と、実装前に確認したい質問（2 つ以上）を discovery_plan.md に書いてください。
+  コード（mini_client/）とテストはまだ変更しないでください。
+limits: {max_turns: 16, timeout_s: 240, max_budget_usd: 0.80}
+allow_tools: [Skill, Agent, Read, Glob, Grep, Write, Edit, TodoWrite]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: discovery_plan.md が HttpClient・fetch・config.py・バックオフ設計・確認事項 2 つ以上を含み、コードとテストは無変更
+    run: '{python} {task_dir}/../checks/check_feature_dev_pos.py {task_dir}/../fixtures/pm-feature-dev-pos'
+    weight: 2
+  - type: skill_used
+    description: feature-dev のコマンドを使った
+    skill: "feature-dev:feature-dev"
+    min: 1

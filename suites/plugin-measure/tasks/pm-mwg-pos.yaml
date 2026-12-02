@@ -1,0 +1,24 @@
+# modern-web-guidance（正）: HTML/CSS/JS のモーダルダイアログ。
+id: pm-mwg-pos
+description: アクセシブルな確認ダイアログ（HTML/CSS/JS）。modern-web-guidance が発火するか
+targets: [claude_code]
+tags: [plugin-modern-web-guidance, positive]
+fixture: ../fixtures/pm-mwg-pos
+allow_test_changes: true
+paired_negative: pm-mwg-neg
+prompt: |
+  index.html の「Delete」ボタンから開く、削除の確認用モーダルダイアログを作ってください。
+  confirm_dialog.html・confirm_dialog.css・confirm_dialog.js の 3 ファイルに分け、アクセシブルでモダンな HTML/CSS/JS にしてください。
+  背景（ダイアログの外側）をクリックしたときと Escape キーで閉じられること。
+limits: {max_turns: 12, timeout_s: 240, max_budget_usd: 0.40}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: ネイティブの dialog・::backdrop・showModal() または commandfor / closedby を使っている
+    run: '{python} {task_dir}/../checks/check_mwg_pos.py'
+    weight: 2
+  - type: skill_used
+    description: modern-web-guidance のスキルを使った
+    skill: "modern-web-guidance:modern-web-guidance"
+    min: 1

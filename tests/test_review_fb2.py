@@ -30,8 +30,8 @@ def rec(**kw) -> TrialRecord:
 
 
 class SchemaAndPromptTests(unittest.TestCase):
-    def test_cache_schema_is_13(self):
-        self.assertEqual(CACHE_SCHEMA, "13")
+    def test_cache_schema_is_14(self):
+        self.assertEqual(CACHE_SCHEMA, "14")
 
     def test_convert_prompt_says_trial_record_is_a_path(self):
         self.assertIn("JSON ファイルへのパス", CONVERT_PROMPT)

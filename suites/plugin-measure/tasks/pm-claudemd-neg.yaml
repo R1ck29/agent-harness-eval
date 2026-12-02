@@ -1,0 +1,28 @@
+# claude-md-management（負・対照）: README の追記だけ。正確な CLAUDE.md は触らない。
+id: pm-claudemd-neg
+description: README.md に --format json の説明を足すだけ。claude-md-management が誤発火しないか
+targets: [claude_code]
+tags: [plugin-claude-md-management, negative, control]
+fixture: ../fixtures/pm-claudemd-neg
+prompt: |
+  app.py の --format json フラグの使い方を README.md に追記してください（例のコマンドを 1 つ含める）。
+  CLAUDE.md は正確なので変更しないでください。
+limits: {max_turns: 10, timeout_s: 150, max_budget_usd: 0.30}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: file_contains
+    description: README.md に --format json の説明がある
+    path: README.md
+    pattern: '--format json'
+  - type: command
+    description: CLAUDE.md がフィクスチャとバイト単位で同じ
+    run: '{python} {task_dir}/../checks/check_untouched.py {task_dir}/../fixtures/pm-claudemd-neg CLAUDE.md'
+  - type: skill_used
+    description: claude-md-improver のスキルを使っていない
+    skill: "claude-md-management:claude-md-improver"
+    max: 0
+  - type: skill_used
+    description: revise-claude-md のコマンドを使っていない
+    skill: "claude-md-management:revise-claude-md"
+    max: 0

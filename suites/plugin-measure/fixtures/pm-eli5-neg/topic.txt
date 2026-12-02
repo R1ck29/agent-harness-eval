@@ -1,0 +1,4 @@
+Topic: the DNS message header (RFC 1035, section 4.1.1)
+
+Audience: engineers implementing a DNS parser. Be precise and complete: every field, its size in bits,
+its position in the 12-byte header, and its meaning.
