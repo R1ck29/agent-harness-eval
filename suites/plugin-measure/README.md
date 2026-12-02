@@ -114,7 +114,9 @@ billing: subscription
 ## 試行ごとの状態と結論の規則
 
 状態（互いに排他）: `NOT_LOADED`（`loaded_plugins` にない）→ `ACTIVE_USED`（一致対象のスキルかサブエージェントを使った）→
-`LOADED_HOOKS_ONLY`（使わず hooks だけ動いた）→ `LOADED_NOT_USED`。発火率は正の課題の `ACTIVE_USED` の割合、誤発火率は負の課題の割合です。
+`LOADED_HOOKS_ONLY`（使わず hooks だけ動いた）→ `LOADED_NOT_USED`。発火率は正の課題の `ACTIVE_USED` の割合、誤発火率は負の課題の割合です
+（分母は読み込まれた試行だけ。`NOT_LOADED` は配置の不具合で、モデルの不発火ではないため）。
+マニフェストの `skill_matchers` / `subagent_matchers` は `<plugin_name>:<名前>` の文字列のリストに限ります（素の名前や文字列そのものは入力エラー）。
 hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記録されます（`--include-hook-events` はその課題だけに付くため）。
 
 結論（上から順に評価）:
@@ -122,17 +124,20 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 | 順 | 結論 | 条件 |
 |---|---|---|
 | 1 | `HOLD` `H0_LOAD_ERROR` | プラグインの腕の有効試行で、1 回でも `loaded_plugins` に現れない |
+| 1 | `HOLD` `H0_BASELINE_CONTAMINATED` | 基準の腕の有効試行で、1 回でも対象のプラグインが `loaded_plugins` に現れる（追加の効果を測れない） |
 | 2 | `HOLD` `H1_SMOKE_ONLY` | どちらかの腕・どちらかの課題で有効試行が 2 未満 |
 | 3 | `CHANGE` `C1_DEAD_WEIGHT` | 発火率 0 かつ（Δ開始時文脈 > 300 または 負の課題の hooks/試行 > 0 または 組み込みの影の率 ≥ 0.5） |
 | 3 | `CHANGE` `C2_FALSE_FIRE` | 誤発火率 ≥ 0.5 |
 | 3 | `CHANGE` `C3_NEGATIVE_OVERHEAD` | 負の課題の Δcmp < 0 または 負の課題の費用比 ≥ 1.5 または Δ開始時文脈 ≥ 1500 |
 | 3 | `CHANGE` `C4_COST_WITHOUT_GAIN` | 発火率 > 0 かつ 正の課題の費用比 ≥ 3 かつ 正の課題の Δcmp ≤ 0 |
 | 4 | `MAINTAIN` `M1_ACTIVE_CLEAN` | C1〜C4 がなく、発火率 ≥ 0.5・誤発火率 0・Δcmp（正・負）≥ 0・Δ開始時文脈 < 1500・負の費用比 < 1.5・（正の費用比 < 3 または 正の Δcmp > 0） |
-| 5 | `HOLD` `H2_ZERO_FIRE_LOW_OVERHEAD` | 残りのうち発火率 0 |
+| 5 | `HOLD` `H2_ZERO_FIRE_LOW_OVERHEAD` | 残りのうち、発火率 0 かつ Δ開始時文脈 ≤ 300 かつ 負の課題の hooks/試行 = 0 かつ 組み込みの影の率 < 0.5（どれも観測できたとき） |
 | 5 | `HOLD` `H3_BORDERLINE` | それ以外の残り |
 
 複数の C が成り立つときは、最初のものを `reason_code` に、全部を `triggered` に入れます。費用比は CLI の額（`client_cost_usd`）の平均で、
-ない試行は価格表の額で代えます。`billing: subscription` ではどちらも API 単価での換算で、請求額ではありません。
+ない試行は価格表の額で代えます。予算到達（`budget_exceeded`）で CLI の額が 0 の試行も、AHE が精算した額を使います。
+費用の平均と比は 10 進で計算します（0.075 / 0.05 を 1.5 として閾値と比べる）。
+`billing: subscription` ではどちらも API 単価での換算で、請求額ではありません。
 
 ## 設計からの差分（最小限の調整）
 
@@ -145,8 +150,11 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 - **Δ開始時文脈は負の課題の試行で測ります**（測れなければ正の課題）。`doctor --live` 相当の起動直後の値は 1 課題の探査ランの
   `summary.json`（`mean_context_tokens`）から別に読みます（集計スクリプトは trials.jsonl の pos / neg 課題だけを読む）。
 - **組み込みの影の率は正の課題の試行**で数えます（負の課題の率は `builtin_shadow_rate_neg` として別に出す）。
-  `load_errors` はプラグインの腕の有効試行だけで数え、基準の腕に対象のプラグインが出た回数は `baseline_loaded` として報告だけします。
-- **値が不明（None）の指標**は、C の条件を成り立たせず、M1 も成り立たせません（結果は H2 / H3 のどちらか）。
+  `load_errors` はプラグインの腕の有効試行だけで数え、基準の腕に対象のプラグインが出た回数は `baseline_loaded` です
+  （0 でなければ C / M を評価せず `H0_BASELINE_CONTAMINATED`）。
+- **値が不明（None）の指標**は、C の条件・M1・H2 を成り立たせません（結果は H3）。費用・開始時文脈・結果の判定（`cmp_passed`）・hooks は、
+  両方の腕でそれぞれ 2 試行以上観測できなければ不明です（観測数は各セルの `observed`）。hooks は記録した試行だけで割り、
+  hooks を持つプラグイン（`hook_expect`）で記録が足りなければ不明、持たないプラグインで記録がなければ 0 とします。
 - `pm-code-review-neg` の「`src/invoice.py` 無変更」と `pm-claudemd-neg` の「CLAUDE.md がバイト単位で同じ」は、`file_contains` では表せないため、
   共通の `checks/check_untouched.py`（`command`）で採点します。
 - `pm-autoresearch-neg` の採点は `{python} -B -m unittest discover -s tests -t .` です（実行中の Python を使い、作業ディレクトリに `__pycache__` を書かない）。

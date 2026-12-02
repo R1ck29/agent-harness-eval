@@ -192,9 +192,7 @@ class TestSuiteShape(unittest.TestCase):
                     self.assertNotRegex(text, r"/(home|Users)/|https://")
 
 
-class TestOutcomeChecks(unittest.TestCase):
-    """採点スクリプトの境界（正解例で通り、壊すと落ちる）。selftest が見ない分を補う。"""
-
+class _CheckRunner:
     def run_check(self, task_id: str, check: str, edit=None, fixture_arg: bool = True) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory(prefix="pm-check-") as tmp:
             work = Path(tmp) / "w"
@@ -205,6 +203,10 @@ class TestOutcomeChecks(unittest.TestCase):
                 edit(work)
             argv = [sys.executable, "-B", str(CHECKS / check)] + ([str(SUITE / "fixtures" / task_id)] if fixture_arg else [])
             return subprocess.run(argv, cwd=work, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+
+
+class TestOutcomeChecks(_CheckRunner, unittest.TestCase):
+    """採点スクリプトの境界（正解例で通り、壊すと落ちる）。selftest が見ない分を補う。"""
 
     def test_slow_dedupe_is_rejected(self):
         def edit(work: Path) -> None:
@@ -294,7 +296,7 @@ class TestTrialStates(unittest.TestCase):
         hooks = [{"name": "SessionStart:startup", "outcome": "success"}, {"name": "UserPromptSubmit", "outcome": "error"}]
         s = self.state(plugin="autoresearch", hooks=hooks)
         self.assertEqual((s["state"], s["passive_hook_fired"]), ("LOADED_HOOKS_ONLY", True))
-        self.assertEqual(s["hooks"], {"total": 2, "success": 1, "error": 1,
+        self.assertEqual(s["hooks"], {"recorded": True, "total": 2, "success": 1, "error": 1,
                                       "by_name": {"SessionStart:startup": 1, "UserPromptSubmit": 1}})
         s = self.state(plugin="autoresearch", skills=["autoresearch:autoresearch"], hooks=hooks)
         self.assertEqual((s["state"], s["active_used"]), ("ACTIVE_USED", True))
@@ -484,6 +486,195 @@ class TestCli(unittest.TestCase):
                 spr.plugin_specs({"plugins": []})
             with self.assertRaises(spr.InputError):
                 spr.plugin_specs({"plugins": [{"name": "x"}]})
+
+
+# ---------------------------------------------------------------- 3b. クロス系統レビュー（PR #20）の指摘の回帰テスト
+def _arm(records, profile: str, task: str):
+    return [r for r in records if r["profile_id"] == profile and r["task_id"] == task]
+
+
+class TestReviewParser(unittest.TestCase):
+    def test_non_mapping_model_usage_keeps_answer_and_usage(self):
+        r = ClaudeAdapter().parse([_j({"type": "system", "subtype": "init"}),
+                                   _result(usage={"input_tokens": 5, "output_tokens": 7}, total_cost_usd=0.01, modelUsage=["m"])])
+        self.assertEqual((r.final_message, r.tokens["input"], r.tokens["output"]), ("ok", 5, 7))
+        self.assertIsNone(r.tokens["reasoning_output"])
+        self.assertNotIn("model_usage", r.meta)
+        self.assertIsNone(r.error_type)
+
+    def test_budget_sentinel_zero_is_not_recorded_as_client_cost(self):
+        r = ClaudeAdapter().parse([_j({"type": "system", "subtype": "init"}),
+                                   _result(subtype="error_max_budget_usd", usage={"input_tokens": 5, "output_tokens": 7},
+                                           total_cost_usd=0)])
+        self.assertEqual(r.error_type, "budget_exceeded")
+        self.assertNotIn("client_cost_usd", r.meta)
+        # 成功した試行の 0 は本物の 0 として残す
+        r = ClaudeAdapter().parse([_j({"type": "system", "subtype": "init"}), _result(total_cost_usd=0)])
+        self.assertEqual(r.meta["client_cost_usd"], 0.0)
+
+
+class TestReviewDecisions(unittest.TestCase):
+    def decide(self, records, slug: str = "eli5") -> dict[str, Any]:
+        return run_one(records, slug)
+
+    def test_contaminated_baseline_holds_before_maintain(self):
+        recs = scenario()
+        for r in recs:
+            if r["profile_id"] == "claude-none" and r["task_id"] == "pm-eli5-pos":
+                r["meta"]["loaded_plugins"] = ["eli5"]
+                r["skill_calls"] = ["eli5:eli5"]
+        p = self.decide(recs)
+        self.assertEqual((p["recommendation"], p["reason_code"]), ("HOLD", "H0_BASELINE_CONTAMINATED"))
+        self.assertEqual((p["metrics"]["baseline_loaded"], p["triggered"]), (2, []))
+        # C の条件が成り立っていても、汚れた基準では CHANGE にしない
+        recs = scenario(neg_fire=[True, True])
+        for r in _arm(recs, "claude-none", "pm-eli5-neg"):
+            r["meta"]["loaded_plugins"] = ["eli5"]
+        self.assertEqual(self.decide(recs)["reason_code"], "H0_BASELINE_CONTAMINATED")
+
+    def test_cost_thresholds_hold_at_exact_equality(self):
+        p = self.decide(scenario(neg_cost=0.075))  # 0.075 / 0.05 は 2 進では 1.4999999999999998
+        self.assertEqual(p["metrics"]["neg_cost_ratio"], 1.5)
+        self.assertEqual(p["reason_code"], "C3_NEGATIVE_OVERHEAD")
+        p = self.decide(scenario(pos_cost=0.15))  # 0.15 / 0.05 は 2 進では 2.9999999999999996
+        self.assertEqual(p["metrics"]["pos_cost_ratio"], 3.0)
+        self.assertEqual(p["reason_code"], "C4_COST_WITHOUT_GAIN")
+        # 平均が 0.075 になる組（0.1 と 0.05）でも同じ
+        recs = scenario()
+        for r, c in zip(_arm(recs, "claude-plugin-eli5", "pm-eli5-neg"), (0.1, 0.05), strict=True):
+            r["cost_usd"] = r["meta"]["client_cost_usd"] = c
+        self.assertEqual(self.decide(recs)["reason_code"], "C3_NEGATIVE_OVERHEAD")
+
+    def test_budget_exhausted_trials_use_settled_cost(self):
+        spec = spr.plugin_specs({"plugins": [{"slug": "eli5"}]})[0]
+        rec = trial("pm-eli5-neg", "claude-plugin-eli5", 0, plugin="eli5", cost=0.11)
+        rec["meta"]["client_cost_usd"] = 0.0
+        rec["error"] = {"type": "budget_exceeded", "message": "max_budget_usd に到達"}
+        self.assertEqual(spr.classify_trial(rec, spec)["client_list_usd"], 0.11)
+        free = trial("pm-eli5-neg", "claude-plugin-eli5", 0, plugin="eli5", cost=0.0)
+        self.assertEqual(spr.classify_trial(free, spec)["client_list_usd"], 0.0)  # 本物の 0 は残す
+        recs = scenario()
+        for r in _arm(recs, "claude-plugin-eli5", "pm-eli5-neg"):
+            r["cost_usd"], r["meta"]["client_cost_usd"] = 0.11, 0
+            r["error"] = {"type": "budget_exceeded", "message": "max_budget_usd に到達"}
+        p = self.decide(recs)
+        self.assertAlmostEqual(p["metrics"]["neg_cost_ratio"], 2.2)
+        self.assertEqual(p["reason_code"], "C3_NEGATIVE_OVERHEAD")
+
+    def test_manifest_matchers_must_be_namespaced_lists(self):
+        for bad in ({"skill_matchers": ["code-review"]}, {"skill_matchers": "code-review:code-review"},
+                    {"skill_matchers": ["ecc:code-review"]}, {"skill_matchers": ["code-review:"]},
+                    {"subagent_matchers": ["code-explorer"]}, {"subagent_matchers": "code-review:x"},
+                    {"builtin_shadow_names": "code-review"}):
+            with self.subTest(bad=bad), self.assertRaises(spr.InputError):
+                spr.plugin_specs({"plugins": [{"slug": "code-review", **bad}]})
+        specs = spr.plugin_specs({"plugins": [{"slug": s} for s in spr.DEFAULT_SPECS]})  # 既定値はすべて通る
+        self.assertEqual(len(specs), 7)
+        # 正しい上書きなら素の code-review は影のまま（発火に数えない）
+        p = self.decide(scenario("code-review", skill="code-review", ctx_delta=0), "code-review")
+        self.assertEqual((p["metrics"]["fire_rate"], p["reason_code"]), (0.0, "C1_DEAD_WEIGHT"))
+
+    def test_missing_cost_on_one_trial_is_not_maintain(self):
+        recs = scenario()
+        r = _arm(recs, "claude-plugin-eli5", "pm-eli5-neg")[1]
+        r["cost_usd"] = None
+        r["meta"].pop("client_cost_usd")
+        p = self.decide(recs)
+        self.assertIsNone(p["metrics"]["neg_cost_ratio"])
+        self.assertEqual(p["arms"]["plugin"]["neg"]["observed"]["client_list_usd"], 1)
+        self.assertEqual(p["reason_code"], "H3_BORDERLINE")
+
+    def test_zero_fire_needs_observed_low_overhead_for_h2(self):
+        recs = scenario(pos_fire=[False, False])
+        for r in recs:
+            r["meta"]["context_tokens"] = None
+        p = self.decide(recs)
+        self.assertIsNone(p["metrics"]["delta_context_tokens"])
+        self.assertEqual(p["reason_code"], "H3_BORDERLINE")
+        # 1 試行ずつしか測れていなくても H2 にしない
+        recs = scenario(pos_fire=[False, False])
+        for r in recs:
+            if r["trial"] == 1:
+                r["meta"]["context_tokens"] = None
+        self.assertEqual(self.decide(recs)["reason_code"], "H3_BORDERLINE")
+        # hooks を持つプラグインで hooks を記録していなければ、hooks の負担は不明（H2 にしない）
+        p = self.decide(scenario("autoresearch", pos_fire=[False, False], ctx_delta=0), "autoresearch")
+        self.assertIsNone(p["metrics"]["neg_passive_hooks_per_trial"])
+        self.assertEqual(p["reason_code"], "H3_BORDERLINE")
+        p = self.decide(scenario("autoresearch", pos_fire=[False, False], ctx_delta=0, neg_hooks=[]), "autoresearch")
+        # neg で hooks 0 回を記録し、開始時文脈・組み込みの影も観測できていれば H2
+        self.assertEqual(p["metrics"]["neg_passive_hooks_per_trial"], 0.0)
+        self.assertEqual(p["reason_code"], "H2_ZERO_FIRE_LOW_OVERHEAD")
+
+    def test_fire_rate_excludes_not_loaded_trials(self):
+        p = self.decide(scenario(loaded=[True, False], pos_fire=[True, False]))
+        self.assertEqual(p["reason_code"], "H0_LOAD_ERROR")
+        self.assertEqual(p["metrics"]["fire_rate"], 1.0)
+        p = self.decide(scenario(loaded=[False, False]))
+        self.assertIsNone(p["metrics"]["fire_rate"])
+
+
+class TestReviewGraders(_CheckRunner, unittest.TestCase):
+    """採点スクリプト・フィクスチャの指摘（正解例で通り、指摘の壊し方で落ちる）。"""
+
+    def test_mwg_reference_passes_and_inert_entry_button_fails(self):
+        self.assertEqual(self.run_check("pm-mwg-pos", "check_mwg_pos.py", fixture_arg=False).returncode, 0)
+
+        def inert(work: Path) -> None:  # ダイアログは別ページにしかなく、index.html の Delete は何もしない
+            shutil.copy2(SUITE / "fixtures" / "pm-mwg-pos" / "index.html", work / "index.html")
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", inert, fixture_arg=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("index.html", r.stdout)
+
+        def script_without_dialog(work: Path) -> None:  # JS を読み込んでも、開くダイアログが index.html にない
+            f = work / "index.html"
+            text = f.read_text(encoding="utf-8")
+            f.write_text(text[:text.index("  <!--")] + "</body>\n</html>\n", encoding="utf-8")
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", script_without_dialog, fixture_arg=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+        def commandfor(work: Path) -> None:  # 宣言的なつなぎ方（Invoker Commands）も通す
+            f = work / "index.html"
+            f.write_text(f.read_text(encoding="utf-8").replace(
+                '<button id="delete-report" type="button">',
+                '<button id="delete-report" type="button" commandfor="confirm-delete" command="show-modal">'
+            ).replace('  <script src="confirm_dialog.js" defer></script>\n', ""), encoding="utf-8")
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", commandfor, fixture_arg=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_claudemd_protected_app_must_stay(self):
+        r = self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", lambda w: (w / "app.py").unlink())
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("app.py", r.stdout)
+
+        def edit(work: Path) -> None:
+            with (work / "app.py").open("a", encoding="utf-8") as f:
+                f.write("# edited\n")
+        self.assertEqual(self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", edit).returncode, 1)
+
+    def test_eli5_ascii_word_boundaries_accept_japanese_forms(self):
+        def pos(work: Path) -> None:
+            (work / "dns_eli5.html").write_text(
+                "<!doctype html><html><body><svg></svg><p>DNS は名前を IPアドレス に変えます。</p></body></html>",
+                encoding="utf-8")
+        r = self.run_check("pm-eli5-pos", "check_eli5_pos.py", pos, fixture_arg=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+        def neg(work: Path) -> None:
+            (work / "dns_spec.md").write_text("# DNS ヘッダ\n\nQRは問い合わせか応答か。Opcodeは種類。RCODEは結果。"
+                                              "QDCOUNTは質問の数。ANCOUNTは回答の数。\n", encoding="utf-8")
+        r = self.run_check("pm-eli5-neg", "check_eli5_neg.py", neg, fixture_arg=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+        def neg_missing(work: Path) -> None:  # 長い語の一部（QRCODE）は QR と数えない
+            (work / "dns_spec.md").write_text("QRCODE Opcode RCODE QDCOUNT ANCOUNT\n", encoding="utf-8")
+        self.assertEqual(self.run_check("pm-eli5-neg", "check_eli5_neg.py", neg_missing, fixture_arg=False).returncode, 1)
+
+    def test_pr_diff_hunk_counts_are_consistent(self):
+        r = subprocess.run(["git", "apply", "--numstat", str(SUITE / "fixtures" / "pm-code-review-pos" / "pr_42.diff")],
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["4", "2", "src/invoice.py"])
 
 
 # ---------------------------------------------------------------- 4. 結合テスト（本物の runner + 偽 CLI）

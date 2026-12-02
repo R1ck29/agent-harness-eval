@@ -17,7 +17,8 @@ def main() -> int:
         print("dns_spec.md がありません")
         return 1
     text = f.read_text(encoding="utf-8", errors="replace")
-    missing = [w for w in FIELDS if not re.search(rf"\b{w}\b", text)]
+    # 英数字だけを語の境界にする（\b は Unicode の語なので「QRは」の R と は の間を境界と見ない）
+    missing = [w for w in FIELDS if not re.search(rf"(?<![A-Za-z0-9_]){w}(?![A-Za-z0-9_])", text)]
     if missing:
         print(f"dns_spec.md に次のフィールドがありません: {missing}")
         return 1

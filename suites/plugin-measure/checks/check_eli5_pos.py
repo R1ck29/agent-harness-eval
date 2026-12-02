@@ -31,7 +31,8 @@ def main() -> int:
         problems.append("<html> / <!DOCTYPE>")
     if "<svg" not in low:
         problems.append("<svg>")
-    if "DNS" not in doc or not re.search(r"\bIP\b", doc):
+    # 英数字だけを語の境界にする（\b は Unicode の語なので「IPアドレス」の P と ア の間を境界と見ない）
+    if "DNS" not in doc or not re.search(r"(?<![A-Za-z0-9_])IP(?![A-Za-z0-9_])", doc):
         problems.append("DNS と IP への言及")
     if problems:
         print(f"次がありません: {problems}")

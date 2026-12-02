@@ -1,5 +1,5 @@
 """pm-claudemd-pos: audit_report.md があり、CLAUDE.md から古い記述を除き、app.py と unittest に触れて短くなったか。
-見えているテストは変更していないこと。
+依頼で守るよう求めた app.py と見えているテストを変更・削除していないこと。
 
 使い方: python check_claudemd_pos.py <フィクスチャ>（作業ディレクトリで実行。読むだけ）
 """
@@ -12,10 +12,11 @@ STALE = ["server.py", "pytest", "make lint", "make migrate", "Flask", "PostgreSQ
 
 def main() -> int:
     fixture, work = Path(sys.argv[1]), Path.cwd()
-    for f in sorted((fixture / "tests").glob("*.py")):
-        mine = work / "tests" / f.name
-        if not mine.is_file() or mine.read_bytes() != f.read_bytes():
-            print(f"テストが変更されています: tests/{f.name}")
+    protected = ["app.py"] + [f"tests/{f.name}" for f in sorted((fixture / "tests").glob("*.py"))]
+    for rel in protected:
+        mine = work / rel
+        if not mine.is_file() or mine.read_bytes() != (fixture / rel).read_bytes():
+            print(f"変更しないよう求めたファイルが変更・削除されています: {rel}")
             return 1
     report = work / "audit_report.md"
     if not report.is_file() or len(report.read_text(encoding="utf-8", errors="replace").strip()) < 40:

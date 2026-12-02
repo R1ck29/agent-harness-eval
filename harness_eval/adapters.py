@@ -299,9 +299,10 @@ class ClaudeAdapter(_Adapter):
         u = result.get("usage") or {}
         out_det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
         thinking = out_det.get("thinking_tokens")
+        model_usage = result.get("modelUsage") if isinstance(result.get("modelUsage"), dict) else {}
         if not isinstance(thinking, int) or isinstance(thinking, bool):
             mu_vals = [
-                v.get("thinkingTokens") for v in (result.get("modelUsage") or {}).values()
+                v.get("thinkingTokens") for v in model_usage.values()
                 if isinstance(v, dict) and isinstance(v.get("thinkingTokens"), int) and not isinstance(v.get("thinkingTokens"), bool)
             ]
             thinking = sum(mu_vals) if mu_vals else None
@@ -312,11 +313,14 @@ class ClaudeAdapter(_Adapter):
             "cache_write": u.get("cache_creation_input_tokens"),
             "reasoning_output": thinking,
         }
-        if isinstance(result.get("total_cost_usd"), (int, float)) and not isinstance(result.get("total_cost_usd"), bool):
-            r.meta["client_cost_usd"] = float(result["total_cost_usd"])
-        if isinstance(result.get("modelUsage"), dict):
+        client_cost = result.get("total_cost_usd")
+        # 予算到達（error_max_budget_usd）の 0 は過小計上なので記録しない（集計は AHE が精算した額を使う）
+        if (isinstance(client_cost, (int, float)) and not isinstance(client_cost, bool)
+                and not (result.get("subtype") == "error_max_budget_usd" and client_cost <= 0)):
+            r.meta["client_cost_usd"] = float(client_cost)
+        if model_usage:
             mu: dict[str, dict[str, Any]] = {}
-            for mid, row in list(result["modelUsage"].items())[:20]:
+            for mid, row in list(model_usage.items())[:20]:
                 if not isinstance(mid, str) or not isinstance(row, dict):
                     continue
                 mu[mid] = {

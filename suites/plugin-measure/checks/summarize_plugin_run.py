@@ -23,6 +23,7 @@ import math
 import re
 import sys
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -106,8 +107,21 @@ def plugin_specs(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         for key in ("pos_task", "neg_task"):
             if not spec.get(key):
                 raise InputError(f"plugins[{i}]（{spec['slug']}）に {key} がありません")
+        _check_matchers(spec, i)
         out.append(spec)
     return out
+
+
+def _check_matchers(spec: dict[str, Any], i: int) -> None:
+    """一致対象は `<plugin_name>:<名前>` の文字列のリストに限る。素の名前（組み込みの `code-review` など）や
+    文字列そのもの（`in` が部分一致になる）を許すと、組み込みの呼び出しを P の発火に数えてしまう。"""
+    prefix = f"{spec['plugin_name']}:"
+    for key in ("skill_matchers", "subagent_matchers"):
+        v = spec[key]
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.startswith(prefix) and len(x) > len(prefix) for x in v):
+            raise InputError(f"plugins[{i}]（{spec['slug']}）の {key} は `{prefix}<名前>` の文字列のリストにしてください: {v!r}")
+    if not isinstance(spec["builtin_shadow_names"], list) or not all(isinstance(x, str) for x in spec["builtin_shadow_names"]):
+        raise InputError(f"plugins[{i}]（{spec['slug']}）の builtin_shadow_names は文字列のリストにしてください")
 
 
 # ---------------------------------------------------------------- 試行ごと
@@ -118,6 +132,16 @@ def _num(v: Any) -> float | None:
 def _mean(xs: list[float | None]) -> float | None:
     vals = [x for x in xs if x is not None]
     return sum(vals) / len(vals) if vals else None
+
+
+def _dec(x: float) -> Decimal:
+    """float を見た目どおりの 10 進数にする（0.075 → Decimal('0.075')）。費用の比を 2 進の丸めなしで閾値と比べるため。"""
+    return Decimal(repr(float(x)))
+
+
+def _dec_mean(xs: list[float | None]) -> float | None:
+    vals = [_dec(x) for x in xs if x is not None]
+    return float(sum(vals, Decimal(0)) / len(vals)) if vals else None
 
 
 def _rate(n: int, d: int) -> float | None:
@@ -131,8 +155,10 @@ def _tokens(rec: dict[str, Any]) -> dict[str, float | None]:
     return tokens
 
 
-def _hooks(hooks: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"total": len(hooks), "success": sum(h.get("outcome") == "success" for h in hooks),
+def _hooks(hooks: list[dict[str, Any]] | None) -> dict[str, Any]:
+    recorded = hooks is not None  # None は記録していない（hook_used のない課題）。0 回とは区別する
+    hooks = hooks or []
+    return {"recorded": recorded, "total": len(hooks), "success": sum(h.get("outcome") == "success" for h in hooks),
             "error": sum(h.get("outcome") == "error" for h in hooks),
             "by_name": dict(Counter(str(h.get("name")) for h in hooks))}
 
@@ -172,6 +198,10 @@ def classify_trial(rec: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     prefix = f"{spec['plugin_name']}:"
     cmp = rec.get("cmp_passed")
     client = _num(meta.get("client_cost_usd"))
+    settled = _num(rec.get("cost_usd"))
+    if (rec.get("error") or {}).get("type") == "budget_exceeded" and client is not None and client <= 0:
+        # 予算到達時に CLI が total_cost_usd: 0 を返すことがある（過小計上）。AHE が精算した額を使う（不明なら不明のまま）
+        client = None
     return {
         "task_id": rec.get("task_id"), "profile_id": rec.get("profile_id"), "trial": rec.get("trial"),
         "valid": rec.get("valid") is True, "invalid_reason": rec.get("invalid_reason"),
@@ -179,13 +209,13 @@ def classify_trial(rec: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         "loaded_plugin_skills": [s for s in meta.get("loaded_skills") or [] if str(s).startswith(prefix)],
         "loaded_plugin_slash_commands": [s for s in meta.get("loaded_slash_commands") or [] if str(s).startswith(prefix)],
         "loaded_plugin_agents": [a for a in meta.get("loaded_agents") or [] if str(a).startswith(prefix)],
-        "hooks": _hooks(rec.get("hook_calls") or []),
+        "hooks": _hooks(rec.get("hook_calls")),
         "cmp_passed": None if cmp is None else bool(cmp), "passed": rec.get("passed"),
         "context_tokens": _num(meta.get("context_tokens")),
         "tokens": _tokens(rec),
-        "ahe_price_table_usd": _num(rec.get("cost_usd")),
+        "ahe_price_table_usd": settled,
         # CLI の total_cost_usd（サブエージェントの別モデルも含む）。なければ AHE の価格表の額で代える
-        "client_list_usd": client if client is not None else _num(rec.get("cost_usd")),
+        "client_list_usd": client if client is not None else settled,
         "model_usage": meta.get("model_usage") if isinstance(meta.get("model_usage"), dict) else {},
         **_payload(rec.get("tool_calls") or []),
     }
@@ -204,7 +234,8 @@ def _model_usage(valid: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
 
 
 def _usd(valid: list[dict[str, Any]], key: str) -> dict[str, float | None]:
-    return {"mean": _mean([r[key] for r in valid]), "sum": sum(r[key] or 0 for r in valid)}
+    vals = [r[key] for r in valid if r[key] is not None]
+    return {"mean": _dec_mean(vals), "sum": float(sum((_dec(v) for v in vals), Decimal(0)))}
 
 
 def summarize_cell(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -216,8 +247,12 @@ def summarize_cell(rows: list[dict[str, Any]]) -> dict[str, Any]:
     for r in valid:
         by_name.update(r["hooks"]["by_name"])
     hook_total = sum(r["hooks"]["total"] for r in valid)
+    hook_observed = sum(r["hooks"]["recorded"] for r in valid)
     return {
         "trials": len(rows), "valid": n, "invalidated": len(rows) - n,
+        # 指標ごとの観測数（値が記録された有効試行の数）。判定は MIN_VALID 未満の観測しかない指標を不明として扱う
+        "observed": {"cmp": len(cmp), "hooks": hook_observed,
+                     **{k: sum(r[k] is not None for r in valid) for k in ("context_tokens", "client_list_usd")}},
         "states": {s: sum(r["state"] == s for r in valid) for s in STATES},
         **{k: sum(r[f] for r in valid) for k, f in (("active_used", "active_used"), ("skill_hits", "skill_hit"),
                                                      ("subagent_hits", "subagent_hit"), ("cli_tool_hits", "cli_tool_hit"),
@@ -232,7 +267,7 @@ def summarize_cell(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "model_usage_breakdown": _model_usage(valid),
         **{k: sum(r[k] for r in valid) for k in ("tool_result_chars_total", "tool_result_est_tokens", "truncated_calls")},
         "tool_result_est_tokens_note": "ceil(result_chars / 4) per tool call (estimate)",
-        "hooks": {"total": hook_total, "per_trial": _rate(hook_total, n),
+        "hooks": {"total": hook_total, "per_trial": _rate(hook_total, hook_observed),
                   "success": sum(r["hooks"]["success"] for r in valid), "error": sum(r["hooks"]["error"] for r in valid),
                   "by_name": dict(sorted(by_name.items()))},
     }
@@ -243,35 +278,65 @@ def _delta(a: float | None, b: float | None) -> float | None:
 
 
 def _ratio(a: float | None, b: float | None) -> float | None:
-    return None if a is None or not b else a / b
+    """a / b を 10 進で計算する（0.075 / 0.05 が 1.4999999999999998 にならず 1.5 になる）。"""
+    return None if a is None or not b else float(_dec(a) / _dec(b))
 
 
-def plugin_metrics(arms: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
-    """腕（plugin / baseline）× 課題（pos / neg）の集計から、判定に使う指標を出す。"""
+def _seen(*cells: dict[str, Any], key: str) -> bool:
+    """両方の腕で、その指標が MIN_VALID 回以上観測されたか。足りなければ指標は不明（None）にする。"""
+    return all(c["observed"][key] >= MIN_VALID for c in cells)
+
+
+def _loaded(cell: dict[str, Any]) -> int:
+    return cell["valid"] - cell["not_loaded"]
+
+
+def plugin_metrics(arms: dict[str, dict[str, dict[str, Any]]], hook_expect: bool = False) -> dict[str, Any]:
+    """腕（plugin / baseline）× 課題（pos / neg）の集計から、判定に使う指標を出す。
+    観測が MIN_VALID 回に満たない指標（費用・開始時文脈・結果の判定・hooks）は不明（None）にする。"""
     p, b = arms["plugin"], arms["baseline"]
-    ctx_neg = _delta(p["neg"]["mean_context_tokens"], b["neg"]["mean_context_tokens"])
-    ctx_pos = _delta(p["pos"]["mean_context_tokens"], b["pos"]["mean_context_tokens"])
+
+    def ctx(k: str) -> float | None:
+        if not _seen(p[k], b[k], key="context_tokens"):
+            return None
+        return _delta(p[k]["mean_context_tokens"], b[k]["mean_context_tokens"])
+
+    def cmp(k: str) -> float | None:
+        return _delta(p[k]["cmp_pass_rate"], b[k]["cmp_pass_rate"]) if _seen(p[k], b[k], key="cmp") else None
+
+    def cost(k: str) -> float | None:
+        return _ratio(p[k]["client_list_usd"]["mean"], b[k]["client_list_usd"]["mean"]) if _seen(p[k], b[k], key="client_list_usd") else None
+
+    def hooks(k: str) -> float | None:
+        # hooks は hook_used のある課題だけで記録される。hooks を持たない（hook_expect でない）プラグインで
+        # 記録がなければ 0 とみなし、hooks を持つプラグインで記録が足りなければ不明にする
+        if p[k]["observed"]["hooks"] >= MIN_VALID:
+            return p[k]["hooks"]["per_trial"]
+        return None if hook_expect or p[k]["observed"]["hooks"] else 0.0
+
+    ctx_neg, ctx_pos = ctx("neg"), ctx("pos")
     return {
         "load_errors": p["pos"]["not_loaded"] + p["neg"]["not_loaded"],
-        "baseline_loaded": sum(b[k]["valid"] - b[k]["not_loaded"] for k in ("pos", "neg")),  # 0 でなければ基準が汚れている
+        "baseline_loaded": _loaded(b["pos"]) + _loaded(b["neg"]),  # 0 でなければ基準が汚れている（H0_BASELINE_CONTAMINATED）
         "valid_pos": min(p["pos"]["valid"], b["pos"]["valid"]),
         "valid_neg": min(p["neg"]["valid"], b["neg"]["valid"]),
         "invalidated_trials": sum(arms[a][t]["invalidated"] for a in ("plugin", "baseline") for t in ("pos", "neg")),
-        "fire_rate": _rate(p["pos"]["active_used"], p["pos"]["valid"]),
-        "false_fire_rate": _rate(p["neg"]["active_used"], p["neg"]["valid"]),
+        # 発火率の分母は読み込まれた試行だけ（NOT_LOADED は配置の不具合で、モデルの不発火ではない）
+        "fire_rate": _rate(p["pos"]["active_used"], _loaded(p["pos"])),
+        "false_fire_rate": _rate(p["neg"]["active_used"], _loaded(p["neg"])),
         "cli_tool_rate_pos": _rate(p["pos"]["cli_tool_hits"], p["pos"]["valid"]),
         "builtin_shadow_rate": _rate(p["pos"]["builtin_shadow_hits"], p["pos"]["valid"]),
         "builtin_shadow_rate_neg": _rate(p["neg"]["builtin_shadow_hits"], p["neg"]["valid"]),
-        "pos_passive_hooks_per_trial": p["pos"]["hooks"]["per_trial"],
-        "neg_passive_hooks_per_trial": p["neg"]["hooks"]["per_trial"],
+        "pos_passive_hooks_per_trial": hooks("pos"),
+        "neg_passive_hooks_per_trial": hooks("neg"),
         # 開始時の文脈の増分は、無関係な課題（neg）で測る。neg で測れなければ pos で代える
         "delta_context_tokens": ctx_neg if ctx_neg is not None else ctx_pos,
         "delta_context_tokens_source": "neg" if ctx_neg is not None else "pos" if ctx_pos is not None else None,
         "delta_context_tokens_pos": ctx_pos,
-        "delta_pos_cmp_pass": _delta(p["pos"]["cmp_pass_rate"], b["pos"]["cmp_pass_rate"]),
-        "delta_neg_cmp_pass": _delta(p["neg"]["cmp_pass_rate"], b["neg"]["cmp_pass_rate"]),
-        "pos_cost_ratio": _ratio(p["pos"]["client_list_usd"]["mean"], b["pos"]["client_list_usd"]["mean"]),
-        "neg_cost_ratio": _ratio(p["neg"]["client_list_usd"]["mean"], b["neg"]["client_list_usd"]["mean"]),
+        "delta_pos_cmp_pass": cmp("pos"),
+        "delta_neg_cmp_pass": cmp("neg"),
+        "pos_cost_ratio": cost("pos"),
+        "neg_cost_ratio": cost("neg"),
         "delta_tool_result_est_tokens_pos": p["pos"]["tool_result_est_tokens"] - b["pos"]["tool_result_est_tokens"],
         "delta_tool_result_est_tokens_neg": p["neg"]["tool_result_est_tokens"] - b["neg"]["tool_result_est_tokens"],
     }
@@ -318,6 +383,12 @@ def maintain_ok(m: dict[str, Any]) -> bool:
             and (_lt(m["pos_cost_ratio"], POS_COST_RATIO) or _gt(m["delta_pos_cmp_pass"], 0.0)))
 
 
+def low_overhead(m: dict[str, Any]) -> bool:
+    """H2_ZERO_FIRE_LOW_OVERHEAD。発火 0 で、常時の負担が小さいことを観測できたときだけ（不明な値があれば成り立たない）。"""
+    return (m["fire_rate"] == 0.0 and _le(m["delta_context_tokens"], CTX_DEAD_WEIGHT)
+            and m["neg_passive_hooks_per_trial"] == 0.0 and _lt(m["builtin_shadow_rate"], HALF))
+
+
 def _fmt(x: float | None, pct: bool = False) -> str:
     if x is None:
         return "不明"
@@ -335,6 +406,9 @@ def decide(m: dict[str, Any]) -> tuple[str, str, list[str], str]:
     if m["load_errors"] > 0:
         return ("HOLD", "H0_LOAD_ERROR", [],
                 f"プラグインの腕で {m['load_errors']} 試行の plugins に現れません（配置の不具合。不発火とは数えない）")
+    if m["baseline_loaded"] > 0:
+        return ("HOLD", "H0_BASELINE_CONTAMINATED", [],
+                f"基準の腕で {m['baseline_loaded']} 試行に対象のプラグインが読み込まれています（追加の効果を測れない）")
     if m["valid_pos"] < MIN_VALID or m["valid_neg"] < MIN_VALID:
         return ("HOLD", "H1_SMOKE_ONLY", [],
                 f"有効試行が pos {m['valid_pos']}・neg {m['valid_neg']} で {MIN_VALID} 未満（煙試験のみ。{facts}）")
@@ -343,7 +417,7 @@ def decide(m: dict[str, Any]) -> tuple[str, str, list[str], str]:
         return "CHANGE", triggered[0], triggered, f"{', '.join(triggered)} が成立（{facts}）。変更は所有者の承認が必要"
     if maintain_ok(m):
         return "MAINTAIN", "M1_ACTIVE_CLEAN", [], f"正の課題で発火し、負の課題で誤発火も後退もない（{facts}）"
-    if m["fire_rate"] == 0.0:
+    if low_overhead(m):
         return "HOLD", "H2_ZERO_FIRE_LOW_OVERHEAD", [], f"発火 0 だが常時の負担は小さい（{facts}）"
     return "HOLD", "H3_BORDERLINE", [], f"境界の結果（{facts}・無効試行 {m['invalidated_trials']}）"
 
@@ -361,7 +435,7 @@ def summarize_plugin(records: list[dict[str, Any]], spec: dict[str, Any], baseli
                            if r.get("task_id") == tid and r.get("profile_id") == pid), key=lambda r: int(r["trial"] or 0))
             rows += cell
             arms[arm][kind] = summarize_cell(cell)
-    m = plugin_metrics(arms)
+    m = plugin_metrics(arms, bool(spec.get("hook_expect")))
     rec, code, triggered, why = decide(m)
     return {
         "plugin_id": spec["plugin_id"], "slug": spec["slug"], "plugin_name": spec["plugin_name"],

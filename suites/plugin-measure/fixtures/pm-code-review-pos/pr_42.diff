@@ -1,7 +1,7 @@
 diff --git a/src/invoice.py b/src/invoice.py
 --- a/src/invoice.py
 +++ b/src/invoice.py
-@@ -1,15 +1,17 @@
+@@ -1,14 +1,16 @@
 -"""Invoice totals."""
 +"""Invoice totals (state of the PR #42 branch)."""
  from decimal import Decimal
