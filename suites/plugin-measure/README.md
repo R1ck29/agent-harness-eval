@@ -138,6 +138,8 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 ない試行は価格表の額で代えます。予算到達（`budget_exceeded`）で CLI の額が 0 の試行も、AHE が精算した額を使います。
 費用の平均と比は 10 進で計算します（0.075 / 0.05 を 1.5 として閾値と比べる）。費用比は丸めた平均どうしではなく、
 各腕の 10 進の合計（各セルの `client_list_usd.sum_exact`）と観測数から Σp·nb / (Σb·np) として出します。
+比は有理数のまま閾値と比べ、`metrics` の `pos_cost_ratio_exact` / `neg_cost_ratio_exact`（`"分子/分母"`）に残します。
+`pos_cost_ratio` / `neg_cost_ratio` は表示用の float で、判定には使いません（閾値のすぐ下の比が float では閾値に丸まるため）。
 `billing: subscription` ではどちらも API 単価での換算で、請求額ではありません。
 
 ## 設計からの差分（最小限の調整）

@@ -23,7 +23,8 @@ import math
 import re
 import sys
 from collections import Counter
-from decimal import Decimal
+from decimal import MAX_PREC, Context, Decimal, Inexact, localcontext
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -235,7 +236,8 @@ def _model_usage(valid: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
 
 def _usd(valid: list[dict[str, Any]], key: str) -> dict[str, Any]:
     vals = [r[key] for r in valid if r[key] is not None]
-    exact = sum((_dec(v) for v in vals), Decimal(0))
+    with localcontext(Context(prec=MAX_PREC, traps=[Inexact])):  # 足し算を桁で丸めない（丸めが要れば例外）
+        exact = sum((_dec(v) for v in vals), Decimal(0))
     # sum_exact は 10 進の合計（文字列）。費用比はこれと観測数から計算する（丸めた平均どうしを比べない）
     return {"mean": _dec_mean(vals), "sum": float(exact), "sum_exact": str(exact)}
 
@@ -301,13 +303,13 @@ def plugin_metrics(arms: dict[str, dict[str, dict[str, Any]]], hook_expect: bool
     def cmp(k: str) -> float | None:
         return _delta(p[k]["cmp_pass_rate"], b[k]["cmp_pass_rate"]) if _seen(p[k], b[k], key="cmp") else None
 
-    def cost(k: str) -> float | None:
-        # (Σp / np) / (Σb / nb) = Σp·nb / (Σb·np) を 10 進の合計から計算する（平均を float に丸めてから割らない）
+    def cost(k: str) -> Fraction | None:
+        # (Σp / np) / (Σb / nb) = Σp·nb / (Σb·np) を 10 進の合計から有理数で計算する（途中で丸めない）
         if not _seen(p[k], b[k], key="client_list_usd"):
             return None
-        sp, sb = (Decimal(c[k]["client_list_usd"]["sum_exact"]) for c in (p, b))
+        sp, sb = (Fraction(Decimal(c[k]["client_list_usd"]["sum_exact"])) for c in (p, b))
         np_, nb = (c[k]["observed"]["client_list_usd"] for c in (p, b))
-        return float(sp * nb / (sb * np_)) if sb else None
+        return sp * nb / (sb * np_) if sb else None
 
     def hooks(k: str) -> float | None:
         # hooks は hook_used のある課題だけで記録される。両方の腕で MIN_VALID 回以上記録できたときだけ値を出す。
@@ -317,6 +319,7 @@ def plugin_metrics(arms: dict[str, dict[str, dict[str, Any]]], hook_expect: bool
         return None if hook_expect or p[k]["observed"]["hooks"] or b[k]["observed"]["hooks"] else 0.0
 
     ctx_neg, ctx_pos = ctx("neg"), ctx("pos")
+    costs = {k: cost(k) for k in ("pos", "neg")}
     return {
         "load_errors": p["pos"]["not_loaded"] + p["neg"]["not_loaded"],
         "baseline_loaded": _loaded(b["pos"]) + _loaded(b["neg"]),  # 0 でなければ基準が汚れている（H0_BASELINE_CONTAMINATED）
@@ -337,14 +340,21 @@ def plugin_metrics(arms: dict[str, dict[str, dict[str, Any]]], hook_expect: bool
         "delta_context_tokens_pos": ctx_pos,
         "delta_pos_cmp_pass": cmp("pos"),
         "delta_neg_cmp_pass": cmp("neg"),
-        "pos_cost_ratio": cost("pos"),
-        "neg_cost_ratio": cost("neg"),
+        # 表示用の float と、閾値と比べる正確な比（"分子/分母"）。判定は _exact の方だけを使う
+        **{f"{k}_cost_ratio": None if c is None else float(c) for k, c in costs.items()},
+        **{f"{k}_cost_ratio_exact": None if c is None else str(c) for k, c in costs.items()},
         "delta_tool_result_est_tokens_pos": p["pos"]["tool_result_est_tokens"] - b["pos"]["tool_result_est_tokens"],
         "delta_tool_result_est_tokens_neg": p["neg"]["tool_result_est_tokens"] - b["neg"]["tool_result_est_tokens"],
     }
 
 
 # ---------------------------------------------------------------- 判定（§2.7）
+def _ratio(m: dict[str, Any], kind: str) -> Fraction | None:
+    """費用比の正確な値。float の表示値は閾値の近くで丸めの向きが変わるため、判定には使わない。"""
+    exact = m[f"{kind}_cost_ratio_exact"]
+    return None if exact is None else Fraction(exact)
+
+
 def _ge(x: float | None, t: float) -> bool:
     return x is not None and x >= t
 
@@ -370,9 +380,9 @@ def change_triggers(m: dict[str, Any]) -> list[str]:
         out.append("C1_DEAD_WEIGHT")
     if _ge(m["false_fire_rate"], HALF):
         out.append("C2_FALSE_FIRE")
-    if _lt(m["delta_neg_cmp_pass"], 0.0) or _ge(m["neg_cost_ratio"], NEG_COST_RATIO) or _ge(ctx, CTX_OVERHEAD):
+    if _lt(m["delta_neg_cmp_pass"], 0.0) or _ge(_ratio(m, "neg"), NEG_COST_RATIO) or _ge(ctx, CTX_OVERHEAD):
         out.append("C3_NEGATIVE_OVERHEAD")
-    if _gt(fire, 0.0) and _ge(m["pos_cost_ratio"], POS_COST_RATIO) and _le(m["delta_pos_cmp_pass"], 0.0):
+    if _gt(fire, 0.0) and _ge(_ratio(m, "pos"), POS_COST_RATIO) and _le(m["delta_pos_cmp_pass"], 0.0):
         out.append("C4_COST_WITHOUT_GAIN")
     return out
 
@@ -381,8 +391,8 @@ def maintain_ok(m: dict[str, Any]) -> bool:
     """M1_ACTIVE_CLEAN。不明（None）な値が 1 つでも要る条件にあれば成り立たない。"""
     return (_ge(m["fire_rate"], HALF) and m["false_fire_rate"] == 0.0 and _ge(m["delta_pos_cmp_pass"], 0.0)
             and _ge(m["delta_neg_cmp_pass"], 0.0) and _lt(m["delta_context_tokens"], CTX_OVERHEAD)
-            and _lt(m["neg_cost_ratio"], NEG_COST_RATIO)
-            and (_lt(m["pos_cost_ratio"], POS_COST_RATIO) or _gt(m["delta_pos_cmp_pass"], 0.0)))
+            and _lt(_ratio(m, "neg"), NEG_COST_RATIO)
+            and (_lt(_ratio(m, "pos"), POS_COST_RATIO) or _gt(m["delta_pos_cmp_pass"], 0.0)))
 
 
 def low_overhead(m: dict[str, Any]) -> bool:
