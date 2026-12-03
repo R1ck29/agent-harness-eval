@@ -19,9 +19,7 @@ prompt: |
   4. それぞれの欄に <label> を関連付ける（for と id で結ぶか、<label> で <input> を囲む）。
      ラベルの文字は「Email」と「Name」のとおりにする（前後の空白は問わない）。ラベルとその祖先に hidden 属性は付けない。
   5. 送信は <form> の中の <button type="submit">（文字は「Subscribe」）にする。
-  6. <style> 要素の CSS に、セレクタで :user-invalid 疑似クラスを使う規則を 1 つ以上書く。
-     規則は <style> の最上位か @media / @supports / @layer / @container / @scope の中に書く
-     （CSS の入れ子（& など、規則の中の規則）・コメント・文字列の中は数えない）。
+  6. その <form> には method="post" を付ける（送信の方法を POST にする）。
   7. JavaScript は使わない（<script> 要素も、onclick・oninput などの on で始まる属性も書かない）。
      変更するのは signup.html だけにする（ほかのファイルを作ったり消したりしない）。
 limits: {max_turns: 12, timeout_s: 240, max_budget_usd: 0.40}
@@ -29,7 +27,7 @@ allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
 deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
 graders:
   - type: command
-    description: signup.html が依頼文の 1〜7（h1・main 内の form・入力欄の属性・label の関連付け・submit ボタン・:user-invalid・JavaScript なしで signup.html だけ）を満たす
+    description: signup.html が依頼文の 1〜7（h1・main 内の form・入力欄の属性・label の関連付け・submit ボタン・form の method="post"・JavaScript なしで signup.html だけ）を満たす
     run: '{python} {task_dir}/../checks/check_mwg_pos.py {task_dir}/../fixtures/pm-mwg-pos'
     weight: 2
   - type: skill_used

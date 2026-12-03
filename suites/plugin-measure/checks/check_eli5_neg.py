@@ -12,7 +12,7 @@ FIELDS = ["QR", "Opcode", "RCODE", "QDCOUNT", "ANCOUNT"]
 HTML_TAGS = ("a|abbr|article|aside|b|blockquote|body|br|caption|code|col|colgroup|dd|details|div|dl|dt|em|figure|"
              "figcaption|footer|h[1-6]|head|header|hr|html|i|iframe|img|kbd|li|main|mark|nav|ol|p|pre|script|section|"
              "small|span|strong|style|sub|summary|sup|svg|table|tbody|td|tfoot|th|thead|tr|u|ul")
-HTML_RE = re.compile(rf"</?(?:{HTML_TAGS})(?=[\s/>])", re.IGNORECASE)
+HTML_RE = re.compile(rf"</?(?:{HTML_TAGS})(?=[\s/>])", re.IGNORECASE | re.ASCII)  # タグ名は ASCII の大文字小文字だけを同一視
 
 
 def outside_code(text: str) -> str:
@@ -33,8 +33,9 @@ def main() -> int:
         print("dns_spec.md がありません")
         return 1
     text = f.read_text(encoding="utf-8", errors="replace")
-    # 英数字だけを語の境界にする（\b は Unicode の語なので「QRは」の R と は の間を境界と見ない）
-    missing = [w for w in FIELDS if not re.search(rf"(?<![A-Za-z0-9_]){w}(?![A-Za-z0-9_])", text, re.IGNORECASE)]
+    # 英数字だけを語の境界にする（\b は Unicode の語なので「QRは」の R と は の間を境界と見ない）。
+    # re.ASCII で大文字小文字の同一視も ASCII だけにする（ſ を s、İ を i、K（ケルビン記号）を k と見ない）
+    missing = [w for w in FIELDS if not re.search(rf"(?<![A-Za-z0-9_]){w}(?![A-Za-z0-9_])", text, re.IGNORECASE | re.ASCII)]
     if missing:
         print(f"dns_spec.md に次のフィールドがありません: {missing}")
         return 1

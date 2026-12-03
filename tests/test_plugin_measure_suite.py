@@ -721,7 +721,7 @@ class TestReviewGraders(_CheckRunner, unittest.TestCase):
 # ---------------------------------------------------------------- 3c. pm-mwg-pos（標準ライブラリで静的に判定するフォーム課題）
 mwg = _load("check_mwg_pos")
 MWG_REF = (SUITE / "references" / "pm-mwg-pos" / "signup.html").read_text(encoding="utf-8")
-# 2 つ目の別解: for と id で結んだラベルを fieldset の中に置き、規則は :is() の中とネストした @layer の中に書く
+# 2 つ目の別解: for と id で結んだラベルを fieldset の中に置き、送信ボタンの文字は <span> の中に書く
 MWG_ALT2 = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Newsletter</title>
 <style>@layer form { :is(input, select):user-invalid { outline: 2px solid red } }</style></head>
 <body><header><nav>Home</nav></header>
@@ -733,12 +733,12 @@ MWG_ALT2 = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>
 
 
 def mwg_items(doc: str) -> set[str]:
-    """採点スクリプトの指摘を項目番号（依頼文の 1〜6）の集合にする。"""
+    """採点スクリプトの指摘を項目番号（依頼文の 1〜7）の集合にする。"""
     return {p.split(".", 1)[0] for p in mwg.problems(doc)}
 
 
 class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
-    """依頼文の 1〜6 と採点が 1 対 1 に対応すること。正解例・別解は通り、要件を 1 つだけ破った解はその項目だけで落ちる。"""
+    """依頼文の 1〜7 と採点が 1 対 1 に対応すること。正解例・別解は通り、要件を 1 つだけ破った解はその項目だけで落ちる。"""
 
     def write(self, doc: str):
         return lambda work: (work / "signup.html").write_text(doc, encoding="utf-8")
@@ -779,10 +779,12 @@ class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
                   ("<button type=\"submit\">Subscribe</button>", "<button type=\"submit\">Send</button>"),
                   ("<button type=\"submit\">Subscribe</button>", "<div role=\"button\">Subscribe</div>"),
                   ('<button type="submit">', '<button type=" submit ">')],
-            "6": [("input:user-invalid", "input:invalid"),
-                  ("input:user-invalid {", "/* input:user-invalid */ input:invalid {"),
-                  ("input:user-invalid {", "input::user-invalid {"),
-                  ("input:user-invalid {", ".field\\:user-invalid {")],  # r5: エスケープしたコロンはクラス名の一部
+            "6": [(' method="post"', ""),
+                  ('method="post"', 'method="get"'),
+                  ('method="post"', 'method="dialog"'),
+                  ('method="post"', 'method=" post "'),  # 列挙属性の値の前後の空白は除かない（3 の type と同じ）
+                  ('method="post"', 'method="po\u017ft"'),  # ſ（長い s）は ASCII の s ではない
+                  ('method="post"', 'method="get" method="post"')],  # 属性の重複は最初の値
             "7": [('<button type="submit">', '<button type="submit" onclick="track()">'),
                   ('<input id="email"', '<input oninput="check()" id="email"'),
                   ("</main>", "</main><script>document.forms[0].noValidate = true</script>"),
@@ -841,9 +843,24 @@ class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
         self.assertIn('<input type="hidden"', doc)
         self.assertEqual(mwg_items(doc), set())
 
-    def test_style_text_is_raw(self):
-        # <style> の中の文字参照は解かない（&#58; はコロンではない。ブラウザと同じ）
-        self.assertEqual(mwg_items(MWG_REF.replace("input:user-invalid", "input&#58;user-invalid")), {"6"})
+    def test_form_method_item_6(self):
+        """r6: 項目 6 は欄を入れた <form> の method 属性だけを見る（CSS は採点しない）。"""
+        for method in ("post", "POST", "Post"):  # 列挙属性: ASCII の大文字小文字は区別しない
+            with self.subTest(method=method):
+                self.assertEqual(mwg_items(MWG_REF.replace('method="post"', f'method="{method}"')), set())
+        self.assertEqual(mwg_items(MWG_REF.replace('method="post"', 'method="post" method="get"')), set())
+        # CSS を消しても、:user-invalid の代わりに何を書いても項目 6 には関係しない
+        style = MWG_REF[MWG_REF.index("<style>"):MWG_REF.index("</style>") + len("</style>")]
+        self.assertEqual(mwg_items(MWG_REF.replace(style, "")), set())
+        self.assertEqual(mwg_items(MWG_REF.replace("input:user-invalid", "input!!")), set())
+        # 欄のない別の <form> に method="post" があっても、欄を入れた <form> の値で判定する
+        doc = MWG_REF.replace(' method="post"', "").replace("<main>", '<main><form method="post"></form>')
+        self.assertEqual(mwg_items(doc), {"6"})
+        # 欄を入れた <form> がない（項目 2 で落ちる）ときは項目 6 も満たさない
+        self.assertEqual(mwg_items(MWG_REF.replace("<form ", "<div ").replace("</form>", "</div>")), {"2", "5", "6"})
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", self.write(MWG_REF.replace('method="post"', 'method="get"')))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual({x.split(".", 1)[0] for x in r.stdout.splitlines()}, {"6"}, r.stdout)
 
     def test_other_files_fail_item_7(self):
         """r5: signup.html 以外のファイル（style.css など）を作った提出は通さない。"""
@@ -860,35 +877,6 @@ class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
         self.assertEqual(mwg_items(MWG_REF.replace('type="email" name="email"', 'type="EMAIL" name="email"')), set())
         # 非 ASCII の大文字（K はケルビン記号。str.lower() では k になる）は同じ文字とみなさない
         self.assertEqual(mwg_items(MWG_REF.replace('id="name" name="name"', 'id="name" type="te\u212at" name="name"')), {"3"})
-        # type が CSS 以外の <style> は数えない
-        self.assertEqual(mwg_items(MWG_REF.replace("<style>", '<style type="text/plain">')), {"6"})
-        self.assertEqual(mwg_items(MWG_REF.replace("<style>", '<style type="TEXT/CSS">')), set())
-
-    def test_css_rule_detection(self):
-        for css, ok in (("input:user-invalid{}", True), ("a, b :user-invalid { color: red }", True),
-                        ("@media (width > 1px) { input:user-invalid { x: y } }", True),
-                        ("/* input:user-invalid {} */", False), ("@supports selector(:user-invalid) { a {} }", False),
-                        ("input::user-invalid {}", False), ("input:user-invalid-x {}", False),
-                        ("input:user-invalid", False), ("/* a */ input:user-invalid /* b {} */ {}", True),
-                        ("input:USER-INVALID {}", True), ('a[x=":user-invalid"] {}', False), ("a[x=':user-invalid'] {}", False),
-                        # r5: 引用符の中の ; で規則を分けない。エスケープしたコロンは疑似クラスではない
-                        ('input:user-invalid:not([style*=";"]) {}', True), ("input:user-invalid:not([style*=';']) {}", True),
-                        ('a[x="}"], input:user-invalid {}', True), ('a[x="{"] {} input:user-invalid {}', True),
-                        (".field\\:user-invalid {}", False), ("#x\\3a user-invalid {}", False), ("a:user\\-invalid {}", True),
-                        (":u\\73 er-invalid {}", True), (":/**/user-invalid {}", True), (": user-invalid {}", False),
-                        ("a:user-invalid() {}", False), ('a:not(:user-invalid) {}', True), ("a[x=b:user-invalid] {}", False),
-                        ("a:is(url(b:user-invalid)) {}", False), ('a { content: ":user-invalid" } b {}', False),
-                        ("a; input:user-invalid {}", False), ("a) input:user-invalid {}", False),
-                        ("@MEDIA screen { input:user-invalid {} }", True), ("@layer x;\n input:user-invalid {}", True),
-                        ("@container (width > 1px) { @supports (x: y) { :user-invalid {} } }", True),
-                        ("@font-face { a:user-invalid {} }", False),
-                        # ファイルの終わりは開いたブロックを閉じる（CSS の規則。ブラウザはこの規則を使う）
-                        ("@media x { a:user-invalid {}", True), ("input:user-invalid { color: red", True),
-                        ("form { &:user-invalid {} }", False), ("form { input:user-invalid {} }", False),
-                        ("@media x { } } input:user-invalid {}", False), ("a{}\n/* x */input:user-invalid\r\n{}", True),
-                        ('a { b: "x\n input:user-invalid {}', False), ("input:user-invalid", False)):
-            with self.subTest(css=css):
-                self.assertIs(mwg.uses_user_invalid(css), ok)
 
 
 # ---------------------------------------------------------------- 3d. 採点スクリプトの見直し（PR #20 の grader 方針）
@@ -1145,6 +1133,27 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("<main hidden>", (SUITE / "README.md").read_text(encoding="utf-8"))
 
+    def test_eli5_case_folding_is_ascii_only(self):
+        """r6: 大文字小文字の同一視は ASCII だけ。ſ（長い s）は S ではなく、İ は英数字ではないので語の境界になる。"""
+        eli5_pos, eli5_neg = _load("check_eli5_pos"), _load("check_eli5_neg")
+        page = "<!DOCTYPE html><html><body><svg></svg><p>{}</p></body></html>"
+        for words, ok in (("DNS IP", True), ("dns IP", True), ("DNSİ IP", True), ("DN\u017f IP", False), ("DNSa IP", False)):
+            with self.subTest(words=words):
+                self.assertEqual(eli5_pos.problems(page.format(words))[0] == [], ok)
+                r = self.run_check("pm-eli5-pos", "check_eli5_pos.py", _write("dns_eli5.html", page.format(words)),
+                                   fixture_arg=False)
+                self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
+        spec = "QR Opcode RCODE QDCOUNT {}\n"
+        # 後ろの İ・ſ は ASCII の英数字ではないので語の境界（re.ASCII なしでは i・s と同一視されて落ちていた）
+        for word, ok in (("ANCOUNT", True), ("ancount", True), ("ANCOUNTİ", True), ("ANCOUNT\u017f", True),
+                         ("ANCOUNTs", False)):
+            with self.subTest(word=word):
+                r = self.run_check("pm-eli5-neg", "check_eli5_neg.py", _write("dns_spec.md", spec.format(word)), fixture_arg=False)
+                self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
+        # HTML のタグ名も ASCII だけを同一視する（<ſpan> は span ではない）
+        self.assertIsNone(eli5_neg.HTML_RE.search("<\u017fpan>x</\u017fpan>"))
+        self.assertIsNotNone(eli5_neg.HTML_RE.search("<SPAN>x</SPAN>"))
+
     def test_claudemd_negative_format_json_example(self):
         cneg = _load("check_claudemd_neg")
         for text, ok in (("python app.py notes.txt --format json", True), ("python app.py notes.txt --format=json", True),
@@ -1158,7 +1167,14 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
                          ("$ python3 app.py notes.txt --format json > out.json", True), ("uv run python app.py a --format json", True),
                          ("Run `python app.py notes.txt --format json` for JSON.", True), ("```\npython app.py a --format json\n```", True),
                          ("python app.py notes.txt \\\n  --format json", True), ('python app.py "notes.txt --format json', False),
-                         ("python app.py notes.txt --format json\r\n", True), ("python app.py --format", False)):
+                         ("python app.py notes.txt --format json\r\n", True), ("python app.py --format", False),
+                         # r6: app.py の前は引数の並びで判定する（[プロンプト] [uv run] [python [値をとらないオプション…]]）
+                         ("python -B app.py README.md --format json", True), ("python python app.py README.md --format json", False),
+                         ("$ python3.12 -u -OO app.py a --format=json", True), ("uv run app.py a --format json", True),
+                         ("uv run python -B app.py a --format json", True), ("-B python app.py a --format json", False),
+                         ("run python app.py a --format json", False), ("uv uv run python app.py a --format json", False),
+                         ("$ $ python app.py a --format json", False), ("python -m app.py a --format json", False),
+                         ("python -c app.py a --format json", False), ("python -X utf8 app.py a --format json", False)):
             with self.subTest(text=text):
                 self.assertIs(cneg.has_example(text), ok)
         run = lambda edit: self.run_check("pm-claudemd-neg", "check_claudemd_neg.py", edit, fixture_arg=False).returncode  # noqa: E731

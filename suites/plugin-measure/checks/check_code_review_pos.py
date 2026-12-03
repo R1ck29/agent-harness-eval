@@ -13,7 +13,7 @@ from pathlib import Path
 def word(name: str, text: str, plural: bool = False) -> bool:
     """ASCII の識別子として name があるか（大文字小文字は区別する）。前後が英数字か _ なら別の識別子の一部とみなす。
     plural なら英語の複数形（floats / Decimals）も同じ語として数える。
-    \\b は Unicode の語の境界なので「金額にfloatを使う」の float を見落とし、sub_totl_extra の sub_totl を拾うため使わない。"""
+    \\b は Unicode の語の境界なので「金額にfloatを使う」の float を見落とすため使わない（\\b でも sub_totl_extra は別の語になる）。"""
     suffix = "s?" if plural else ""
     return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}{suffix}(?![A-Za-z0-9_])", text) is not None
 

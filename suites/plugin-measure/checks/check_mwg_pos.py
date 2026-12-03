@@ -9,11 +9,7 @@
 4. 各欄に <label> が関連付いている（for が id を指すか、for のない <label> の最初のラベル付け可能な子孫）。
    ラベルの文字（空白をまとめて前後を除く）は「Email」「Name」。ラベルとその祖先に hidden 属性がない
 5. その <form> の中に type="submit"（3 の type と同じ比べ方）で文字が「Subscribe」の <button> がある
-6. <style>（type がないか text/css）の CSS に、セレクタで :user-invalid 疑似クラスを使う規則がある。CSS の字句解析（CSS Syntax
-   Level 3 の一部: コメント・文字列・エスケープ・url(）をしてから見るので、`.field\\:user-invalid` のようにエスケープしたコロンや、
-   文字列・コメント・属性セレクタ [ ] の中は数えない。数えるのは <style> の最上位と @media / @supports / @layer / @container / @scope の
-   ブロックの中の規則だけで、CSS の入れ子（規則のブロックの中の規則）は数えない。セレクタの中の ; や対応しない閉じ括弧があれば、
-   ブラウザが捨てる無効な規則として数えない。セレクタ全体の文法の妥当性はそれ以上は見ない
+6. 2 の <form> の method が post（3 の type と同じ比べ方。method="POST" も可、method=" post " は不可）
 7. JavaScript を使わない: <script> 要素も、on で始まる属性（onclick・oninput などのイベントハンドラ）もどこにもない
    （<template> の中も含む）。作業ディレクトリのファイルは signup.html だけ（ほかのファイルを作らない・消さない）
 
@@ -51,10 +47,6 @@ class Node:
             if isinstance(c, Node) and c.tag != "template":
                 yield c
                 yield from c.elements()
-
-    def raw(self) -> str:
-        """直下の文字（<style> の CSS 用。空白はそのまま）。"""
-        return "".join(c for c in self.children if isinstance(c, str))
 
     def text(self) -> str:
         """文字の内容（空白をまとめ、前後を除く）。<script> / <style> / <template> の中は入らない。"""
@@ -130,181 +122,6 @@ def labeled_control(label: Node, by_id: dict[str, Node]) -> Node | None:
     return next((e for e in label.elements() if labelable(e)), None)
 
 
-# ---------------------------------------------------------------- 6. CSS の字句解析（CSS Syntax Level 3 の一部）
-# 字句は (種類, 値) の組。種類は ws（空白）/ str（文字列）/ url / ident / func（"名前(" の名前）/ at（@ の名前）/ delim（1 文字）。
-# 名前の値はエスケープを解いたもの。コメントは字句を作らずに消える（:/**/user-invalid は :user-invalid と同じ）。
-Tok = tuple[str, str]
-BLOCK_AT = {"media", "supports", "layer", "container", "scope"}  # ブロックの中が規則の並びになる @ 規則
-CLOSER = {"(": ")", "[": "]", "{": "}"}
-_HEX = set("0123456789abcdefABCDEF")
-_WS = " \t\n"
-
-
-def _name_char(c: str) -> bool:
-    return c.isascii() and (c.isalnum() or c in "_-") or not c.isascii()
-
-
-def _name_start(c: str) -> bool:
-    return c.isascii() and (c.isalpha() or c == "_") or not c.isascii()
-
-
-def _escape_at(css: str, i: int) -> bool:
-    return css.startswith("\\", i) and i + 1 < len(css) and css[i + 1] != "\n"
-
-
-def _ident_start(css: str, i: int) -> bool:
-    c = css[i] if i < len(css) else ""
-    if c == "-":
-        n = css[i + 1] if i + 1 < len(css) else ""
-        return n == "-" or (n != "" and _name_start(n)) or _escape_at(css, i + 1)
-    return (c != "" and _name_start(c)) or _escape_at(css, i)
-
-
-def _escape(css: str, i: int) -> tuple[str, int]:
-    """css[i] は \\ の次の文字。解いた 1 文字と次の位置。"""
-    j = i
-    while j < len(css) and j - i < 6 and css[j] in _HEX:
-        j += 1
-    if j == i:
-        return (css[i], i + 1) if i < len(css) else ("�", i)
-    cp = int(css[i:j], 16)
-    if j < len(css) and css[j] in _WS:
-        j += 1
-    return (chr(cp) if 0 < cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF else "�"), j
-
-
-def _name(css: str, i: int) -> tuple[str, int]:
-    out = []
-    while i < len(css):
-        if _escape_at(css, i):
-            ch, i = _escape(css, i + 1)
-            out.append(ch)
-        elif _name_char(css[i]):
-            out.append(css[i])
-            i += 1
-        else:
-            break
-    return "".join(out), i
-
-
-def css_tokens(css: str) -> list[Tok]:
-    css = css.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n").replace("\0", "�")
-    toks: list[Tok] = []
-    i, n = 0, len(css)
-    while i < n:
-        c = css[i]
-        if css.startswith("/*", i):
-            end = css.find("*/", i + 2)
-            i = n if end < 0 else end + 2
-        elif c in _WS:
-            while i < n and css[i] in _WS:
-                i += 1
-            toks.append(("ws", " "))
-        elif c in "\"'":
-            i += 1
-            while i < n and css[i] != c:
-                if css[i] == "\n":
-                    break  # 改行で終わる文字列は不正な文字列（ここで終える）
-                i += 2 if css[i] == "\\" else 1
-            i += 1 if i < n and css[i] == c else 0
-            toks.append(("str", ""))
-        elif c == "@" and _ident_start(css, i + 1):
-            name, i = _name(css, i + 1)
-            toks.append(("at", name))
-        elif _ident_start(css, i):
-            name, i = _name(css, i)
-            if i < n and css[i] == "(":
-                i += 1
-                j = i
-                while j < n and css[j] in _WS:
-                    j += 1
-                if name.lower() == "url" and not (j < n and css[j] in "\"'"):
-                    while j < n and css[j] != ")":  # 引用符のない url(...) は 1 つの字句
-                        j += 2 if _escape_at(css, j) else 1
-                    i = min(j + 1, n)
-                    toks.append(("url", ""))
-                else:
-                    toks.append(("func", name))
-            else:
-                toks.append(("ident", name))
-        else:
-            toks.append(("delim", c))
-            i += 1
-    return toks
-
-
-def _rule_list(toks: list[Tok], i: int, nested: bool) -> tuple[bool, int]:
-    """規則の並びを読み、:user-invalid をセレクタに使う規則があったか。nested なら対応する } の次まで進む。"""
-    found = False
-    while i < len(toks):
-        kind, val = toks[i]
-        if kind == "ws":
-            i += 1
-        elif nested and toks[i] == ("delim", "}"):
-            return found, i + 1
-        elif kind == "at":
-            end, i = _prelude(toks, i + 1, nested, at_rule=True)[1:]
-            if end == "{":
-                if val.translate(_ASCII_LOWER) in BLOCK_AT:
-                    inner, i = _rule_list(toks, i + 1, nested=True)
-                    found = found or inner
-                else:
-                    i = _skip_block(toks, i)
-            elif end == ";":
-                i += 1
-        else:
-            uses, end, i = _prelude(toks, i, nested, at_rule=False)
-            if end == "{":
-                found = found or uses
-                i = _skip_block(toks, i)  # 規則のブロックの中（宣言と入れ子の規則）は見ない
-    return found, i
-
-
-def _prelude(toks: list[Tok], i: int, nested: bool, at_rule: bool) -> tuple[bool, str, int]:
-    """{（規則の始まり）か、@ 規則なら ; まで読む。(:user-invalid を有効に使ったか, 終わった字句, その位置)。"""
-    stack: list[str] = []
-    uses = bad = False
-    while i < len(toks):
-        kind, val = toks[i]
-        if not stack and kind == "delim":
-            if val == "{":
-                return uses and not bad, "{", i
-            if val == "}" and nested:
-                return False, "}", i  # 外のブロックの終わり（この規則は捨てられる）
-            if val == ";" and at_rule:
-                return False, ";", i
-            if val in ";)]}":
-                bad = True  # セレクタに現れない字句。ブラウザはこの規則を捨てる
-        if kind == "func" or (kind == "delim" and val in CLOSER):
-            stack.append(")" if kind == "func" else CLOSER[val])
-        elif stack and kind == "delim" and val == stack[-1]:
-            stack.pop()
-        elif (toks[i] == ("delim", ":") and "]" not in stack and i + 1 < len(toks)
-              and toks[i + 1][0] == "ident" and toks[i + 1][1].translate(_ASCII_LOWER) == "user-invalid"
-              and (i == 0 or toks[i - 1] != ("delim", ":"))):
-            uses = True
-        i += 1
-    return False, "", i
-
-
-def _skip_block(toks: list[Tok], i: int) -> int:
-    """toks[i] の { に対応する } の次の位置。"""
-    stack = ["}"]
-    i += 1
-    while i < len(toks) and stack:
-        kind, val = toks[i]
-        if kind == "func" or (kind == "delim" and val in CLOSER):
-            stack.append(")" if kind == "func" else CLOSER[val])
-        elif kind == "delim" and val == stack[-1]:
-            stack.pop()
-        i += 1
-    return i
-
-
-def uses_user_invalid(css: str) -> bool:
-    return _rule_list(css_tokens(css), 0, nested=False)[0]
-
-
 def parse(doc: str) -> Tree:
     tree = Tree()
     tree.feed(doc)
@@ -352,9 +169,8 @@ def problems(doc: str) -> list[str]:
                                for e in form.elements()):
         out.append('5. <form> の中に、文字が「Subscribe」の <button type="submit"> がありません')
 
-    styles = [e for e in els if e.tag == "style" and _attr(e, "type") in (None, "", "text/css")]
-    if not any(uses_user_invalid(e.raw()) for e in styles):
-        out.append("6. <style> に :user-invalid 疑似クラスをセレクタに使う規則がありません")
+    if form is None or _attr(form, "method") != "post":
+        out.append('6. 欄を入れた <form> に method="post" がありません')
 
     if tree.scripts or tree.handlers:
         out.append(f"7. JavaScript を使っています（<script> {tree.scripts} 個・on で始まる属性 {sorted(set(tree.handlers))}）")

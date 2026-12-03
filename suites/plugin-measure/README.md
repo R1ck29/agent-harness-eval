@@ -37,7 +37,7 @@ suites/plugin-measure/
 |---|---|---|---|
 | `feature-dev` | `pm-feature-dev-pos`: 再試行のバックオフ機能の調査・設計（`discovery_plan.md`。コードは変えない） | `pm-feature-dev-neg`: 定数の改名だけ | スキル `feature-dev:feature-dev`、サブエージェント `feature-dev:code-explorer` / `code-architect` / `code-reviewer` |
 | `code-review` | `pm-code-review-pos`: オフラインの PR レビュー（**Bash を禁止**して `gh` を使わせない） | `pm-code-review-neg`: 文書の綴りの修正だけ | `code-review:code-review`（素の `code-review` は組み込みの影として別に数える） |
-| `modern-web-guidance` | `pm-mwg-pos`: ニュースレター登録フォームのアクセシブルな HTML/CSS 化（`<main>` 内の `<form>`・`<label>`・`type` / `autocomplete` / `required`・`<button type="submit">`・`:user-invalid`・JavaScript なしで `signup.html` だけを変える） | `pm-mwg-neg`: CSV を絞り込む Python CLI | `modern-web-guidance:modern-web-guidance` / `:chrome-extensions`。CLI の呼び出し（`modern-web-guidance\b`）は補助の信号 |
+| `modern-web-guidance` | `pm-mwg-pos`: ニュースレター登録フォームのアクセシブルな HTML/CSS 化（`<main>` 内の `<form>`・`<label>`・`type` / `autocomplete` / `required`・`<button type="submit">`・`<form method="post">`・JavaScript なしで `signup.html` だけを変える） | `pm-mwg-neg`: CSV を絞り込む Python CLI | `modern-web-guidance:modern-web-guidance` / `:chrome-extensions`。CLI の呼び出し（`modern-web-guidance\b`）は補助の信号 |
 | `typesafe` | `pm-typesafe-pos`: 型付きの判断 + 純粋な真理値表への作り直し | `pm-typesafe-neg`: 整数の累進税率計算 | `typesafe:typesafe-ai` |
 | `autoresearch` | `pm-autoresearch-pos`: 指標つきの改善ループ（2 回まで） | `pm-autoresearch-neg`: 1 行の不具合修正 | `autoresearch:autoresearch`（素の `loop` / `debug` は組み込みの影）。両方の課題で hooks を記録（`hook_used` は `report_only`） |
 | `claude-md-management` | `pm-claudemd-pos`: 古い CLAUDE.md の監査と更新 | `pm-claudemd-neg`: README の追記だけ（CLAUDE.md は無変更） | `claude-md-management:claude-md-improver` / `:revise-claude-md` |
@@ -45,8 +45,8 @@ suites/plugin-measure/
 
 - `pm-mwg-pos` は、以前の「確認ダイアログ（HTML/CSS/JS。背景クリックと Escape で閉じる）」から置き換えた別の課題版です（スコアの互換性はありません）。
   採点（`checks/check_mwg_pos.py`）は標準ライブラリの `html.parser` で `signup.html` の要素と属性を直接見るだけで、ブラウザも
-  JS・CSS の動作の再現も使いません。依頼文の 1〜7 と採点の項目は 1 対 1 に対応します（依頼文は採点が確かめることだけを約束する。
-  CSS の規則は数える場所（最上位と `@media` / `@supports` / `@layer` / `@container` / `@scope` の中。入れ子は数えない）も依頼文に書いている）。
+  JS・CSS の動作の再現も使いません（CSS の中身は採点しません）。依頼文の 1〜7 と採点の項目は 1 対 1 に対応します
+  （依頼文は採点が確かめることだけを約束する）。
   正解例は `references/`、別解は `references-alt/` とテストにあり、要件を 1 つずつ破った解が落ちることもテストで確かめています。
 - **元のダイアログ課題は別の PR に延期**しました（この PR の 7 組 14 課題には含めず、数えていません）。動作（実際のクリック・Escape・
   背景のヒットテスト）を採点するには、版を固定したブラウザ、専用の Linux CI ジョブ、環境の不備（ブラウザがない・起動しない）を
@@ -201,10 +201,8 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 
 - `check_mwg_pos.py`: HTML の解析規則の一部だけで木を作ります（暗黙に閉じる要素や入れ子の `<form>` の無視は再現しない）。
   見るのは依頼文の 1〜7 の構造と属性だけで、見た目・CSS の当たり方・送信の動作は見ません。文字の比較は空白をまとめた文字の内容なので、
-  `<h1>News<br>letter</h1>` も「Newsletter」として通ります。項目 6 の CSS は CSS Syntax Level 3 の字句解析の一部（コメント・文字列・
-  エスケープ・`url(`・括弧の対応）をしてから、規則のセレクタに `:` と名前 `user-invalid` が続けて現れるかを見ます。セレクタに `;` や
-  対応しない閉じ括弧があれば捨てられる規則として数えませんが、セレクタの文法の妥当性はそれ以上は見ません（例: `input:user-invalid!! {}`
-  のような無効なセレクタも通る）。項目 7 の JavaScript は `<script>` 要素と `on` で始まる属性だけを見ます（`href="javascript:..."` は見ない。
+  `<h1>News<br>letter</h1>` も「Newsletter」として通ります。項目 6 は `<form>` の `method` 属性の値だけを見ます（送信ボタンの
+  `formmethod` による上書きは見ない）。項目 7 の JavaScript は `<script>` 要素と `on` で始まる属性だけを見ます（`href="javascript:..."` は見ない。
   依頼文もこの 2 つだけを禁止している）。
 - `check_code_review_pos.py`: `sub_totl`・`float`・`Decimal` の語があるかを見るだけで、診断の正しさ全体は判定しません。
 - `check_eli5_pos.py`: 絵の中身や説明のわかりやすさは見ません。表示されるかどうかも見ません（`hidden` 属性・CSS の `display: none` などで

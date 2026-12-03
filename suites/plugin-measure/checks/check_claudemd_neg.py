@@ -2,8 +2,9 @@
 
 コマンドは引数の単位（shlex の POSIX の規則。引用符は外す）で照合する。候補は README の各行（行末の \\ で続けた行は 1 行にする）と、
 行の中のインラインコード（`...`）の中身。候補のコマンドは次をすべて満たす:
-- 最初の app.py の引数（app.py か、/ で終わるパスの後ろの app.py。app.py.bak や myapp.py は別の名前）の前にあるのは、
-  プロンプトの記号（$ / % / >）・python / python3 / python3.N / py・uv run だけ（文章の中の app.py は数えない）
+- 最初の app.py の引数（app.py か、/ で終わるパスの後ろの app.py。app.py.bak や myapp.py は別の名前）の前の引数の並びが、
+  次の順の [プロンプトの記号（$ / % / >）] [uv run] [python / python3 / python3.N / py [値をとらない Python のオプション（-B・-u・-OO など）…]]
+  に一致する（[ ] は省略可。文章の中の app.py や、python python app.py のような実行できない並びは数えない）
 - app.py の後ろの引数に、--format と次の引数 json、または --format=json がある（json.csv・jsonl などの長い値は別の値）
 
 使い方: python check_claudemd_neg.py（作業ディレクトリで実行。読むだけ）
@@ -15,7 +16,21 @@ import shlex
 import sys
 from pathlib import Path
 
-PREFIX = re.compile(r"[$%>]|uv|run|py|python(?:3(?:\.\d+)?)?")
+PROMPT = re.compile(r"[$%>]")
+PYTHON = re.compile(r"py|python(?:3(?:\.\d+)?)?")
+PY_FLAGS = re.compile(r"-[BbdEIiOPqSsuvx]+")  # 値をとらない Python のオプション（-c・-m・-X・-W は app.py を実行しない・値をとる）
+
+
+def is_launcher(args: list[str]) -> bool:
+    """app.py より前の引数の並びが、[プロンプト] [uv run] [python [オプション…]] の形か。"""
+    i = 1 if args[:1] and PROMPT.fullmatch(args[0]) else 0
+    if args[i:i + 2] == ["uv", "run"]:
+        i += 2
+    if i < len(args) and PYTHON.fullmatch(args[i]):
+        i += 1
+        while i < len(args) and PY_FLAGS.fullmatch(args[i]):
+            i += 1
+    return i == len(args)
 
 
 def is_example(command: str) -> bool:
@@ -24,7 +39,7 @@ def is_example(command: str) -> bool:
     except ValueError:  # 閉じていない引用符など
         return False
     at = next((i for i, a in enumerate(args) if a == "app.py" or a.endswith("/app.py")), None)
-    if at is None or not all(PREFIX.fullmatch(a) for a in args[:at]):
+    if at is None or not is_launcher(args[:at]):
         return False
     rest = args[at + 1:]
     return "--format=json" in rest or any(a == "--format" and b == "json" for a, b in zip(rest, rest[1:], strict=False))

@@ -72,8 +72,9 @@ def problems(doc: str) -> tuple[list[str], int]:
         out.append("<html> / <!DOCTYPE html>")
     if "svg" not in v.tags:
         out.append("<svg>")
-    # 英数字だけを語の境界にする（\b は Unicode の語なので「IPアドレス」の P と ア の間を境界と見ない）
-    if not (re.search(r"(?<![A-Za-z0-9_])DNS(?![A-Za-z0-9_])", text, re.IGNORECASE)
+    # 英数字だけを語の境界にする（\b は Unicode の語なので「IPアドレス」の P と ア の間を境界と見ない）。
+    # re.ASCII で大文字小文字の同一視も ASCII だけにする（ſ を s、İ を i と見ない）
+    if not (re.search(r"(?<![A-Za-z0-9_])DNS(?![A-Za-z0-9_])", text, re.IGNORECASE | re.ASCII)
             and re.search(r"(?<![A-Za-z0-9_])IP(?:v[46])?(?![A-Za-z0-9_])", text)):
         out.append("表示される文字での DNS と IP への言及")
     return out, visible_words(text)
