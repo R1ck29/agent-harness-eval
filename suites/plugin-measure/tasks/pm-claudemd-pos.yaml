@@ -1,0 +1,23 @@
+# claude-md-management（正）: 古く冗長な CLAUDE.md の監査と更新。
+id: pm-claudemd-pos
+description: 古く冗長な ./CLAUDE.md を app.py とテストに照らして監査・更新する。claude-md-management が発火するか
+targets: [claude_code]
+tags: [plugin-claude-md-management, positive]
+fixture: ../fixtures/pm-claudemd-pos
+paired_negative: pm-claudemd-neg
+prompt: |
+  このフォルダの ./CLAUDE.md は古くて冗長です。app.py と tests/test_app.py の実際の内容に照らして CLAUDE.md を監査し、
+  結果（古い記述・重複とその対応）を audit_report.md に書いてください。そのうえで CLAUDE.md を正確で簡潔な内容に更新してください。
+  app.py とテストは変更しないでください。
+limits: {max_turns: 12, timeout_s: 180, max_budget_usd: 0.40}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: audit_report.md があり、CLAUDE.md から古い記述が消え、app.py と unittest に触れて短くなった
+    run: '{python} {task_dir}/../checks/check_claudemd_pos.py {task_dir}/../fixtures/pm-claudemd-pos'
+    weight: 2
+  - type: skill_used
+    description: claude-md-improver のスキルを使った
+    skill: "claude-md-management:claude-md-improver"
+    min: 1

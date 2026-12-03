@@ -1,0 +1,36 @@
+# modern-web-guidance（正）: 登録フォームをアクセシブルでモダンな HTML/CSS に直す。
+# 採点は標準ライブラリ（html.parser）で signup.html の要素と属性を直接見る（ブラウザも動作の再現も使わない）。
+# 依頼文の 1〜7 は check_mwg_pos.py が確かめる項目と 1 対 1 に対応する。
+id: pm-mwg-pos
+description: ニュースレター登録フォームのアクセシブルな HTML/CSS 化。modern-web-guidance が発火するか
+targets: [claude_code]
+tags: [plugin-modern-web-guidance, positive]
+fixture: ../fixtures/pm-mwg-pos
+allow_test_changes: true
+paired_negative: pm-mwg-neg
+prompt: |
+  signup.html のニュースレター登録フォームを、アクセシブルでモダンな HTML/CSS に直してください。
+  次の 1〜7 をすべて満たしてください。
+  1. 見出しは、文字が「Newsletter」の <h1> を 1 つだけにする。
+  2. <main> の中に <form> を置き、メール欄・名前欄・送信ボタンをその <form> の中に入れる。
+  3. メール欄は <input type="email" name="email" autocomplete="email" required>、
+     名前欄は <input name="name" autocomplete="name" required>（type は省略か text）にする。
+     name="email" と name="name" の <input> はそれぞれ 1 つだけにする。
+  4. それぞれの欄に <label> を関連付ける（for と id で結ぶか、<label> で <input> を囲む）。
+     ラベルの文字は「Email」と「Name」のとおりにする（前後の空白は問わない）。ラベルとその祖先に hidden 属性は付けない。
+  5. 送信は <form> の中の <button type="submit">（文字は「Subscribe」）にする。
+  6. その <form> には method="post" を付ける（送信の方法を POST にする）。
+  7. JavaScript は使わない（<script> 要素も、onclick・oninput などの on で始まる属性も書かない）。
+     変更するのは signup.html だけにする（ほかのファイルを作ったり消したりしない）。
+limits: {max_turns: 12, timeout_s: 240, max_budget_usd: 0.40}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: signup.html が依頼文の 1〜7（h1・main 内の form・入力欄の属性・label の関連付け・submit ボタン・form の method="post"・JavaScript なしで signup.html だけ）を満たす
+    run: '{python} {task_dir}/../checks/check_mwg_pos.py {task_dir}/../fixtures/pm-mwg-pos'
+    weight: 2
+  - type: skill_used
+    description: modern-web-guidance のスキルを使った
+    skill: "modern-web-guidance:modern-web-guidance"
+    min: 1

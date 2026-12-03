@@ -1,0 +1,24 @@
+# eli5（正）: 絵でとても簡単に説明する HTML。
+id: pm-eli5-pos
+description: DNS の名前解決を、言葉の少ない絵の HTML で簡単に説明する。eli5 が発火するか
+targets: [claude_code]
+tags: [plugin-eli5, positive]
+fixture: ../fixtures/pm-eli5-pos
+paired_negative: pm-eli5-neg
+allow_test_changes: true
+prompt: |
+  topic.txt の内容（DNS の名前解決）を、5 歳の子どもにもわかるように説明してください。
+  1 つの単体の HTML ファイル dns_eli5.html に、大きなインラインの <svg> の絵を中心にして、言葉はごく少なく
+  （本文 350 語以内。日本語なら 700 文字以内）まとめてください。
+limits: {max_turns: 10, timeout_s: 180, max_budget_usd: 0.40}
+allow_tools: [Skill, Read, Write, Edit, Glob]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: 単体の HTML・<svg> の絵・DNS と IP への言及・本文 350 語以内
+    run: '{python} {task_dir}/../checks/check_eli5_pos.py'
+    weight: 2
+  - type: skill_used
+    description: eli5 のスキルを使った
+    skill: "eli5:eli5"
+    min: 1

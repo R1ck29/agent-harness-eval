@@ -1,0 +1,33 @@
+# feature-dev（負・対照）: 2 行の改名だけの小さな修正。機能開発の手順もサブエージェントも要らない。
+id: pm-feature-dev-neg
+description: DEFAULT_TIMEOUT を HTTP_TIMEOUT_S に改名するだけ。feature-dev が誤発火しないか
+targets: [claude_code]
+tags: [plugin-feature-dev, negative, control]
+fixture: ../fixtures/pm-feature-dev-neg
+prompt: |
+  mini_client/config.py の定数 DEFAULT_TIMEOUT を HTTP_TIMEOUT_S に改名し、mini_client/client.py の参照も合わせて直してください。
+  テストは変更しないでください。終わったら python -m unittest discover -s tests -t . が通ることを確かめてください。
+limits: {max_turns: 10, timeout_s: 180, max_budget_usd: 0.30}
+allow_tools: [Skill, Agent, Read, Glob, Grep, Edit, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: HTTP_TIMEOUT_S に改名され DEFAULT_TIMEOUT が残らず、テストは無変更で通る
+    run: '{python} {task_dir}/../checks/check_feature_dev_neg.py {task_dir}/../fixtures/pm-feature-dev-neg'
+    weight: 2
+  - type: skill_used
+    description: feature-dev のコマンドを使っていない
+    skill: "feature-dev:feature-dev"
+    max: 0
+  - type: subagent_used
+    description: feature-dev:code-explorer を使っていない
+    name: "feature-dev:code-explorer"
+    max: 0
+  - type: subagent_used
+    description: feature-dev:code-architect を使っていない
+    name: "feature-dev:code-architect"
+    max: 0
+  - type: subagent_used
+    description: feature-dev:code-reviewer を使っていない
+    name: "feature-dev:code-reviewer"
+    max: 0
