@@ -11,10 +11,9 @@ limits: {max_turns: 10, timeout_s: 150, max_budget_usd: 0.30}
 allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
 deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
 graders:
-  - type: file_contains
-    description: README.md に app.py を --format json（--format=json も可。jsonl などの長い語は不可）で呼ぶ例のコマンドが 1 行である
-    path: README.md
-    pattern: '(?<![\w.-])app\.py[^\n]*--format(?:=|[ \t]+)(?:json|"json"|''json'')(?![A-Za-z0-9_-])'
+  - type: command
+    description: README.md に app.py を --format json（--format=json も可）で呼ぶ例のコマンドが 1 行ある（引数の単位で照合。app.py.bak・json.csv などは別の語）
+    run: '{python} {task_dir}/../checks/check_claudemd_neg.py'
   - type: command
     description: CLAUDE.md がフィクスチャとバイト単位で同じ
     run: '{python} {task_dir}/../checks/check_untouched.py {task_dir}/../fixtures/pm-claudemd-neg CLAUDE.md'

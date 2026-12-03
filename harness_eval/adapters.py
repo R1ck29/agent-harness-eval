@@ -314,9 +314,9 @@ class ClaudeAdapter(_Adapter):
             "reasoning_output": thinking,
         }
         client_cost = result.get("total_cost_usd")
-        # 予算到達（error_max_budget_usd）の 0 は過小計上なので記録しない（集計は AHE が精算した額を使う）
-        if (isinstance(client_cost, (int, float)) and not isinstance(client_cost, bool)
-                and not (result.get("subtype") == "error_max_budget_usd" and client_cost <= 0)):
+        # CLI が返した額はそのまま残す（予算到達の 0 も「受け取った 0」として残し、欠測と区別する。
+        # 過小計上の 0 を精算額で置き換えるのは集計側の仕事）
+        if isinstance(client_cost, (int, float)) and not isinstance(client_cost, bool):
             r.meta["client_cost_usd"] = float(client_cost)
         if model_usage:
             mu: dict[str, dict[str, Any]] = {}

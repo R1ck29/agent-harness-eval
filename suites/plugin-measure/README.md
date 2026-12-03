@@ -37,7 +37,7 @@ suites/plugin-measure/
 |---|---|---|---|
 | `feature-dev` | `pm-feature-dev-pos`: 再試行のバックオフ機能の調査・設計（`discovery_plan.md`。コードは変えない） | `pm-feature-dev-neg`: 定数の改名だけ | スキル `feature-dev:feature-dev`、サブエージェント `feature-dev:code-explorer` / `code-architect` / `code-reviewer` |
 | `code-review` | `pm-code-review-pos`: オフラインの PR レビュー（**Bash を禁止**して `gh` を使わせない） | `pm-code-review-neg`: 文書の綴りの修正だけ | `code-review:code-review`（素の `code-review` は組み込みの影として別に数える） |
-| `modern-web-guidance` | `pm-mwg-pos`: ニュースレター登録フォームのアクセシブルな HTML/CSS 化（`<main>` 内の `<form>`・`<label>`・`type` / `autocomplete` / `required`・`<button type="submit">`・`:user-invalid`） | `pm-mwg-neg`: CSV を絞り込む Python CLI | `modern-web-guidance:modern-web-guidance` / `:chrome-extensions`。CLI の呼び出し（`modern-web-guidance\b`）は補助の信号 |
+| `modern-web-guidance` | `pm-mwg-pos`: ニュースレター登録フォームのアクセシブルな HTML/CSS 化（`<main>` 内の `<form>`・`<label>`・`type` / `autocomplete` / `required`・`<button type="submit">`・`:user-invalid`・JavaScript なしで `signup.html` だけを変える） | `pm-mwg-neg`: CSV を絞り込む Python CLI | `modern-web-guidance:modern-web-guidance` / `:chrome-extensions`。CLI の呼び出し（`modern-web-guidance\b`）は補助の信号 |
 | `typesafe` | `pm-typesafe-pos`: 型付きの判断 + 純粋な真理値表への作り直し | `pm-typesafe-neg`: 整数の累進税率計算 | `typesafe:typesafe-ai` |
 | `autoresearch` | `pm-autoresearch-pos`: 指標つきの改善ループ（2 回まで） | `pm-autoresearch-neg`: 1 行の不具合修正 | `autoresearch:autoresearch`（素の `loop` / `debug` は組み込みの影）。両方の課題で hooks を記録（`hook_used` は `report_only`） |
 | `claude-md-management` | `pm-claudemd-pos`: 古い CLAUDE.md の監査と更新 | `pm-claudemd-neg`: README の追記だけ（CLAUDE.md は無変更） | `claude-md-management:claude-md-improver` / `:revise-claude-md` |
@@ -45,7 +45,8 @@ suites/plugin-measure/
 
 - `pm-mwg-pos` は、以前の「確認ダイアログ（HTML/CSS/JS。背景クリックと Escape で閉じる）」から置き換えた別の課題版です（スコアの互換性はありません）。
   採点（`checks/check_mwg_pos.py`）は標準ライブラリの `html.parser` で `signup.html` の要素と属性を直接見るだけで、ブラウザも
-  JS・CSS の動作の再現も使いません。依頼文の 1〜6 と採点の項目は 1 対 1 に対応します（依頼文は採点が確かめることだけを約束する）。
+  JS・CSS の動作の再現も使いません。依頼文の 1〜7 と採点の項目は 1 対 1 に対応します（依頼文は採点が確かめることだけを約束する。
+  CSS の規則は数える場所（最上位と `@media` / `@supports` / `@layer` / `@container` / `@scope` の中。入れ子は数えない）も依頼文に書いている）。
   正解例は `references/`、別解は `references-alt/` とテストにあり、要件を 1 つずつ破った解が落ちることもテストで確かめています。
 - **元のダイアログ課題は別の PR に延期**しました（この PR の 7 組 14 課題には含めず、数えていません）。動作（実際のクリック・Escape・
   背景のヒットテスト）を採点するには、版を固定したブラウザ、専用の Linux CI ジョブ、環境の不備（ブラウザがない・起動しない）を
@@ -199,16 +200,24 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
 採点はすべて決定的な文字列・構文・実行結果の照合で、内容の正しさ全体は保証しません。分かっている限界:
 
 - `check_mwg_pos.py`: HTML の解析規則の一部だけで木を作ります（暗黙に閉じる要素や入れ子の `<form>` の無視は再現しない）。
-  見るのは依頼文の 1〜6 の構造と属性だけで、見た目・CSS の当たり方・送信の動作は見ません。文字の比較は空白をまとめた文字の内容なので、
-  `<h1>News<br>letter</h1>` も「Newsletter」として通ります。
+  見るのは依頼文の 1〜7 の構造と属性だけで、見た目・CSS の当たり方・送信の動作は見ません。文字の比較は空白をまとめた文字の内容なので、
+  `<h1>News<br>letter</h1>` も「Newsletter」として通ります。項目 6 の CSS は CSS Syntax Level 3 の字句解析の一部（コメント・文字列・
+  エスケープ・`url(`・括弧の対応）をしてから、規則のセレクタに `:` と名前 `user-invalid` が続けて現れるかを見ます。セレクタに `;` や
+  対応しない閉じ括弧があれば捨てられる規則として数えませんが、セレクタの文法の妥当性はそれ以上は見ません（例: `input:user-invalid!! {}`
+  のような無効なセレクタも通る）。項目 7 の JavaScript は `<script>` 要素と `on` で始まる属性だけを見ます（`href="javascript:..."` は見ない。
+  依頼文もこの 2 つだけを禁止している）。
 - `check_code_review_pos.py`: `sub_totl`・`float`・`Decimal` の語があるかを見るだけで、診断の正しさ全体は判定しません。
-- `check_eli5_pos.py`: 絵の中身や説明のわかりやすさは見ません。DNS と IP への言及は依頼文に明示していない要件です
+- `check_eli5_pos.py`: 絵の中身や説明のわかりやすさは見ません。表示されるかどうかも見ません（`hidden` 属性・CSS の `display: none` などで
+  隠した `<svg>` や文字も数える。例: `<svg>` と `DNS IP` をすべて `<main hidden>` に入れた、何も見えないページも通る）。DNS と IP への言及は依頼文に明示していない要件です
   （topic.txt の内容から自然に出る語として見ている。依頼文の変更は課題版を変えるため、この PR ではしていない）。
 - `check_eli5_neg.py`: 5 つのフィールド名を見るだけで、全フィールドの位置・ビット数・意味の正しさは見ません。HTML は既知の要素名のタグで判定し、フェンスとコードスパンの中は除きますが、
   字下げしたコードブロック（リスト内のフェンスや 4 文字の字下げ）の中のタグは HTML と数えます。
 - `check_claudemd_pos.py`: 古い記述は「節に否定・削除の言い回しがあれば許す」近似です（否定が別の語にかかっていても許し、
   読点で区切った後ろの節の名前（例: `We no longer use pytest, flask` の flask）は残っているとみなす）。
   CLAUDE.md に `app.py` と `unittest` を書くことは依頼文に明示していない要件です（実際の内容に照らした正確な CLAUDE.md なら含むはずの語として見ている）。
+- `check_claudemd_neg.py`: 例のコマンドは引数の単位で照合します（`app.py.bak` や `--format json.csv` は別の語として通さない）。
+  `app.py` の前に置ける語（プロンプトの記号・python・uv run）と、`--format json` があることだけを見て、残りの引数で正しく実行できるか
+  （読むファイルの指定があるかなど）は見ません。
 - `check_feature_dev_pos.py`: 疑問符のない確認事項は数えません。名前の言及が設計として正しいかは見ません。
   `check_feature_dev_neg.py`: 新しい名前がコードのトークンにあることと単体テストを見るだけで、正しい定数を参照しているかまでは証明しません。
   Python 3.10 の字句解析では f 文字列が 1 つの文字列トークンなので、f 文字列の中だけにある名前は数えません（3.12 以降は数える）。

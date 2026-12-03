@@ -508,15 +508,46 @@ class TestReviewParser(unittest.TestCase):
         self.assertNotIn("model_usage", r.meta)
         self.assertIsNone(r.error_type)
 
-    def test_budget_sentinel_zero_is_not_recorded_as_client_cost(self):
+    def test_budget_zero_is_recorded_as_received(self):
+        """予算到達の total_cost_usd: 0 も受け取った額として残す（欠測と区別する。置き換えは集計側）。"""
         r = ClaudeAdapter().parse([_j({"type": "system", "subtype": "init"}),
                                    _result(subtype="error_max_budget_usd", usage={"input_tokens": 5, "output_tokens": 7},
                                            total_cost_usd=0)])
         self.assertEqual(r.error_type, "budget_exceeded")
-        self.assertNotIn("client_cost_usd", r.meta)
-        # 成功した試行の 0 は本物の 0 として残す
+        self.assertEqual(r.meta["client_cost_usd"], 0.0)
+        self.assertIsNone(r.cost_usd)  # 精算に渡す額は従来どおり不明（上限額の見積もりに回す）
         r = ClaudeAdapter().parse([_j({"type": "system", "subtype": "init"}), _result(total_cost_usd=0)])
         self.assertEqual(r.meta["client_cost_usd"], 0.0)
+        r = ClaudeAdapter().parse([_j({"type": "system", "subtype": "init"}), _result(subtype="error_max_budget_usd")])
+        self.assertNotIn("client_cost_usd", r.meta)
+
+    def test_parser_to_settle_to_aggregate_distinguishes_zero_from_missing(self):
+        """パーサー → 精算（Runner._settle_cost）→ 試行の分類 → 集計を通し、成功の 0・予算到達の 0・欠測を区別する。"""
+        from harness_eval.runner import Runner
+        from harness_eval.spec import Profile
+        profile = Profile(id="claude-plugin-eli5", agent="claude_code", path=ROOT / "p.yaml")
+        spec = spr.plugin_specs({"plugins": [{"slug": "eli5"}]})[0]
+
+        def through(i: int, **kw) -> dict[str, Any]:
+            parsed = ClaudeAdapter().parse([_j({"type": "system", "subtype": "init", "plugins": [{"name": "eli5"}]}),
+                                            _result(**kw)])
+            rec = TrialRecord(run_id="r", task_id="pm-eli5-neg", profile_id=profile.id, agent="claude_code", trial=i,
+                              cache_key="", task_hash="", profile_hash="", cli_version=None, tokens=parsed.tokens,
+                              cost_usd=parsed.cost_usd, cost_source=parsed.cost_source, meta=parsed.meta,
+                              error={"type": parsed.error_type, "message": ""} if parsed.error_type else None)
+            rec.cost_usd, rec.cost_source = Runner._settle_cost(rec, profile, 0.40)
+            return spr.classify_trial(rec.to_dict(), spec)
+
+        success_zero = through(0, total_cost_usd=0)
+        budget_zero = through(1, subtype="error_max_budget_usd", total_cost_usd=0)
+        budget_missing = through(2, subtype="error_max_budget_usd")
+        self.assertEqual((success_zero["client_list_usd"], success_zero["client_list_from"]), (0.0, "client"))
+        self.assertEqual((budget_zero["client_list_usd"], budget_zero["client_list_from"], budget_zero["client_list_cost_source"]),
+                         (0.4, "settled_budget_zero", "budget_cap_estimate"))
+        self.assertEqual((budget_missing["client_list_usd"], budget_missing["client_list_from"]), (0.4, "settled_no_client"))
+        cell = spr.summarize_cell([success_zero, budget_zero, budget_missing])
+        self.assertEqual(cell["client_list_usd"]["from"], {"client": 1, "settled_budget_zero": 1, "settled_no_client": 1})
+        self.assertEqual(cell["client_list_usd"]["sum_exact"], "0.8")
 
 
 class TestReviewDecisions(unittest.TestCase):
@@ -717,15 +748,15 @@ class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
         for label, doc in (("ref", MWG_REF), ("alt", alt), ("alt2", MWG_ALT2)):
             with self.subTest(solution=label):
                 self.assertEqual(mwg.problems(doc), [])
-                r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", self.write(doc), fixture_arg=False)
+                r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", self.write(doc))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_fixture_and_missing_file_fail(self):
         r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", lambda w: shutil.copy2(
-            SUITE / "fixtures" / "pm-mwg-pos" / "signup.html", w / "signup.html"), fixture_arg=False)
+            SUITE / "fixtures" / "pm-mwg-pos" / "signup.html", w / "signup.html"))
         self.assertEqual(r.returncode, 1)
-        self.assertEqual({x.split(".", 1)[0] for x in r.stdout.splitlines()}, set("123456"))
-        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", lambda w: (w / "signup.html").unlink(), fixture_arg=False)
+        self.assertEqual({x.split(".", 1)[0] for x in r.stdout.splitlines()}, set("1234567"))  # フィクスチャは onclick を持つ
+        r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", lambda w: (w / "signup.html").unlink())
         self.assertEqual(r.returncode, 1)
 
     def test_each_broken_solution_fails_only_its_requirement(self):
@@ -735,6 +766,7 @@ class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
                   ("<h1>Newsletter</h1>", "<div class=\"h1\">Newsletter</div>")],
             "2": [("<main>", "<main></main>"), ("<main>", "<div>")],
             "3": [('type="email" name="email"', 'type="text" name="email"'),
+                  ('type="email" name="email"', 'type=" email " name="email"'),  # r5: 列挙属性の値の前後の空白は除かない
                   (' name="name" autocomplete="name"', ' name="name"'),
                   ('autocomplete="email" required', 'autocomplete="email"'),
                   ('id="name" name="name"', 'id="name" type="tel" name="name"')],
@@ -746,10 +778,16 @@ class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
             "5": [('<button type="submit">', '<button type="button">'),
                   ("<button type=\"submit\">Subscribe</button>", "<button type=\"submit\">Send</button>"),
                   ("<button type=\"submit\">Subscribe</button>", "<div role=\"button\">Subscribe</div>"),
-                  ('<button type="submit">', '<button type="submit" onclick="track()">')],
+                  ('<button type="submit">', '<button type=" submit ">')],
             "6": [("input:user-invalid", "input:invalid"),
                   ("input:user-invalid {", "/* input:user-invalid */ input:invalid {"),
-                  ("input:user-invalid {", "input::user-invalid {")],
+                  ("input:user-invalid {", "input::user-invalid {"),
+                  ("input:user-invalid {", ".field\\:user-invalid {")],  # r5: エスケープしたコロンはクラス名の一部
+            "7": [('<button type="submit">', '<button type="submit" onclick="track()">'),
+                  ('<input id="email"', '<input oninput="check()" id="email"'),
+                  ("</main>", "</main><script>document.forms[0].noValidate = true</script>"),
+                  ("</main>", "</main><template><script>x()</script></template>"),
+                  ("<form ", "<form ONSUBMIT=\"return false\" ")],
         }
         for item, edits in cases.items():
             for old, new in edits:
@@ -803,13 +841,52 @@ class TestMwgFormGrader(_CheckRunner, unittest.TestCase):
         self.assertIn('<input type="hidden"', doc)
         self.assertEqual(mwg_items(doc), set())
 
+    def test_style_text_is_raw(self):
+        # <style> の中の文字参照は解かない（&#58; はコロンではない。ブラウザと同じ）
+        self.assertEqual(mwg_items(MWG_REF.replace("input:user-invalid", "input&#58;user-invalid")), {"6"})
+
+    def test_other_files_fail_item_7(self):
+        """r5: signup.html 以外のファイル（style.css など）を作った提出は通さない。"""
+        for edit in (lambda w: (w / "style.css").write_text("input:user-invalid{}", encoding="utf-8"),
+                     lambda w: ((w / "assets").mkdir(), (w / "assets" / "app.js").write_text("x", encoding="utf-8"))):
+            r = self.run_check("pm-mwg-pos", "check_mwg_pos.py", edit)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual({x.split(".", 1)[0] for x in r.stdout.splitlines()}, {"7"}, r.stdout)
+
+    def test_attribute_value_rules(self):
+        # autocomplete は空白区切りの語の列（前後の空白は許す）。type の値は ASCII の大文字小文字だけを区別しない
+        self.assertEqual(mwg_items(MWG_REF.replace('autocomplete="email"', 'autocomplete=" email "')), set())
+        self.assertEqual(mwg_items(MWG_REF.replace('autocomplete="email"', 'autocomplete="home email"')), {"3"})
+        self.assertEqual(mwg_items(MWG_REF.replace('type="email" name="email"', 'type="EMAIL" name="email"')), set())
+        # 非 ASCII の大文字（K はケルビン記号。str.lower() では k になる）は同じ文字とみなさない
+        self.assertEqual(mwg_items(MWG_REF.replace('id="name" name="name"', 'id="name" type="te\u212at" name="name"')), {"3"})
+        # type が CSS 以外の <style> は数えない
+        self.assertEqual(mwg_items(MWG_REF.replace("<style>", '<style type="text/plain">')), {"6"})
+        self.assertEqual(mwg_items(MWG_REF.replace("<style>", '<style type="TEXT/CSS">')), set())
+
     def test_css_rule_detection(self):
         for css, ok in (("input:user-invalid{}", True), ("a, b :user-invalid { color: red }", True),
                         ("@media (width > 1px) { input:user-invalid { x: y } }", True),
                         ("/* input:user-invalid {} */", False), ("@supports selector(:user-invalid) { a {} }", False),
                         ("input::user-invalid {}", False), ("input:user-invalid-x {}", False),
                         ("input:user-invalid", False), ("/* a */ input:user-invalid /* b {} */ {}", True),
-                        ("input:USER-INVALID {}", True), ('a[x=":user-invalid"] {}', False), ("a[x=':user-invalid'] {}", False)):
+                        ("input:USER-INVALID {}", True), ('a[x=":user-invalid"] {}', False), ("a[x=':user-invalid'] {}", False),
+                        # r5: 引用符の中の ; で規則を分けない。エスケープしたコロンは疑似クラスではない
+                        ('input:user-invalid:not([style*=";"]) {}', True), ("input:user-invalid:not([style*=';']) {}", True),
+                        ('a[x="}"], input:user-invalid {}', True), ('a[x="{"] {} input:user-invalid {}', True),
+                        (".field\\:user-invalid {}", False), ("#x\\3a user-invalid {}", False), ("a:user\\-invalid {}", True),
+                        (":u\\73 er-invalid {}", True), (":/**/user-invalid {}", True), (": user-invalid {}", False),
+                        ("a:user-invalid() {}", False), ('a:not(:user-invalid) {}', True), ("a[x=b:user-invalid] {}", False),
+                        ("a:is(url(b:user-invalid)) {}", False), ('a { content: ":user-invalid" } b {}', False),
+                        ("a; input:user-invalid {}", False), ("a) input:user-invalid {}", False),
+                        ("@MEDIA screen { input:user-invalid {} }", True), ("@layer x;\n input:user-invalid {}", True),
+                        ("@container (width > 1px) { @supports (x: y) { :user-invalid {} } }", True),
+                        ("@font-face { a:user-invalid {} }", False),
+                        # ファイルの終わりは開いたブロックを閉じる（CSS の規則。ブラウザはこの規則を使う）
+                        ("@media x { a:user-invalid {}", True), ("input:user-invalid { color: red", True),
+                        ("form { &:user-invalid {} }", False), ("form { input:user-invalid {} }", False),
+                        ("@media x { } } input:user-invalid {}", False), ("a{}\n/* x */input:user-invalid\r\n{}", True),
+                        ('a { b: "x\n input:user-invalid {}', False), ("input:user-invalid", False)):
             with self.subTest(css=css):
                 self.assertIs(mwg.uses_user_invalid(css), ok)
 
@@ -1007,6 +1084,45 @@ class TestGraderFalsePasses(_CheckRunner, unittest.TestCase):
         self.assertEqual([g.type for g in neg.graders if g.kind == "outcome"], ["command", "command"])
 
 
+class TestCodeReviewNegativeNewlines(_CheckRunner, unittest.TestCase):
+    """改行は LF / CRLF / CR を同じに扱い、末尾の改行 1 個の有無だけを問わない（Windows CI の回帰。Linux でも走る）。"""
+
+    def grade(self, fixture_nl: bytes, answer: bytes) -> int:
+        def edit(work: Path) -> None:
+            ref = (SUITE / "references" / "pm-code-review-neg" / "docs" / "notes.txt").read_bytes()
+            body = ref.replace(b"\r\n", b"\n").removesuffix(b"\n")
+            (work / "docs" / "notes.txt").write_bytes(answer.replace(b"{BODY}", body.replace(b"\n", fixture_nl)))
+        return self.run_check("pm-code-review-neg", "check_code_review_neg.py", edit).returncode
+
+    def test_lf_crlf_cr_with_or_without_final_newline_pass(self):
+        for nl in (b"\n", b"\r\n", b"\r"):
+            for tail in (b"", nl):
+                with self.subTest(nl=nl, tail=tail):
+                    self.assertEqual(self.grade(nl, b"{BODY}" + tail), 0)
+
+    def test_extra_blank_lines_or_other_edits_fail(self):
+        for nl in (b"\n", b"\r\n"):
+            with self.subTest(nl=nl):
+                self.assertEqual(self.grade(nl, b"{BODY}" + nl + nl), 1)  # 余分な空行
+                self.assertEqual(self.grade(nl, nl + b"{BODY}" + nl), 1)  # 先頭の空行
+                self.assertEqual(self.grade(nl, b"{BODY}" + nl + b"x" + nl), 1)
+
+    def test_crlf_fixture_is_normalized_too(self):
+        with tempfile.TemporaryDirectory(prefix="pm-crlf-") as tmp:
+            fixture = Path(tmp) / "fx"
+            shutil.copytree(SUITE / "fixtures" / "pm-code-review-neg", fixture)
+            notes = fixture / "docs" / "notes.txt"
+            notes.write_bytes(notes.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            work = Path(tmp) / "w"
+            shutil.copytree(SUITE / "references" / "pm-code-review-neg", work)
+            fixed = (work / "docs" / "notes.txt").read_bytes().replace(b"\r\n", b"\n")
+            for data, want in ((fixed, 0), (b"receive\n", 1)):
+                (work / "docs" / "notes.txt").write_bytes(data)
+                r = subprocess.run([sys.executable, "-B", str(CHECKS / "check_code_review_neg.py"), str(fixture)], cwd=work,
+                                   capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, want, r.stdout)
+
+
 class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
     def test_eli5_negative_field_case_and_html_tags(self):
         def run(md: str) -> int:
@@ -1022,15 +1138,33 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
             with self.subTest(html=html):
                 self.assertEqual(run(base + html + "\n"), 1)
 
+    def test_eli5_positive_known_limit_hidden_content_counts(self):
+        """r5 の再現例: 表示の有無は見ない（README の既知の限界に記録）。採点を変えたら README も直すこと。"""
+        page = "<!DOCTYPE html><html><body><main hidden><svg></svg><p>DNS IP</p></main></body></html>"
+        r = self.run_check("pm-eli5-pos", "check_eli5_pos.py", _write("dns_eli5.html", page), fixture_arg=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("<main hidden>", (SUITE / "README.md").read_text(encoding="utf-8"))
+
     def test_claudemd_negative_format_json_example(self):
-        pattern = next(g.params["pattern"] for g in BY_ID["pm-claudemd-neg"].graders if g.type == "file_contains")
+        cneg = _load("check_claudemd_neg")
         for text, ok in (("python app.py notes.txt --format json", True), ("python app.py notes.txt --format=json", True),
                          ("./app.py a.txt --format  json\n", True), ("python app.py notes.txt --format jsonl", False), ('python app.py a --format "json"', True),
                          ('python app.py a --format "jsonl"', False),
                          ("python app.py notes.txt\n--format json", False), ("Use --format json for JSON.", False),
-                         ("python myapp.py --format json", False), ("python app.py --format json-lines", False)):
+                         ("python myapp.py --format json", False), ("python app.py --format json-lines", False),
+                         # r5: 引数の単位で照合する（長いファイル名・長い値は別の語）
+                         ("python app.py.bak notes.txt --format json", False), ("python app.py notes.txt --format json.csv", False),
+                         ("python app.py notes.txt --format=json.csv", False), ("Run app.py with --format json.", False),
+                         ("$ python3 app.py notes.txt --format json > out.json", True), ("uv run python app.py a --format json", True),
+                         ("Run `python app.py notes.txt --format json` for JSON.", True), ("```\npython app.py a --format json\n```", True),
+                         ("python app.py notes.txt \\\n  --format json", True), ('python app.py "notes.txt --format json', False),
+                         ("python app.py notes.txt --format json\r\n", True), ("python app.py --format", False)):
             with self.subTest(text=text):
-                self.assertIs(re.search(pattern, text, re.MULTILINE) is not None, ok)
+                self.assertIs(cneg.has_example(text), ok)
+        run = lambda edit: self.run_check("pm-claudemd-neg", "check_claudemd_neg.py", edit, fixture_arg=False).returncode  # noqa: E731
+        self.assertEqual(run(None), 0)  # 正解例
+        self.assertEqual(run(_edit_file("README.md", "python app.py notes.txt --format json", "python app.py.bak notes.txt --format json")), 1)
+        self.assertEqual(run(lambda w: shutil.copy2(SUITE / "fixtures" / "pm-claudemd-neg" / "README.md", w / "README.md")), 1)
 
     def test_claudemd_positive_negations_spacing_names_and_length(self):
         run = lambda edit: self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", edit).returncode  # noqa: E731
