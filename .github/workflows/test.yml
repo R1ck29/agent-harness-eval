@@ -15,7 +15,8 @@ jobs:
   test:
     name: pytest (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    # Windows py3.10 は main でも 21–30 分。08a90a5 は 35 分で未完了（失敗ではなく timeout）。
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -35,4 +36,4 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         run: uv run --frozen ruff check .
       - name: pytest
-        run: uv run --frozen pytest -q
+        run: uv run --frozen pytest -q --durations=25
