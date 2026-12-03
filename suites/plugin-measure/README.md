@@ -214,7 +214,7 @@ hooks は `hook_used` を持つ課題（autoresearch の 2 課題）だけで記
   読点で区切った後ろの節の名前（例: `We no longer use pytest, flask` の flask）は残っているとみなす）。
   CLAUDE.md に `app.py` と `unittest` を書くことは依頼文に明示していない要件です（実際の内容に照らした正確な CLAUDE.md なら含むはずの語として見ている）。
 - `check_claudemd_neg.py`: 例のコマンドは引数の単位で照合します（`app.py.bak` や `--format json.csv` は別の語として通さない）。
-  `app.py` の前に置ける語（プロンプトの記号・python・uv run）と、`--format json` があることだけを見て、残りの引数で正しく実行できるか
+  `app.py` の前に置ける語（プロンプトの記号・uv run・python と Python のオプション（値をとらない `-B`・`-R` など、値を 1 つとる `-X utf8`・`-Xutf8`・`-W ignore`））と、`--format json` があることだけを見て、残りの引数で正しく実行できるか
   （読むファイルの指定があるかなど）は見ません。
 - `check_feature_dev_pos.py`: 疑問符のない確認事項は数えません。名前の言及が設計として正しいかは見ません。
   `check_feature_dev_neg.py`: 新しい名前がコードのトークンにあることと単体テストを見るだけで、正しい定数を参照しているかまでは証明しません。

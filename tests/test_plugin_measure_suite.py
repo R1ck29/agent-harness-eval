@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1174,13 +1175,30 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
                          ("uv run python -B app.py a --format json", True), ("-B python app.py a --format json", False),
                          ("run python app.py a --format json", False), ("uv uv run python app.py a --format json", False),
                          ("$ $ python app.py a --format json", False), ("python -m app.py a --format json", False),
-                         ("python -c app.py a --format json", False), ("python -X utf8 app.py a --format json", False)):
+                         ("python -c app.py a --format json", False),
+                         # r7: 値をとらない -R と、値を 1 つとる -X・-W（離して書く形・続けて書く形）も実行できる起動例
+                         ("python -R app.py README.md --format json", True), ("python -X utf8 app.py README.md --format json", True),
+                         ("python -Xutf8 app.py README.md --format json", True), ("python3 -W ignore -B app.py a --format=json", True),
+                         ("python -BXutf8 app.py a --format json", True), ("uv run python -X utf8 -R app.py a --format json", True),
+                         ("python -X app.py README.md --format json", False), ("python -W app.py a --format json", False),
+                         ("python -X utf8 python app.py a --format json", False), ("python -R app.py README.md", False),
+                         ("python -X utf8 app.py README.md --format jsonl", False), ("python -Z app.py a --format json", False)):
             with self.subTest(text=text):
                 self.assertIs(cneg.has_example(text), ok)
         run = lambda edit: self.run_check("pm-claudemd-neg", "check_claudemd_neg.py", edit, fixture_arg=False).returncode  # noqa: E731
         self.assertEqual(run(None), 0)  # 正解例
         self.assertEqual(run(_edit_file("README.md", "python app.py notes.txt --format json", "python app.py.bak notes.txt --format json")), 1)
         self.assertEqual(run(lambda w: shutil.copy2(SUITE / "fixtures" / "pm-claudemd-neg" / "README.md", w / "README.md")), 1)
+        for opts in ("-R", "-X utf8", "-Xutf8"):  # r7: 受理する起動例は、フィクスチャの app.py で実際に JSON を出して終了コード 0
+            with self.subTest(opts=opts):
+                readme = (SUITE / "fixtures" / "pm-claudemd-neg" / "README.md").read_text(encoding="utf-8")
+                self.assertEqual(run(_write("README.md", readme + f"\n    python {opts} app.py README.md --format json\n")), 0)
+                with tempfile.TemporaryDirectory() as td:
+                    shutil.copytree(SUITE / "fixtures" / "pm-claudemd-neg", td, dirs_exist_ok=True)
+                    r = subprocess.run([sys.executable, *shlex.split(opts), "app.py", "README.md", "--format", "json"],
+                                       cwd=td, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIsInstance(json.loads(r.stdout), dict)
 
     def test_claudemd_positive_negations_spacing_names_and_length(self):
         run = lambda edit: self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", edit).returncode  # noqa: E731

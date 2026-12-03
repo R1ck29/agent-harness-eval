@@ -12,7 +12,7 @@ allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
 deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
 graders:
   - type: command
-    description: README.md に app.py を --format json（--format=json も可）で呼ぶ例のコマンドが 1 行ある（引数の単位で照合。app.py.bak・json.csv などは別の語）
+    description: README.md に app.py を --format json（--format=json も可）で呼ぶ例のコマンドが 1 行ある（引数の単位で照合。python の後ろの -B・-R・-X utf8・-W ignore などのオプションは可。app.py.bak・json.csv などは別の語）
     run: '{python} {task_dir}/../checks/check_claudemd_neg.py'
   - type: command
     description: CLAUDE.md がフィクスチャとバイト単位で同じ
