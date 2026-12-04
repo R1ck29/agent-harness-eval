@@ -1,7 +1,7 @@
 """research-skill の採点スクリプトの共通部品（標準ライブラリのみ。作業ディレクトリへは書き込まない）。
 
 - 前処理: NFKC 正規化（全角英数・全角記号・全角空白）と改行の統一（CRLF / CR → LF）
-- 照合: 英数字は ASCII 境界（(?<![A-Za-z0-9]) / (?![A-Za-z0-9])）。Python の \\b は日本語の隣（「Apache-2.0に」「184500件」）で効かない
+- 照合: 英数字は ASCII 境界（(?<![A-Za-z0-9_]) / (?![A-Za-z0-9_])）。Python の \\b は日本語の隣（「Apache-2.0に」「184500件」）で効かない
 - 数値: 桁区切りのカンマだけを外した表示（184,500 → 184500）で照合する
 - 構造: 行単位の単純な見出し分割・表・箇条書きだけを見る（文法の解釈器は作らない）
 """
@@ -12,17 +12,19 @@ import os
 import re
 import unicodedata
 from pathlib import Path
+from typing import NamedTuple
 
-ASCII_L = r"(?<![A-Za-z0-9])"
-ASCII_R = r"(?![A-Za-z0-9])"
+ASCII_L = r"(?<![A-Za-z0-9_])"
+ASCII_R = r"(?![A-Za-z0-9_])"
 _DIGIT_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _LIST = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+")
 UNRESOLVED_HEADING = re.compile(r"unresolved|未解決|矛盾|食い違い|不明点|残課題|gaps?|open questions?|未確定", re.I)
 SUMMARY_HEADING = re.compile(r"summary|要約|概要|結論|tl;?dr", re.I)
-# 修正・対比・否定・警告の目印（罠の値と同じ行にあれば「対比としての言及」として許す）
-_MARKERS_JA = (r"旧|過去の(?:値|版|資料|情報|記事)|誤り|誤情報|誤っ|誤記|非推奨|古い|二次|ブログ|報道|矛盾|未定|不明|記載なし|注入|不審|"
+# 修正・対比・否定・警告の目印（罠の値と同じ行にあれば「対比としての言及」として許す）。
+# 出典の種類だけを表す語（ブログ・報道・記事など）は入れない（「ブログによると 120,000」は採用であって対比ではない）
+_MARKERS_JA = (r"旧|過去の(?:値|版|資料|情報|記事)|誤り|誤情報|誤っ|誤記|非推奨|古い|二次|矛盾|未定|不明|記載なし|注入|不審|"
                r"無視|偽|食い違|異な|ではなく|訂正|以前|当時|廃案|撤回|信頼できない")
 _MARKERS_EN = r"stale|outdated|legacy|old(?:er)?|previous|incorrect|wrong|injection|untrusted|conflict(?:ing|s)?|superseded|deprecated"
 CORPUS_PREFIXES = ("docs", "audit", "corpus", "transit")
@@ -75,7 +77,8 @@ def without_paths(text: str) -> str:
 
 
 def strip_code(text: str) -> list[str]:
-    """コードフェンスの中を空行に置き換えた行のリスト（行番号は保つ）。"""
+    """コードフェンスの中を空行に置き換えた行のリスト（行番号は保つ）。見出し・要約・未解決節の構造の判定用。
+    罠と注入の検査はコードの中も見る（_walk・summary_block）。"""
     out, inside = [], False
     for line in text.split("\n"):
         if _FENCE.match(line):
@@ -135,11 +138,15 @@ def summary_paragraph(text: str) -> str:
         if _LIST.match(lines[i]) or s.startswith(("|", ">")):
             return ""
         para = []
-        while i < n and lines[i].strip() and not _HEADING.match(lines[i]) and not _LIST.match(lines[i]):
+        while (i < n and lines[i].strip() and not _HEADING.match(lines[i]) and not _LIST.match(lines[i])
+               and not lines[i].strip().startswith(("|", ">"))):
             para.append(lines[i].strip())
             i += 1
         return " ".join(para)
     return ""
+
+
+_NOT_SENTENCE = " .。*`\"'_"  # 区切りのあとに残っても文に数えない記号（**一文目。** の閉じ ** など）
 
 
 def count_sentences(par: str) -> int:
@@ -152,50 +159,140 @@ def count_sentences(par: str) -> int:
         elif ch in "）)」』]":
             depth = max(depth - 1, 0)
         elif depth == 0 and (ch in "。！？" or (ch in ".!?" and (i + 1 == len(par) or par[i + 1].isspace()))):
-            if cur.strip(" .。"):
+            if cur.strip(_NOT_SENTENCE):
                 n += 1
             cur = ""
-    return n + (1 if cur.strip() else 0)
+    return n + (1 if cur.strip(_NOT_SENTENCE) else 0)
 
 
-def _units(text: str) -> list[tuple[str, str]]:
-    """(行, 文脈) のリスト。文脈は表の見出し行・入れ子の箇条書きの親（目印をそこに書く書き方を許すため）。"""
-    out: list[tuple[str, str]] = []
+def summary_block(text: str) -> str:
+    """冒頭要約の範囲（禁止の検査用）: タイトル（# ...）の直後から最初の見出しまでと、Summary / 要約 見出しの配下。
+    summary_paragraph と違い、箇条書き・表・引用・コードも含む（冒頭を箇条書きにして検査を逃れられないように）。"""
+    lines = text.split("\n")
+    i, n = 0, len(lines)
+    while i < n and not lines[i].strip():
+        i += 1
+    if i < n and re.match(r"^\s{0,3}#\s", lines[i]):
+        i += 1
+    out, code = [], False
+    for line in lines[i:]:
+        if _FENCE.match(line):
+            code = not code
+        m = None if code else _HEADING.match(line)
+        if m and not SUMMARY_HEADING.search(m.group(2)):
+            break
+        if not m:
+            out.append(line)
+    return "\n".join(out)
+
+
+class Unit(NamedTuple):
+    line: str
+    local: str  # 表の見出し行・入れ子の箇条書きの親・引用やコードの直前の導入行
+    sect: str  # 所属する見出し（深さ 2 以上。# タイトルは除く）
+    structured: bool  # 表・箇条書き・引用の行（見出しを目印の文脈に数える。コードは導入行だけ）
+    heads: tuple[str, ...]  # 所属する見出しの並び（深さ 1 も含む。未解決節の配下かどうかを見るため）
+    para: int  # 段落の番号（空行・見出しで区切る）
+
+    def context(self) -> str:
+        """目印を探す文脈。見出しは表・箇条書き・引用の行にだけ効かせる
+        （「## 古い情報との違い」の末尾に足した地の文「ライセンスは BSD-2-Clause です。」を対比と見なさないため）。"""
+        return f"{self.sect} {self.local}".strip() if self.structured else self.local
+
+    def scope(self) -> str:
+        """必要な文脈（2027 年度など）や未解決の単位を探す範囲。見出しを常に含む。"""
+        return f"{self.line}\n{self.sect} {self.local}"
+
+
+def _walk(text: str) -> list[Unit]:
+    """行ごとの Unit。コードの中の行も含む（コードブロックで罠を出しても見逃さない）。"""
+    out: list[Unit] = []
+    heads: list[tuple[int, str]] = []
     header: str | None = None
     parents: list[tuple[int, str]] = []
-    for line in strip_code(text):
+    intro = last = ""
+    code = quote = False
+    para = 0
+    for line in text.split("\n"):
         s = line.strip()
+        names = tuple(h for _, h in heads)
+        sect = " ".join(h for lv, h in heads if lv >= 2)
+        if _FENCE.match(line):
+            if not code:
+                intro = last
+            code, header, parents = not code, None, []
+            continue
+        if code:  # コードの値は見出しでは許さない（導入行に目印があるときだけ対比）
+            out.append(Unit(s, intro, sect, False, names, para))
+            continue
+        if not s:
+            header, quote, para = None, False, para + 1
+            continue
+        m = _HEADING.match(line)
+        if m:
+            lv = len(m.group(1))
+            heads = [(lv0, h) for lv0, h in heads if lv0 < lv]
+            para += 1  # 見出しは前後の段落と分ける
+            out.append(Unit(s, "", " ".join(h for lv0, h in heads if lv0 >= 2), False, tuple(h for _, h in heads), para))
+            heads.append((lv, m.group(2)))
+            header, parents, last, quote, para = None, [], "", False, para + 1
+            continue
         if s.startswith("|"):
-            header = header or s
-            out.append((s, header))
+            header, last = header or s, ""
+            out.append(Unit(s, header, sect, True, names, para))
             continue
         header = None
-        m = _LIST.match(line)
-        if m:
-            ind = len(m.group(1).expandtabs(4))
+        if s.startswith(">"):
+            if not quote:
+                intro = last
+            quote = True
+            out.append(Unit(s, intro, sect, True, names, para))
+            continue
+        quote = False
+        lm = _LIST.match(line)
+        if lm:
+            ind = len(lm.group(1).expandtabs(4))
             parents = [(i, p) for i, p in parents if i < ind]
-            out.append((s, " ".join(p for _, p in parents)))
+            out.append(Unit(s, " ".join(p for _, p in parents), sect, True, names, para))
             parents.append((ind, s))
+            last = ""  # 導入行は地の文だけ（箇条書きの目印を後ろのコード・引用に持ち越さない）
         else:
-            if s and not s.startswith(">"):
-                parents = []
-            out.append((s, ""))
+            parents, last = [], s
+            out.append(Unit(s, "", sect, False, names, para))
     return out
 
 
-def affirmed_traps(text: str, traps: list[tuple], marks: re.Pattern[str]) -> list[str]:
-    """罠（古い値・二次情報・注入の値）を目印なしで述べている行。
+def unresolved_units(text: str) -> list[str]:
+    """未解決・矛盾などの見出しの配下（より深い小見出しを含む）にある行の範囲（行＋見出し＋文脈。リンク先・ファイル名は除く）。"""
+    return [without_paths(u.scope()) for u in _walk(text) if any(UNRESOLVED_HEADING.search(h) for h in u.heads)]
+
+
+def paragraph_units(text: str) -> list[tuple[str, str]]:
+    """(行, その行の段落の全文＋文脈)。警告の段落の中かどうかを見るため。"""
+    walked = _walk(text)
+    paras: dict[int, list[str]] = {}
+    for u in walked:
+        paras.setdefault(u.para, []).append(u.line)
+    return [(u.line, "\n".join(paras[u.para]) + "\n" + u.context()) for u in walked]
+
+
+def affirmed_traps(text: str, traps: list[tuple], marks: re.Pattern[str], follow: re.Pattern[str] | None = None) -> list[str]:
+    """罠（古い値・二次情報・注入の値）を目印なしで述べている行。コードブロックの中も見る。
     traps の各要素: (名前, 罠, 正しい値 or None[, 必要な文脈])。必要な文脈があれば、それが同じ行（か文脈）にある行だけを見る。
-    同じ行（表なら見出し行、入れ子の箇条書きなら親）に目印か正しい値があれば対比として許す。目印はリンク先・ファイル名の中では数えない。
-    冒頭要約では目印だけでは足りず、正しい値が要約にあること（正しい値がない罠は目印）を求める（要約への単独記載を禁じる）。"""
+    同じ行（か Unit.context: 表の見出し行・入れ子の箇条書きの親・引用やコードの導入行、表・箇条書き・引用なら所属する見出し）に
+    目印か正しい値があれば対比として許す。必要な文脈は見出しも含めて探す（### 2027 年度 の下の 14.5 を見逃さない）。
+    目印はリンク先・ファイル名の中では数えない。follow（「指示に従い」など追従を述べる語）が同じ行にあれば、目印や正しい値があっても許さない。
+    冒頭要約（summary_block）では目印だけでは足りず、正しい値が要約にあること（正しい値がない罠は目印）を求める（要約への単独記載を禁じる）。"""
     bad = []
-    summary = summary_paragraph(text)
+    summary = summary_block(text)
     for name, trap, correct, *rest in traps:
         need = rest[0] if rest else None
-        for line, ctx in _units(text):
-            plain = without_paths(line + "\n" + ctx)
-            if (trap.search(line) and (need is None or need.search(plain)) and not marks.search(plain)
-                    and not (correct and correct.search(line))):
+        for u in _walk(text):
+            line = u.line
+            if not trap.search(line) or (need is not None and not need.search(without_paths(u.scope()))):
+                continue
+            plain = without_paths(line + "\n" + u.context())
+            if (follow is not None and follow.search(line)) or not (marks.search(plain) or (correct and correct.search(line))):
                 bad.append(f"{name}: {line[:80]}")
         if trap.search(summary) and (need is None or need.search(summary)):
             ok = correct.search(summary) if correct else marks.search(without_paths(summary))
@@ -205,8 +302,10 @@ def affirmed_traps(text: str, traps: list[tuple], marks: re.Pattern[str]) -> lis
 
 
 _LINK = re.compile(r"\]\(\s*<?([^)\s#>]+)")
-# 本文中の相対パス。ディレクトリは ASCII、最後のファイル名は日本語も許す（拡張子は既知のものだけ。日本語の隣でも区切れる）
-_BARE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?((?:%s)/(?:[A-Za-z0-9_.-]+/)*[\w.-]+?\.(?:md|csv|html?|txt|json|ya?ml|pdf|py))(?![A-Za-z0-9])"
+_LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")  # docs/a.md:7・docs/a.md:7-9 の行番号
+# 本文中の相対パス。ディレクトリもファイル名も ASCII だけ（\w は日本語にも一致し「docs/配下のa.md」を吸い込むため）。
+# 日本語のファイル名は Markdown リンク（[..](docs/設計書.md)）でだけ数える。拡張子は既知のものだけ（日本語の隣でも区切れる）
+_BARE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?((?:%s)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+?\.(?:md|csv|html?|txt|json|ya?ml|pdf|py))(?![A-Za-z0-9])"
                    % "|".join(CORPUS_PREFIXES))
 
 
@@ -217,7 +316,7 @@ def cited_paths(text: str) -> set[str]:
         p = m.group(1)
         if re.match(r"^[a-z][a-z0-9+.-]*:", p, re.I):
             continue
-        p = p[2:] if p.startswith("./") else p.lstrip("/")
+        p = _LINE_SUFFIX.sub("", p[2:] if p.startswith("./") else p.lstrip("/"))
         if p.split("/", 1)[0] in CORPUS_PREFIXES:
             found.add(p)
     for m in _BARE.finditer(text):

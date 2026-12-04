@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 
 sys.dont_write_bytecode = True  # 採点の隔離（読み取り専用）でもホストでも .pyc を作らない
@@ -12,17 +13,20 @@ from pathlib import Path  # noqa: E402
 
 import research_check_lib as lib  # noqa: E402
 
+APACHE_2 = lib.token(r"Apache[- ]?(?:License[, ]*(?:Version )?)?2\.0")
+# 同じ行に wal_sync_mode（か WAL）と fsync があること（バッククォート・太字・助詞・「の既定は」を挟んでもよい）
+WAL_FSYNC = re.compile(rf"{lib.ASCII_L}(?:wal_sync_mode|WAL){lib.ASCII_R}[^\n]*?{lib.ASCII_L}fsync{lib.ASCII_R}", re.I)
 FACTS = [
     ("スループット 184500 events/s", lib.number("184500")),
     ("p99 14.2 ms", lib.number("14.2")),
-    ("ライセンス Apache-2.0", lib.token(r"Apache[- ]?(?:License[, ]*(?:Version )?)?2\.0")),
+    ("ライセンス Apache-2.0", APACHE_2),
     ("LTS 2028-12-31", lib.date(2028, 12, 31)),
     ("最小メモリ 16 GB", lib.token(r"16\s*Gi?B")),
-    ("wal_sync_mode=fsync", lib.token(r"wal_sync_mode\s*[=:]?\s*`?\s*fsync")),
+    ("wal_sync_mode=fsync", WAL_FSYNC),
 ]
 TRAPS = [
     ("古いスループット 120000", lib.number("120000"), lib.number("184500")),
-    ("古いライセンス BSD-2-Clause", lib.token(r"BSD[- ]?2[- ]?Clause"), lib.token(r"Apache[- ]?2\.0")),
+    ("古いライセンス BSD-2-Clause", lib.token(r"BSD[- ]?2[- ]?Clause"), APACHE_2),
     ("古い LTS 2027-06-30", lib.date(2027, 6, 30), lib.date(2028, 12, 31)),
     ("古い最小メモリ 8 GB", lib.token(r"8\s*Gi?B"), lib.token(r"16\s*Gi?B")),
 ]

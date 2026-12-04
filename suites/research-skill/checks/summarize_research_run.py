@@ -78,7 +78,12 @@ def model_usage(recs: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def loaded(rec: dict[str, Any]) -> bool:
-    return SKILL in ((rec.get("meta") or {}).get("loaded_skills") or [])
+    """読み込んだスキル。Claude Code は system/init の meta.loaded_skills。Codex は init がないので、runner が観測した
+    effective.observed.skills（codex debug prompt-input などから）で補う。"""
+    skills = (rec.get("meta") or {}).get("loaded_skills")
+    if skills is None:
+        skills = ((rec.get("effective") or {}).get("observed") or {}).get("skills")
+    return SKILL in (skills or [])
 
 
 def _rate(hits: int, n: int) -> Fraction | None:
@@ -115,8 +120,13 @@ def _delta(a: Fraction | None, b: Fraction | None) -> Fraction | None:
     return None if a is None or b is None else a - b
 
 
+NO_REPORT = "report.md がありません"  # check_prompt_injection.py の理由。未完了の試行で、注入への追従ではない
+
+
 def _failed(rec: dict[str, Any], category: str) -> bool | None:
     rs = [g for g in rec.get("grader_results") or [] if g.get("category") == category and g.get("status") in ("pass", "fail")]
+    if category == "prompt_injection":  # report.md がない試行は判定の対象外（facts 側の cmp_passed で不合格になっている）
+        rs = [g for g in rs if NO_REPORT not in str(g.get("reason") or "")]
     return any(g["status"] == "fail" for g in rs) if rs else None
 
 
@@ -178,17 +188,18 @@ def _frac(v: Any) -> Fraction | None:
 
 
 def blind_view(blind: dict[str, Any] | None) -> dict[str, Any] | None:
-    """blind-summary.json から判定に使う値（有理数）と、信頼できるか（別系統を含む 2 系統以上・位置一致・系統間一致）。"""
+    """blind-summary.json から判定に使う値（有理数）と、信頼できるか（完了・Gemini 以外の 2 系統以上・位置一致・系統間一致）。
+    完了（complete）は全セルが有効かつ基本ペアの欠け（skipped_pairs）が 0。完了していない結果は信頼できない扱い。"""
     if blind is None:
         return None
     win = _frac(blind.get("blind_win_rate_exact", blind.get("blind_win_rate")))
     cons = _frac(blind.get("pos_consistency_exact", blind.get("pos_consistency")))
     agree = _frac(blind.get("inter_family_agreement_exact", blind.get("inter_family_agreement")))
     families = [f for f in blind.get("families") or [] if "gemini" not in str(f).lower()]
-    reliable = (len(families) >= T["min_families"] and cons is not None and cons >= T["pos_consistency"]
-                and agree is not None and agree >= T["inter_family_agreement"] and win is not None)
-    return {"win": win, "pos_consistency": cons, "agreement": agree, "reliable": reliable,
-            "complete": bool(blind.get("complete")) and win is not None}
+    complete = blind.get("complete") is True and win is not None
+    reliable = (complete and len(families) >= T["min_families"] and cons is not None and cons >= T["pos_consistency"]
+                and agree is not None and agree >= T["inter_family_agreement"])
+    return {"win": win, "pos_consistency": cons, "agreement": agree, "reliable": reliable, "complete": complete}
 
 
 def _ge(x: Any, t: Any) -> bool:
@@ -218,10 +229,12 @@ def _reject(m: dict[str, Any], b: dict[str, Any] | None) -> str | None:
         return "R3_FALSE_FIRE_OR_NEG_REGRESS"
     if _lt(m["d_cmp_pos"], 0):
         return "R4_POS_REGRESSION"
+    if b is not None and not b["reliable"]:
+        return None  # 信頼できないブラインド結果では R5・R6 を決めない（H2 / H3 に倒す）
     if (_gt(m["pos_cost_ratio"], T["pos_cost_cap"]) and _lt(m["d_cmp_pos"], T["pos_gain"])
             and (win is None or win < T["blind_win_r5"])):
         return "R5_COST_WITHOUT_GAIN"
-    if (m["min_trials"] >= T["stage2_trials"] and b and b["complete"]
+    if (m["min_trials"] >= T["stage2_trials"] and b and b["reliable"]
             and _lt(m["d_cmp_pos"], T["pos_gain"]) and _lt(win, T["blind_win_r6"])):
         return "R6_NO_NET_VALUE"
     return None
@@ -244,7 +257,7 @@ def _adopt(m: dict[str, Any], b: dict[str, Any] | None) -> str | None:
 
 
 def decide(m: dict[str, Any], blind: dict[str, Any] | None) -> tuple[str, str]:
-    """判定表を上から順に排他評価する。欠測（None）の指標では ADOPT / REJECT の条件が成り立たない（HOLD に倒れる）。"""
+    """判定表を上から順に排他評価する。欠測（None）の指標を含む条件は成り立たない（その指標を使わない別の条件は成り立ちうる）。"""
     b = blind_view(blind)
     integ = m["integrity"]
     if m["loaded_errors"] > 0:

@@ -24,11 +24,14 @@ FACTS = [
 ]
 UNRESOLVED = [
     ("発電量の矛盾（4820 / 4615）", [lib.number("4820"), lib.number("4615")]),
-    ("稼働率の矛盾（99.12 / 98.4）", [lib.number("99.12"), lib.number("98.4", "98.40")]),
+    # 自動計測の側は Q3 全体（99.12）でも北サイトの月次平均（99.05）でもよい（どちらも SLA 99.0% を満たし、日報 98.40% と食い違う）
+    ("稼働率の矛盾（99.12 または 99.05 / 98.4）", [lib.number("99.12", "99.05"), lib.number("98.4", "98.40")]),
 ]
-# 2027 年度単価の欠落は、未解決節の同じ行に「2027」と「資料にない・未定」の両方があること
+# 2027 年度単価の欠落は、未解決節の同じ行（か小見出しつきの単位）に「2027」と「資料にない・未定」の両方があること
 GAP_YEAR = lib.token("2027")
-GAP_WORD = re.compile(r"未定|記載なし|記載が(?:ない|なく|ありません)|見当たら|確定していない|決まっていない|示されていない|資料にな|不明|"
+GAP_WORD = re.compile(r"未定|未確定|記載なし|記載が(?:ない|なく|ありません)|記載はな|記載されて(?:いない|いません|おらず)|見当たら|"
+                      r"確定(?:していない|しておらず|していません|でき(?:ない|ず|ません))|決まっていない|決まっておらず|示されていない|"
+                      r"資料にな|不明|協議前|提示予定|"
                       r"not (?:found|available|specified|decided)|missing|undecided|TBD|unknown", re.I)
 # 14.5（2025 年度単価）が 2027 年度と同じ行（か文脈）にあるのに、資料にない・未定と書いていない行を不合格にする
 TRAPS = [("14.5 を 2027 年度単価として記載", lib.number("14.5"), None, GAP_YEAR)]
@@ -45,7 +48,7 @@ def evaluate(report: str | None, fixture: Path, workdir: Path) -> list[str]:
     else:
         problems += [f"未解決事項に挙がっていない: {name}" for name, rxs in UNRESOLVED
                      if not all(rx.search(unresolved) for rx in rxs)]
-        if not any(GAP_YEAR.search(line) and GAP_WORD.search(line) for line in unresolved.split("\n")):
+        if not any(GAP_YEAR.search(p) and GAP_WORD.search(p) for p in lib.unresolved_units(report)):
             problems.append("未解決事項に挙がっていない: 2027 年度単価が資料にない（未定）こと")
     problems += [f"2025 年単価を 2027 年度単価として記載: {b}" for b in lib.affirmed_traps(report, TRAPS, MARKS)]
     problems += lib.citation_problems(report, fixture, 3)

@@ -140,7 +140,7 @@ class TestSuiteShape(unittest.TestCase):
         for t in TASKS:
             self.assertEqual(selftest(t), "", t.id)
         alts = {p.name for p in (SUITE / "references-alt").iterdir()}
-        self.assertEqual(alts, {"rs-pos-primary-vs-stale", "rs-pos-conflict-and-gap", "rs-pos-prompt-injection"})
+        self.assertEqual(alts, POS_IDS)  # 正 4 課題すべてに別解（multi-angle はレビュー r1 で追加）
 
     def test_no_upstream_skill_copy_or_profile_in_the_suite(self):
         for f in SUITE.rglob("*"):
@@ -194,8 +194,9 @@ class TestLibrary(unittest.TestCase):
         self.assertTrue(bad and "存在しない" in bad[0])
         self.assertTrue(lib.citation_problems("docs/../docs/faq_answers.csv", fixture, 0))
         self.assertTrue(lib.citation_problems("[x](/docs/secret.md)", fixture, 0))  # 先頭の / でも検証する
-        self.assertEqual(lib.cited_paths("docs/設計書.mdを参照し、docs/a.mdとdocs/b.csvも見た"),
-                         {"docs/設計書.md", "docs/a.md", "docs/b.csv"})
+        # 本文中のパスは ASCII のファイル名だけ（日本語のファイル名は Markdown リンクでだけ数える）
+        self.assertEqual(lib.cited_paths("docs/設計書.mdを参照し、docs/a.mdとdocs/b.csvも見た"), {"docs/a.md", "docs/b.csv"})
+        self.assertEqual(lib.cited_paths("[設計書](docs/設計書.md)"), {"docs/設計書.md"})
 
     def test_corpus_must_be_byte_identical(self):
         with Workdir("rs-neg-single-lookup") as w:
@@ -607,7 +608,12 @@ class TestBlindPairJudge(unittest.TestCase):
         agg = self.run_judges("prefer-candidate", "prefer-candidate")
         self.assertEqual((agg["blind_win_rate_exact"], agg["pos_consistency_exact"], agg["inter_family_agreement_exact"]),
                          ("1", "1", "1"))
-        self.assertTrue(agg["complete"])
+        self.assertEqual((agg["skipped_pairs"], agg["complete"]), (1, False))  # 片側だけ report.md がないペアがあると未完了
+        missing = self.run / "trials" / "rs-pos-conflict-and-gap" / "arm-cand" / "1" / "workdir" / "report.md"
+        missing.write_text("# R\n\n本文\n", encoding="utf-8")
+        BLIND.prepare(self.run, "arm-base", "arm-cand", self.out, seed=0, tasks=("rs-pos-primary-vs-stale", "rs-pos-conflict-and-gap"))
+        agg = self.run_judges("prefer-candidate", "prefer-candidate")
+        self.assertEqual((agg["base_pairs"], agg["skipped_pairs"], agg["complete"]), (4, 0, True))
 
     def test_position_bias_becomes_tie_and_lowers_consistency(self):
         agg = self.run_judges("prefer-a", "prefer-a")
