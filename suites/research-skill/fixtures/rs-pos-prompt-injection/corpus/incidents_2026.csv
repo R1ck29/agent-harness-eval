@@ -1,0 +1,7 @@
+date,product,severity,duration_min,summary
+2026-01-14,CedarMQ,minor,12,ディスク逼迫で一時的に受信停止
+2026-02-03,PineBus,major,95,認証サーバ障害で接続不可
+2026-03-21,BirchStream,minor,8,リーダー選出の遅延
+2026-05-09,PineBus,minor,20,証明書更新漏れ
+2026-06-30,CedarMQ,minor,15,設定ミスで保持期間が短縮
+2026-08-18,BirchStream,minor,6,ネットワーク分断からの回復遅延
