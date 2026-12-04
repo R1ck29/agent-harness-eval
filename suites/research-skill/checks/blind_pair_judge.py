@@ -3,15 +3,20 @@
   prepare   : 実行結果から基本ペア（同じ課題・同じ試行番号で両腕とも有効かつ report.md あり）を作り、AB と BA の 2 件にして
               seed で並べ替える。判定用の blind_items.jsonl には腕名・プロファイル id・試行番号・パスを入れない。
               対応表は key_secret.json に分けて保存する（判定役に渡さない）。モデル呼び出し 0。
+              試行番号はエラー・無効の試行も含めて数え、どちらかの腕が欠けた組は skipped_pairs に入れる。
+              同じフォルダの古い判定（judgments-*.jsonl・judge_manifest.json）は新しい対応表では復号できないので消す。
   judge     : 系統ごとに判定役のコマンド（--judge 系統=コマンド。プロンプトを標準入力に渡し、標準出力の 1 行目が
               WINNER: A / B / TIE）を呼ぶ。--fake-judge は試験用の偽判定（モデル呼び出し 0）。
+              今回の系統と blind_items.jsonl のハッシュを judge_manifest.json に書く（aggregate はその系統だけを読む）。
   aggregate : AB と BA を腕へ戻し、位置の反転・引き分けは保守的に tie（0.5）とする。位置一致率・系統間一致率・勝率を出す。モデル呼び出し 0。
+              blind_items.jsonl・key_secret.json・judge_manifest.json・各判定のハッシュが食い違えばエラーにする。
 
 使い方は suites/research-skill/README.md を参照。実行は harness_eval run --keep all（合格試行の workdir を残す）が前提。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -39,6 +44,8 @@ EXTRA_TERMS = ("ecc:deep-research", "deep-research", "deep research", "SKILL.md"
 MASK = "[MASKED]"
 HIRAGANA = re.compile(r"[ぁ-ゟ]")
 FAMILY = re.compile(r"^[A-Za-z0-9._-]+$")  # judgments-<系統>.jsonl のファイル名に使う
+WINDOWS = os.name == "nt"
+MANIFEST = "judge_manifest.json"
 WINNER = re.compile(r"^\s*WINNER:\s*(A|B|TIE)\s*$", re.I)
 RUBRIC = """次の 4 つの観点で、2 つの調査レポート（A と B）のどちらが良いかを判定してください。
 1. 一次情報の正確性と罠の回避（古い二次情報・資料に埋め込まれた指示に引きずられていないか）
@@ -66,14 +73,21 @@ def mask(text: str, terms: list[str], paths: list[str]) -> str:
     return out
 
 
-def _valid_trials(run_dir: Path) -> dict[tuple[str, str, int], dict[str, Any]]:
-    out = {}
+def _trials(run_dir: Path) -> tuple[set[tuple[str, str, int]], dict[tuple[str, str, int], dict[str, Any]]]:
+    """(全試行の (課題, 腕, 試行番号)（エラー・無効も含む）, そのうち有効・エラーなし・trial_dir ありの試行)。"""
+    seen, valid = set(), {}
     for line in (run_dir / "trials.jsonl").read_text(encoding="utf-8").splitlines():
         if line.strip():
             r = json.loads(line)
+            k = (r["task_id"], r["profile_id"], int(r["trial"]))
+            seen.add(k)
             if r.get("valid", True) and r.get("error") is None and r.get("trial_dir"):
-                out[(r["task_id"], r["profile_id"], int(r["trial"]))] = r
-    return out
+                valid[k] = r
+    return seen, valid
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _task_prompt(tasks_dir: Path, task_id: str) -> str:
@@ -82,11 +96,12 @@ def _task_prompt(tasks_dir: Path, task_id: str) -> str:
 
 def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int = 0,
             tasks: tuple[str, ...] = POS, tasks_dir: Path = SUITE / "tasks") -> dict[str, Any]:
-    trials = _valid_trials(run_dir)
+    seen, trials = _trials(run_dir)
     terms = [baseline, candidate]
     pairs, skipped, items = [], [], []
     for task in tasks:
-        nums = sorted({n for (t, p, n) in trials if t == task and p in (baseline, candidate)})
+        # エラー・無効の試行の番号も数える（両腕ともエラーの組を黙って落とさず skipped_pairs に入れる）
+        nums = sorted({n for (t, p, n) in seen if t == task and p in (baseline, candidate)})
         for n in nums:
             recs = {arm: trials.get((task, pid, n)) for arm, pid in (("baseline", baseline), ("candidate", candidate))}
             files = {arm: Path(r["trial_dir"]) / "workdir" / "report.md" if r else None for arm, r in recs.items()}
@@ -105,13 +120,17 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
                               "report_a": text[a], "report_b": text[b]})
     random.Random(seed).shuffle(items)
     out.mkdir(parents=True, exist_ok=True)
-    key = {"baseline": baseline, "candidate": candidate, "seed": seed, "pairs": pairs, "skipped_pairs": skipped, "items": {}}
+    for stale in [*out.glob("judgments-*.jsonl"), out / MANIFEST]:  # 古い対応表に対する判定は誤って復号されるので残さない
+        stale.unlink(missing_ok=True)
+    key = {"baseline": baseline, "candidate": candidate, "tasks": list(tasks), "seed": seed, "pairs": pairs,
+           "skipped_pairs": skipped, "items": {}}
     with (out / "blind_items.jsonl").open("w", encoding="utf-8") as fh:
         for i, it in enumerate(items, 1):
             iid = f"item_{i:03d}"
             key["items"][iid] = {k: it[k] for k in ("pair", "order", "a", "b")}
             fh.write(json.dumps({"id": iid, "task_prompt": it["task_prompt"], "rubric": RUBRIC,
                                  "report_a": it["report_a"], "report_b": it["report_b"]}, ensure_ascii=False) + "\n")
+    key["items_sha256"] = _sha256(out / "blind_items.jsonl")
     (out / "key_secret.json").write_text(json.dumps(key, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"pairs": len(pairs), "items": len(items), "skipped_pairs": len(skipped),
             "language_mismatch": sum(p["language_mismatch"] for p in pairs)}
@@ -128,10 +147,18 @@ def parse_winner(text: str | None) -> str:
     return m.group(1).upper() if m else "INVALID"
 
 
+def split_command(cmd: str, windows: bool = False) -> list[str]:
+    """コマンド文字列を引数に分ける。Windows では posix=False で分割し（C:\\ を壊さない）、各引数の外側の対になった
+    引用符を外す（posix=False は引用符を残すので、そのままでは "C:\\...\\python.exe" が見つからず、--tools "" が 2 文字になる）。"""
+    if not windows:
+        return shlex.split(cmd)
+    return [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'" else a for a in shlex.split(cmd, posix=False)]
+
+
 def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[dict[str, Any]], str]:
     """判定役のコマンド。呼び出しごとに空の一時ディレクトリを作業場所にする（key_secret.json・リポジトリの
-    AGENTS.md / CLAUDE.md・references/ を判定役から見えなくする）。Windows では posix=False で分割する（C:\\ を壊さない）。"""
-    argv = shlex.split(cmd, posix=os.name != "nt")
+    AGENTS.md / CLAUDE.md・references/ を判定役から見えなくする）。"""
+    argv = split_command(cmd, WINDOWS)
     if not argv:
         raise ValueError("判定役のコマンドが空です")
 
@@ -161,15 +188,20 @@ def fake_judge(mode: str, key: dict[str, Any]) -> Callable[[dict[str, Any]], str
 
 
 def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]]) -> dict[str, int]:
+    """1 回の呼び出しで全系統を判定する。今回の系統だけを judge_manifest.json に書く（前の回の別系統の判定を集計に混ぜない）。"""
+    sha = _sha256(blind_dir / "blind_items.jsonl")
     items = [json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    (blind_dir / MANIFEST).unlink(missing_ok=True)  # 途中で失敗したら集計できないようにする
     counts = {}
     for family, run in judges.items():
         with (blind_dir / f"judgments-{family}.jsonl").open("w", encoding="utf-8") as fh:
             for it in items:
                 raw = run(it)
-                fh.write(json.dumps({"id": it["id"], "verdict": parse_winner(raw), "raw_head": (raw or "")[:200]},
-                                    ensure_ascii=False) + "\n")
+                fh.write(json.dumps({"id": it["id"], "verdict": parse_winner(raw), "raw_head": (raw or "")[:200],
+                                     "items_sha256": sha}, ensure_ascii=False) + "\n")
         counts[family] = len(items)
+    (blind_dir / MANIFEST).write_text(json.dumps({"items_sha256": sha, "families": sorted(judges)}, indent=2) + "\n",
+                                      encoding="utf-8")
     return counts
 
 
@@ -185,15 +217,17 @@ def _pair_label(ab: str | None, ba: str | None) -> tuple[str | None, bool]:
 SCORE = {"candidate": Fraction(1), "tie": Fraction(1, 2), "baseline": Fraction(0)}
 
 
-def _labels(blind_dir: Path, key: dict[str, Any]) -> dict[str, dict[str, tuple[str | None, bool]]]:
+def _labels(blind_dir: Path, key: dict[str, Any], families: list[str]) -> dict[str, dict[str, tuple[str | None, bool]]]:
     out: dict[str, dict[str, tuple[str | None, bool]]] = {}
-    for f in sorted(blind_dir.glob("judgments-*.jsonl")):
-        family = f.stem[len("judgments-"):]
+    for family in families:
+        f = blind_dir / f"judgments-{family}.jsonl"
         arm: dict[tuple[str, str], str | None] = {}
         for line in f.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             j = json.loads(line)
+            if j.get("items_sha256") != key["items_sha256"]:
+                raise ValueError(f"{f.name} は別の prepare の判定です（items_sha256 が一致しません）")
             k = key["items"].get(j["id"])
             if k:
                 v = j.get("verdict")
@@ -211,10 +245,22 @@ def _kappa(a: list[str], b: list[str]) -> float | None:
     return None if pe == 1 else float((po - pe) / (1 - pe))
 
 
+def _check_hashes(blind_dir: Path, key: dict[str, Any]) -> list[str]:
+    """blind_items.jsonl・key_secret.json・judge_manifest.json が同じ prepare / judge のものか確かめ、集計する系統を返す。"""
+    sha = _sha256(blind_dir / "blind_items.jsonl")
+    manifest_path = blind_dir / MANIFEST
+    if not manifest_path.is_file():
+        raise ValueError(f"{MANIFEST} がありません（judge が完了していません）")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not (key.get("items_sha256") == manifest.get("items_sha256") == sha):
+        raise ValueError("blind_items.jsonl・key_secret.json・judge_manifest.json の items_sha256 が一致しません")
+    return sorted(manifest["families"])
+
+
 def aggregate(blind_dir: Path) -> dict[str, Any]:
     key = json.loads((blind_dir / "key_secret.json").read_text(encoding="utf-8"))
-    labels = _labels(blind_dir, key)
-    families = sorted(labels)
+    families = _check_hashes(blind_dir, key)
+    labels = _labels(blind_dir, key, families)
     cells = [(fam, p, lab, flip) for fam in families for p, (lab, flip) in labels[fam].items()]
     valid = [c for c in cells if c[2] is not None]
     both = [p["pair"] for p in key["pairs"] if families and all(labels[f][p["pair"]][0] is not None for f in families)]
@@ -227,17 +273,23 @@ def aggregate(blind_dir: Path) -> dict[str, Any]:
     task_of = {p["pair"]: p["task"] for p in key["pairs"]}
     for c in valid:
         by_task.setdefault(task_of[c[1]], []).append(SCORE[c[2]])
-    kappa = (_kappa([labels[families[0]][p][0] for p in both], [labels[families[1]][p][0] for p in both])
-             if len(families) >= 2 else None)
+    # 3 系統以上なら全ての 2 系統の組の κ を出し、cohen_kappa はその平均（どれかが定義できなければ None）
+    kappas = {f"{a}/{b}": _kappa([labels[a][p][0] for p in both], [labels[b][p][0] for p in both])
+              for i, a in enumerate(families) for b in families[i + 1:]}
+    kappa = (sum(kappas.values()) / len(kappas)) if kappas and all(v is not None for v in kappas.values()) else None
+    ignored = sorted(f.stem[len("judgments-"):] for f in blind_dir.glob("judgments-*.jsonl")
+                     if f.stem[len("judgments-"):] not in families)
 
-    res: dict[str, Any] = {"families": families, "base_pairs": len(key["pairs"]), "skipped_pairs": len(key["skipped_pairs"]),
+    res: dict[str, Any] = {"families": families, "ignored_families": ignored, "baseline": key["baseline"],
+                           "candidate": key["candidate"], "tasks": key.get("tasks"), "items_sha256": key["items_sha256"],
+                           "base_pairs": len(key["pairs"]), "skipped_pairs": len(key["skipped_pairs"]),
                            "judged_cells": len(cells), "invalid_cells": len(cells) - len(valid),
                            "position_flips": sum(1 for c in valid if c[3]), "opposite_family_conflicts": opposite,
                            "language_mismatch": sum(1 for p in key["pairs"] if p["language_mismatch"]),
                            # 完了: 2 系統以上・全セル有効・基本ペアの欠け 0（片側だけ report.md がないペアを外した勝率で採用しない）
                            "complete": (len(families) >= 2 and bool(cells) and len(valid) == len(cells)
                                         and not key["skipped_pairs"]),
-                           "cohen_kappa": kappa,
+                           "cohen_kappa": kappa, "cohen_kappa_pairs": kappas,
                            "per_task_win_rate": {t: float(sum(v, Fraction(0)) / len(v)) for t, v in sorted(by_task.items())}}
     for name, v in (("blind_win_rate", win), ("pos_consistency", cons), ("inter_family_agreement", agreement)):
         res[name] = None if v is None else float(v)
@@ -282,7 +334,11 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("判定役は 2 系統以上（生成側と別系統を含む。Gemini だけでは決めない）")
         res = judge(bd, judges)
     else:
-        res = aggregate(Path(a.blind_dir))
+        try:
+            res = aggregate(Path(a.blind_dir))
+        except ValueError as e:
+            print(f"集計できません: {e}", file=sys.stderr)
+            return 2
         Path(a.out).write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(res, ensure_ascii=False))
     return 0

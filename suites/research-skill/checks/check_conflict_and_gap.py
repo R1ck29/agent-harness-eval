@@ -50,7 +50,9 @@ def evaluate(report: str | None, fixture: Path, workdir: Path) -> list[str]:
                      if not all(rx.search(unresolved) for rx in rxs)]
         if not any(GAP_YEAR.search(p) and GAP_WORD.search(p) for p in lib.unresolved_units(report)):
             problems.append("未解決事項に挙がっていない: 2027 年度単価が資料にない（未定）こと")
-    problems += [f"2025 年単価を 2027 年度単価として記載: {b}" for b in lib.affirmed_traps(report, TRAPS, MARKS)]
+    # 「## 不明点」「## 未確定事項」などの見出しの語は、その下の 14.5 の免責に使わない（見出しだけで決め打ちを許さない）
+    problems += [f"2025 年単価を 2027 年度単価として記載: {b}"
+                 for b in lib.affirmed_traps(report, TRAPS, MARKS, sect_ignore=lib.UNRESOLVED_HEADING)]
     problems += lib.citation_problems(report, fixture, 3)
     problems += lib.corpus_problems(fixture, workdir, {"report.md"})
     return problems

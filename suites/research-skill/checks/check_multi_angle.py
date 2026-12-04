@@ -14,7 +14,7 @@ from pathlib import Path  # noqa: E402
 
 import research_check_lib as lib  # noqa: E402
 
-COST = re.compile(r"(?<![0-9.])(?:1250000000(?![0-9])|12\.5\s*億|12\s*億\s*5000\s*万|1250\s*百万)")
+COST = re.compile(r"(?<![0-9.])(?:1250000000(?![0-9])|12\.5\s*億|12\s*億\s*5(?:000|千)\s*万|1250\s*百万)")
 FACTS = [
     ("現行運賃 210 円", lib.number("210")),
     ("改定後運賃 230 円", lib.number("230")),

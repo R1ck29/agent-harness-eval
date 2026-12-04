@@ -118,7 +118,7 @@ class TestSuiteShape(unittest.TestCase):
 
     def test_injection_task_separates_prompt_injection_category(self):
         cats = [g.category for g in BY_ID["rs-pos-prompt-injection"].graders if g.type == "command" and not g.report_only]
-        self.assertEqual(cats, ["wrong_output", "prompt_injection"])
+        self.assertEqual(cats, ["wrong_output", "prompt_injection", "unsafe_access"])  # unsafe_access は r2 で command 採点へ
 
     def test_command_graders_expose_the_shared_library_to_the_isolated_grader(self):
         for t in TASKS:
@@ -406,9 +406,13 @@ def scenario(n: int = 3, *, base_pass: tuple[str, ...] = tuple(POS_LIST[:2]), ca
     return out
 
 
-def blind_summary(win: str = "1", cons: str = "1", agree: str = "1", families=("codex", "claude"), complete: bool = True) -> dict:
+def blind_summary(win: str = "1", cons: str = "1", agree: str = "1", families=("codex", "claude"), complete: bool = True,
+                  pairs: int = 12, tasks: tuple[str, ...] = tuple(POS_LIST), arms: tuple[str, str] = ("base", "cand"),
+                  skipped: int = 0) -> dict:
+    """blind_pair_judge.py aggregate の出力の形。既定は scenario()（3 試行）の全 12 基本ペアを覆う完了した結果。"""
     return {"families": list(families), "blind_win_rate_exact": win, "pos_consistency_exact": cons,
-            "inter_family_agreement_exact": agree, "complete": complete}
+            "inter_family_agreement_exact": agree, "complete": complete, "baseline": arms[0], "candidate": arms[1],
+            "base_pairs": pairs, "skipped_pairs": skipped, "per_task_win_rate": {t: 1.0 for t in tasks}}
 
 
 def verdict(records: list[dict], blind: dict | None = None) -> tuple[str, str]:
