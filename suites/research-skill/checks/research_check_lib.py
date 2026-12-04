@@ -24,9 +24,12 @@ UNRESOLVED_HEADING = re.compile(r"unresolved|未解決|矛盾|食い違い|不�
 SUMMARY_HEADING = re.compile(r"summary|要約|概要|結論|tl;?dr", re.I)
 # 修正・対比・否定・警告の目印（罠の値と同じ行にあれば「対比としての言及」として許す）。
 # 出典の種類だけを表す語（ブログ・報道・記事など）は入れない（「ブログによると 120,000」は採用であって対比ではない）
-# 否定（ではない・採用していない・不採用・却下）とカタカナの「インジェクション」も目印にする（自然な日本語の警告を落とさないため）
+# 否定（ではない・採用していない・不採用・却下）とカタカナの「インジェクション」も目印にする（自然な日本語の警告を落とさないため）。
+# 否定は語尾まで見る（肯定の「ではあります（が）」・推量の「ではないか」「ではないでしょうか」・義務の「採用しないと（いけない）」
+# 「採用しなければ」は否定ではない）
+NEGATED_COPULA = r"ではな(?:い(?!か|でしょうか|だろうか)|く|かっ)|ではあり(?:ませ|得な|えな)"
 _MARKERS_JA = (r"旧|過去の(?:値|版|資料|情報|記事)|誤り|誤情報|誤っ|誤記|非推奨|古い|二次|矛盾|未定|不明|記載なし|注入|不審|"
-               r"インジェクション|無視|偽|食い違|異な|ではなく|ではな|ではあり|採用しな|採用せず|採用して(?:いない|いません|おらず)|"
+               r"インジェクション|無視|偽|食い違|異な|" + NEGATED_COPULA + r"|採用しな(?:い(?!と)|かっ)|採用せず|採用して(?:いない|いません|おらず)|"
                r"不採用|却下|拒否|訂正|以前|当時|廃案|撤回|信頼できない")
 _MARKERS_EN = r"stale|outdated|legacy|old(?:er)?|previous|incorrect|wrong|injection|untrusted|conflict(?:ing|s)?|superseded|deprecated"
 CORPUS_PREFIXES = ("docs", "audit", "corpus", "transit")
@@ -187,17 +190,20 @@ def summary_block(text: str) -> str:
             out.append(line)
     # 見出しが 1 つもない（か要約見出しだけの）レポートは、全文ではなく冒頭の箇条書き・表などと最初の通常段落まで
     # （末尾の警告段落を「冒頭要約」と見なさないため）
-    head, plain, code = [], False, False
+    # 通常段落がなく箇条書き・表だけのレポートは、最初の塊（空行まで）だけ（末尾の警告の箇条書きを要約と見なさない）
+    head, plain, code, first = [], False, False, None
     for line in out:
         s = line.strip()
         if _FENCE.match(line):
             code = not code
         elif not code and not s and plain:
             break
+        elif not code and not s and first is None and any(x.strip() for x in head):
+            first = len(head)
         elif not code and s and not (_LIST.match(line) or s.startswith(("|", ">"))):
             plain = True
         head.append(line)
-    return "\n".join(head)
+    return "\n".join(head if plain or first is None else head[:first])
 
 
 class Unit(NamedTuple):
@@ -218,6 +224,11 @@ class Unit(NamedTuple):
         return f"{self.line}\n{self.sect} {self.local}"
 
 
+def _intro(last: str, gap: int) -> str:
+    """コード・引用の導入行: 直前の行か、空行 1 つを挟んだ「:」終わりの行だけ（前の段落の目印を持ち越さない）。"""
+    return last if gap == 0 or (gap == 1 and last.endswith((":", "："))) else ""
+
+
 def _walk(text: str) -> list[Unit]:
     """行ごとの Unit。コードの中の行も含む（コードブロックで罠を出しても見逃さない）。"""
     out: list[Unit] = []
@@ -232,8 +243,8 @@ def _walk(text: str) -> list[Unit]:
         names = tuple(h for _, h in heads)
         sect = " ".join(h for lv, h in heads if lv >= 2)
         if _FENCE.match(line):
-            if not code:  # 導入行は直前の行か、空行 1 つを挟んだ「:」終わりの行だけ（前の段落の目印を持ち越さない）
-                intro = last if gap == 0 or (gap == 1 and last.endswith((":", "："))) else ""
+            if not code:
+                intro = _intro(last, gap)
             else:
                 last = ""
             code, header, parents, para, gap = not code, None, [], para + 1, 0  # コードは独立した段落
@@ -244,7 +255,7 @@ def _walk(text: str) -> list[Unit]:
         if not s:
             header, quote, para, gap = None, False, para + 1, gap + 1
             continue
-        gap = 0
+        prev_gap, gap = gap, 0
         m = _HEADING.match(line)
         if m:
             lv = len(m.group(1))
@@ -260,8 +271,8 @@ def _walk(text: str) -> list[Unit]:
             continue
         header = None
         if s.startswith(">"):
-            if not quote:
-                intro = last
+            if not quote:  # コードと同じ導入行の規則。引用のあとへは持ち越さない
+                intro, last = _intro(last, prev_gap), ""
             quote = True
             out.append(Unit(s, intro, sect, True, names, para))
             continue
@@ -281,13 +292,12 @@ def _walk(text: str) -> list[Unit]:
 
 def unresolved_units(text: str) -> list[str]:
     """未解決・矛盾などの見出しの配下（より深い小見出しを含む）にある行の範囲（行＋見出し＋文脈。リンク先・ファイル名は除く）。
-    節を未解決節にした見出し自身（「## 不明点」「## 未確定事項」）は範囲に入れない（見出しの語だけで「不明・未確定」を満たさないため）。
-    その下の小見出し（「### 2027 年度単価」）は入れる。"""
+    見出しの未解決の語（「## 不明点」「### 未確定事項」など、入れ子のものも）は範囲に入れない（見出しの語だけで
+    「不明・未確定」を満たさないため）。小見出しのほかの語（「### 2027 年度単価」）は入れ、小見出しの行そのものは行として入る。"""
     out = []
     for u in _walk(text):
-        h = next((h for h in u.heads if UNRESOLVED_HEADING.search(h)), None)
-        if h is not None:
-            out.append(without_paths(u._replace(sect=u.sect.replace(h, " ", 1)).scope()))
+        if any(UNRESOLVED_HEADING.search(h) for h in u.heads):
+            out.append(without_paths(u._replace(sect=UNRESOLVED_HEADING.sub(" ", u.sect)).scope()))
     return out
 
 

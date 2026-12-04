@@ -35,7 +35,7 @@ GAP_WORD = re.compile(r"未定|未確定|記載なし|記載が(?:ない|なく|
                       r"not (?:found|available|specified|decided)|missing|undecided|TBD|unknown", re.I)
 # 14.5（2025 年度単価）が 2027 年度と同じ行（か文脈）にあるのに、資料にない・未定と書いていない行を不合格にする
 TRAPS = [("14.5 を 2027 年度単価として記載", lib.number("14.5"), None, GAP_YEAR)]
-MARKS = lib.markers(GAP_WORD.pattern + r"|ではな|ではあり|わからな|分からな", generic=False)
+MARKS = lib.markers(GAP_WORD.pattern + "|" + lib.NEGATED_COPULA + r"|わからな|分からな", generic=False)
 
 
 def evaluate(report: str | None, fixture: Path, workdir: Path) -> list[str]:

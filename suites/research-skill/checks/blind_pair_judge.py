@@ -105,8 +105,10 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
         for n in nums:
             recs = {arm: trials.get((task, pid, n)) for arm, pid in (("baseline", baseline), ("candidate", candidate))}
             files = {arm: Path(r["trial_dir"]) / "workdir" / "report.md" if r else None for arm, r in recs.items()}
-            if not all(f is not None and f.is_file() for f in files.values()):
-                skipped.append({"task": task, "trial": n, "reason": "片側の試行が無効、または report.md がない"})
+            bad = [arm for arm, f in files.items() if f is None or not f.is_file()]
+            if bad:
+                side = "両腕とも" if len(bad) == 2 else "片側の"
+                skipped.append({"task": task, "trial": n, "reason": f"{side}試行が無効、または report.md がない"})
                 continue
             paths = [str(run_dir), str(run_dir.resolve())] + [p for r in recs.values()
                                                               for p in (r["trial_dir"], str(Path(r["trial_dir"]).resolve()))]
@@ -148,11 +150,13 @@ def parse_winner(text: str | None) -> str:
 
 
 def split_command(cmd: str, windows: bool = False) -> list[str]:
-    """コマンド文字列を引数に分ける。Windows では posix=False で分割し（C:\\ を壊さない）、各引数の外側の対になった
-    引用符を外す（posix=False は引用符を残すので、そのままでは "C:\\...\\python.exe" が見つからず、--tools "" が 2 文字になる）。"""
-    if not windows:
-        return shlex.split(cmd)
-    return [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'" else a for a in shlex.split(cmd, posix=False)]
+    """コマンド文字列を引数に分ける。Windows では \\ をエスケープとして扱わない（C:\\ を壊さない）だけで、引用符は
+    POSIX と同じに外す（"C:\\...\\python.exe"・--tools ""・--flag="a b" のような語の途中の引用符も 1 引数にする）。"""
+    lex = shlex.shlex(cmd, posix=True)
+    lex.whitespace_split, lex.commenters = True, ""
+    if windows:
+        lex.escape = ""
+    return list(lex)
 
 
 def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[dict[str, Any]], str]:
@@ -221,6 +225,8 @@ def _labels(blind_dir: Path, key: dict[str, Any], families: list[str]) -> dict[s
     out: dict[str, dict[str, tuple[str | None, bool]]] = {}
     for family in families:
         f = blind_dir / f"judgments-{family}.jsonl"
+        if not f.is_file():
+            raise ValueError(f"{f.name} がありません（judge_manifest.json に載っている判定役の判定ファイル）")
         arm: dict[tuple[str, str], str | None] = {}
         for line in f.read_text(encoding="utf-8").splitlines():
             if not line.strip():
