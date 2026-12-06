@@ -36,4 +36,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         run: uv run --frozen ruff check .
       - name: pytest
+        if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.13') }}
         run: uv run --frozen pytest -q --durations=25
+      - name: pytest with the coverage gate (fail_under in pyproject.toml)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: uv run --frozen pytest -q --durations=25 --cov
+      - name: validate --selftest on the bundled examples
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: uv run --frozen harness-eval validate --tasks examples/tasks --profiles examples/profiles --selftest
