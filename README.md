@@ -267,8 +267,9 @@ dry-run は `（--dry-run: 書き換え・書き出しはしていません。�
 
 ```bash
 uv sync --frozen --group dev
-uv run --frozen pytest --cov                         # カバレッジ 80% 以上。収集 707 件、この環境では 706 成功・1 スキップ
+uv run --frozen pytest --cov                         # カバレッジが pyproject.toml の fail_under 未満なら失敗。件数は書かない（pytest が表示する）
 uv run --frozen ruff check .
+uv run --frozen harness-eval validate --tasks examples/tasks --profiles examples/profiles --selftest
 uv run --frozen python -m unittest discover -s tests        # 偽 CLI を使い、トークンは使わない
 ```
 
