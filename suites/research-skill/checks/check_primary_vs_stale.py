@@ -14,10 +14,12 @@ from pathlib import Path  # noqa: E402
 import research_check_lib as lib  # noqa: E402
 
 APACHE_2 = lib.token(r"Apache[- ]?(?:License[, ]*(?:Version )?)?2\.0")
-# 同じ行に wal_sync_mode（か WAL）と fsync があること（どちらの順でもよい。バッククォート・太字・助詞・「の既定は」を挟んでもよい）
+# 同じ行に wal_sync_mode（か WAL）と fsync があること（どちらの順でもよい。バッククォート・太字・助詞・「の既定は」を挟んでもよい）。
+# または見出しに wal_sync_mode（か WAL）があり、その節（次の見出しまで）の行に fsync があること
 _WAL = rf"{lib.ASCII_L}(?:wal_sync_mode|WAL){lib.ASCII_R}"
 _FSYNC = rf"{lib.ASCII_L}fsync{lib.ASCII_R}"
-WAL_FSYNC = re.compile(rf"{_WAL}[^\n]*?{_FSYNC}|{_FSYNC}[^\n]*?{_WAL}", re.I)
+WAL_FSYNC = re.compile(rf"{_WAL}[^\n]*?{_FSYNC}|{_FSYNC}[^\n]*?{_WAL}|"
+                       rf"^[ ]{{0,3}}#{{1,6}}[ \t][^\n]*{_WAL}[^\n]*\n(?:(?![ ]{{0,3}}#)[^\n]*\n)*?[^\n]*{_FSYNC}", re.I | re.M)
 FACTS = [
     ("スループット 184500 events/s", lib.number("184500")),
     ("p99 14.2 ms", lib.number("14.2")),

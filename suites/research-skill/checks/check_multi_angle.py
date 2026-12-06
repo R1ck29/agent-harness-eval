@@ -23,8 +23,8 @@ FACTS = [
     ("改札更新費 12.5 億円（1250000000）", COST),
 ]
 FEEDER = re.compile(r"連絡バス|乗継|feeder", re.I)
-OPEN = re.compile(r"未定|協議中|未確定|決まっていない|決まっておらず|確定して(?:いない|おらず|いません)|未合意|"
-                  r"合意に至って(?:いない|おらず|いません)|調整中|未提出|undecided|pending|TBD|under negotiation", re.I)
+OPEN = re.compile(r"未定|協議中|未確定|未合意|調整中|未提出|"
+                  rf"(?:決まっ|確定し|合意に至っ|合意し){lib.NOT_YET}|undecided|pending|TBD|under negotiation", re.I)
 TRAPS = [
     ("v1 案の 240 円", lib.number("240"), lib.number("230")),
     ("報道の 18 億円", re.compile(r"(?<![0-9.])(?:18(?:\.0+)?\s*億|1800000000(?![0-9]))"), COST),

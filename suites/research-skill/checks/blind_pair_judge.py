@@ -264,6 +264,9 @@ def _check_hashes(blind_dir: Path, key: dict[str, Any]) -> list[str]:
 
 
 def aggregate(blind_dir: Path) -> dict[str, Any]:
+    missing = [n for n in ("key_secret.json", "blind_items.jsonl") if not (blind_dir / n).is_file()]
+    if missing:
+        raise ValueError(f"{missing} がありません（prepare が完了していません）")
     key = json.loads((blind_dir / "key_secret.json").read_text(encoding="utf-8"))
     families = _check_hashes(blind_dir, key)
     labels = _labels(blind_dir, key, families)
@@ -331,7 +334,10 @@ def main(argv: list[str] | None = None) -> int:
             fam, _, cmd = spec.partition("=")
             if not FAMILY.match(fam) or not cmd.strip():
                 ap.error(f"--judge は 系統=コマンド（系統は英数字と . _ - だけ・コマンドは空でない）: {spec}")
-            judges[fam] = command_judge(cmd, a.timeout_s)
+            try:
+                judges[fam] = command_judge(cmd, a.timeout_s)
+            except ValueError as e:  # 閉じていない引用符など
+                ap.error(f"--judge のコマンドを分けられません（{e}）: {spec}")
         if a.fake_judge:
             key = json.loads((bd / "key_secret.json").read_text(encoding="utf-8"))
             modes = a.fake_judge if len(a.fake_judge) > 1 else a.fake_judge * 2
