@@ -10,14 +10,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from harness_eval import isolation
+from harness_eval.isolation import build_env, bwrap_problem, make_trial_paths
+from harness_eval.spec import load_profile
+import tests.test_cheatproof as tc
+from tests.test_cheatproof import write
 
-from harness_eval import isolation  # noqa: E402
-from harness_eval.isolation import build_env, bwrap_problem, make_trial_paths  # noqa: E402
-from harness_eval.spec import load_profile  # noqa: E402
-import tests.test_cheatproof as tc  # noqa: E402
-from tests.test_cheatproof import write  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 BWRAP = sys.platform.startswith("linux") and bwrap_problem() is None
 

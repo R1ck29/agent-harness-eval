@@ -11,20 +11,19 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
-from harness_eval.graders import JudgeConfig, grade_all, is_clarification_question  # noqa: E402
-from harness_eval.isolation import (build_env, make_trial_paths, run_install, run_process)  # noqa: E402
-from harness_eval.metrics import decide, deltas, gate, paired_bootstrap, pass_hat_k, summarize  # noqa: E402
-from harness_eval.runner import RunOptions, Runner, append_spend, month_spent, schedule, select_pairs  # noqa: E402
-from harness_eval.adapters import older_than_verified  # noqa: E402
-from harness_eval.isolation import (INHERITED_UNSET, ancestor_instructions, missing_gateway_models,  # noqa: E402
+from harness_eval.adapters import ClaudeAdapter, CodexAdapter
+from harness_eval.graders import JudgeConfig, grade_all, is_clarification_question
+from harness_eval.isolation import (build_env, make_trial_paths, run_install, run_process)
+from harness_eval.metrics import decide, deltas, gate, paired_bootstrap, pass_hat_k, summarize
+from harness_eval.runner import RunOptions, Runner, append_spend, month_spent, schedule, select_pairs
+from harness_eval.adapters import older_than_verified
+from harness_eval.isolation import (INHERITED_UNSET, ancestor_instructions, missing_gateway_models,
                                     missing_inherited, dropped_vars, route_signature, route_variables)
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.spec import (ROUTE_VARS, Grader, SpecError, lint, load_profile, load_profiles, load_task,  # noqa: E402
+from harness_eval.record import TrialRecord
+from harness_eval.spec import (ROUTE_VARS, Grader, SpecError, lint, load_profile, load_profiles, load_task,
                                load_tasks)
+
+ROOT = Path(__file__).resolve().parents[1]
 
 DATA = ROOT / "tests" / "data"
 

@@ -11,13 +11,11 @@ from datetime import datetime
 from unittest import mock
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
+from harness_eval.cli import main
+from harness_eval.runner import Runner
+from fake_env import FAKE_VARS, SUFFIX
 
-from harness_eval.cli import main  # noqa: E402
-from harness_eval.runner import Runner  # noqa: E402
-from fake_env import FAKE_VARS, SUFFIX  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 FAKE = ROOT / "tests" / "fake_agents"
 

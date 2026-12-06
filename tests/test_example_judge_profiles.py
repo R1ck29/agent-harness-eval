@@ -1,15 +1,13 @@
 """examples/judge-profiles/ の例が、読めて、役割どおりの認証経路になっていること（認証の値は読まない・モデルは呼ばない）。"""
 import contextlib
 import io
-import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from harness_eval.cli import main
+from harness_eval.spec import load_profiles
 
-from harness_eval.cli import main  # noqa: E402
-from harness_eval.spec import load_profiles  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 EXAMPLES = ROOT / "examples" / "judge-profiles"
 

@@ -1,18 +1,14 @@
 """自己改善ループの評価側の土台（v0.5.0）: タスクの分割・holdout 利用台帳・符号検定・回帰予算・昇格判定・雑音幅。"""
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval.metrics import (gate, holdout_comparisons, paired_outcomes, promote, promote_efficiency,  # noqa: E402
+from harness_eval.metrics import (gate, holdout_comparisons, paired_outcomes, promote, promote_efficiency,
                                   sign_test, split_half_noise, summarize)
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.runner import RunOptions, select_pairs  # noqa: E402
-from harness_eval.spec import SpecError, lint, load_profile, load_task, split_mixing  # noqa: E402
+from harness_eval.record import TrialRecord
+from harness_eval.runner import RunOptions, select_pairs
+from harness_eval.spec import SpecError, lint, load_profile, load_task, split_mixing
 
 
 def write(p: Path, text: str) -> Path:

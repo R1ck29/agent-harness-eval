@@ -11,16 +11,11 @@ N2: 末尾ヘルパー関数の既定引数・注釈によるインポート時�
 N3: @functools.lru_cache 付き __call__ を持つ呼び出し可能クラスの誤検出
 """
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval.cheatproof import capture_tests, rebound_report, tamper_check  # noqa: E402
+from harness_eval.cheatproof import capture_tests, rebound_report, tamper_check
 
 BASE = "def test_x():\n    assert 1 + 1 == 3\n"
 PARAM_BASE = (
