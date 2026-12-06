@@ -336,7 +336,7 @@ class PreflightRunnerTests(unittest.TestCase):
 class CeilingMessageTests(unittest.TestCase):
     def test_ceiling_message_says_what_to_do(self):
         # 既存の test_soundness.test_ceiling と同じ形 + 次の一手
-        from tests.test_soundness import rules, runs, summary, verdict
+        from test_soundness import rules, runs, summary, verdict
         recs = runs({"a": (2, 2), "b": (2, 2), "c": (2, 0), "d": (2, 2), "e": (2, 2)}, 2)
         v = verdict(recs, summary(), rules())
         msg = v["reasons"][0]

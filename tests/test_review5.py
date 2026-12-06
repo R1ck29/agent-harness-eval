@@ -13,8 +13,8 @@ from unittest import mock
 from harness_eval import isolation
 from harness_eval.isolation import build_env, bwrap_problem, make_trial_paths
 from harness_eval.spec import load_profile
-import tests.test_cheatproof as tc
-from tests.test_cheatproof import write
+import test_cheatproof as tc
+from test_cheatproof import write
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,7 +23,7 @@ BWRAP = sys.platform.startswith("linux") and bwrap_problem() is None
 
 class GraderIsolationRecords(unittest.TestCase):
     def test_decisive_needs_isolation_for_executed_command_grades(self):
-        from tests.test_soundness import rules, runs, summary
+        from test_soundness import rules, runs, summary
         from harness_eval.soundness import verdict
 
         recs = runs({f"t{i}": (2, 4) for i in range(8)}, 4)
@@ -44,7 +44,7 @@ class GraderIsolationRecords(unittest.TestCase):
     def test_commands_each_get_fresh_home_and_temp(self):
         from harness_eval.graders import JudgeConfig, grade_all
         from harness_eval.spec import Grader
-        from tests.test_soundness import rec
+        from test_soundness import rec
 
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -450,7 +450,7 @@ class JudgeIdentity(unittest.TestCase):
             self.assertNotEqual(before, phase._identity("codex", None))
 
     def test_swapping_the_judge_cli_does_not_reuse_votes(self):
-        from tests.test_judge_pipeline import CLAUDE_J, CODEX_J, JudgePipeline
+        from test_judge_pipeline import CLAUDE_J, CODEX_J, JudgePipeline
         t = JudgePipeline("test_dev_default_cross_family_single_mid_vote")
         t.setUp()
         self.addCleanup(t.tearDown)
@@ -467,7 +467,7 @@ class JudgeIdentity(unittest.TestCase):
 
     def test_judge_probe_and_vote_use_one_absolute_executable_for_relative_path(self) -> None:
         from harness_eval.runner import cli_version
-        from tests.test_judge_pipeline import CLAUDE_J, JudgePipeline
+        from test_judge_pipeline import CLAUDE_J, JudgePipeline
 
         t = JudgePipeline("test_dev_default_cross_family_single_mid_vote")
         t.setUp()
@@ -490,7 +490,7 @@ class JudgeIdentity(unittest.TestCase):
             self.assertEqual(Path(call.args[0][0]), expected_executable)
 
     def test_missing_forced_judge_is_recorded_as_unavailable(self) -> None:
-        from tests.test_judge_pipeline import JudgePipeline
+        from test_judge_pipeline import JudgePipeline
 
         t = JudgePipeline("test_dev_default_cross_family_single_mid_vote")
         t.setUp()
@@ -553,7 +553,7 @@ class CalibrationIndependence(unittest.TestCase):
         from types import SimpleNamespace
         from harness_eval.judge_phase import JudgePhase
         from harness_eval.soundness import verdict
-        from tests.test_soundness import STRONG_JUDGE, rules, runs, summary
+        from test_soundness import STRONG_JUDGE, rules, runs, summary
 
         recs = runs({f"t{i}": (2, 4) for i in range(8)}, 4, llm="pass")
         phase = JudgePhase()
