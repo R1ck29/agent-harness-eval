@@ -77,7 +77,7 @@ def api_client():
     if "--json-schema" in args:
         tools.append("StructuredOutput")
     mode = args[args.index("--permission-mode") + 1] if "--permission-mode" in args else "auto"
-    out_line = lambda o: print(json.dumps(o, ensure_ascii=False), flush=True)  # noqa: E731
+    out_line = lambda o: print(json.dumps(o, ensure_ascii=False), flush=True)
     out_line({"type": "system", "subtype": "init", "tools": tools, "permissionMode": mode, "claude_code_version": "9.9.9"})
     messages, structured = [{"role": "user", "content": prompt}], None
     for _ in range(40):

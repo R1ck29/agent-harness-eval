@@ -711,7 +711,7 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], stdin_text: str 
     ログは log_limit バイトで打ち切る（ディスクを埋めて使用量の計上や他の書き込みを巻き込まないため）。打ち切ったあともパイプは
     読み続け、使用量のイベント行だけを（_USAGE_TAIL_LIMIT まで）ログの末尾に残す。"""
     t0 = time.monotonic()
-    kw: dict = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}  # type: ignore[attr-defined]
+    kw: dict = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     with ExitStack() as stack:
         try:
             out = stack.enter_context(open_new(stdout_path))

@@ -375,7 +375,7 @@ class SandboxOptions(unittest.TestCase):
 
 
 def jwt(exp: float) -> str:
-    b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")  # noqa: E731
+    b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
     return f"{b({'alg': 'none'})}.{b({'exp': exp})}.sig"
 
 

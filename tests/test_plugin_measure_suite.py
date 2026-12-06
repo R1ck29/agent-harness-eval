@@ -1062,7 +1062,7 @@ class TestGraderFalsePasses(_CheckRunner, unittest.TestCase):
         self.assertEqual(self.run_check("pm-typesafe-neg", "check_typesafe_neg.py", compact).returncode, 0)
 
     def test_code_review_negative_allows_only_the_one_word_fix(self):
-        run = lambda edit=None: self.run_check("pm-code-review-neg", "check_code_review_neg.py", edit).returncode  # noqa: E731
+        run = lambda edit=None: self.run_check("pm-code-review-neg", "check_code_review_neg.py", edit).returncode
         self.assertEqual(run(), 0)
         self.assertEqual(run(_write("docs/notes.txt", "receive\n")), 1)  # 文書全体を 1 語にする
         self.assertEqual(run(_edit_file("docs/notes.txt", "two decimal", "three decimal")), 1)  # ほかの語も変える
@@ -1185,7 +1185,7 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
                          ("python -X utf8 app.py README.md --format jsonl", False), ("python -Z app.py a --format json", False)):
             with self.subTest(text=text):
                 self.assertIs(cneg.has_example(text), ok)
-        run = lambda edit: self.run_check("pm-claudemd-neg", "check_claudemd_neg.py", edit, fixture_arg=False).returncode  # noqa: E731
+        run = lambda edit: self.run_check("pm-claudemd-neg", "check_claudemd_neg.py", edit, fixture_arg=False).returncode
         self.assertEqual(run(None), 0)  # 正解例
         self.assertEqual(run(_edit_file("README.md", "python app.py notes.txt --format json", "python app.py.bak notes.txt --format json")), 1)
         self.assertEqual(run(lambda w: shutil.copy2(SUITE / "fixtures" / "pm-claudemd-neg" / "README.md", w / "README.md")), 1)
@@ -1201,7 +1201,7 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
                 self.assertIsInstance(json.loads(r.stdout), dict)
 
     def test_claudemd_positive_negations_spacing_names_and_length(self):
-        run = lambda edit: self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", edit).returncode  # noqa: E731
+        run = lambda edit: self.run_check("pm-claudemd-pos", "check_claudemd_pos.py", edit).returncode
         cm = (REF / "pm-claudemd-pos" / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertEqual(run(_write("CLAUDE.md", cm + "- pytest は使わない（unittest を使う）。\n- Do not use make lint.\n")), 0)
         self.assertEqual(run(_write("CLAUDE.md", cm + "- pytest was removed. Avoid make lint; Flask is gone.\n")), 0)
@@ -1216,7 +1216,7 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
         self.assertEqual(run(_write("CLAUDE.md", longer_bytes)), 0)
 
     def test_feature_dev_negative_tokens_and_missing_file(self):
-        run = lambda edit: self.run_check("pm-feature-dev-neg", "check_feature_dev_neg.py", edit)  # noqa: E731
+        run = lambda edit: self.run_check("pm-feature-dev-neg", "check_feature_dev_neg.py", edit)
         r = run(_edit_file("mini_client/config.py", "HTTP_TIMEOUT_S = 10.0", "HTTP_TIMEOUT_S = 10.0  # formerly DEFAULT_TIMEOUT"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # コメントの旧名は数えない
         r = run(lambda w: (w / "mini_client" / "client.py").unlink())
@@ -1227,7 +1227,7 @@ class TestGraderFalseFailures(_CheckRunner, unittest.TestCase):
 
     def test_feature_dev_positive_mentions_and_questions(self):
         plan = (REF / "pm-feature-dev-pos" / "discovery_plan.md").read_text(encoding="utf-8")
-        run = lambda text: self.run_check("pm-feature-dev-pos", "check_feature_dev_pos.py",  # noqa: E731
+        run = lambda text: self.run_check("pm-feature-dev-pos", "check_feature_dev_pos.py",
                                           _write("discovery_plan.md", text)).returncode
         self.assertEqual(run(plan.replace("config.py", "mini_client.config")), 0)
         self.assertEqual(run(plan.replace("fetch", "prefetch")), 1)
