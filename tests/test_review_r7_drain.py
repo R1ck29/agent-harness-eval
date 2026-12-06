@@ -8,13 +8,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval import isolation  # noqa: E402
-from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
-from harness_eval.isolation import run_process  # noqa: E402
-from harness_eval.runner import _solver_accounting_lines  # noqa: E402
+from harness_eval import isolation
+from harness_eval.adapters import ClaudeAdapter, CodexAdapter
+from harness_eval.isolation import run_process
+from harness_eval.runner import _solver_accounting_lines
 
 RESULT = {"type": "result", "subtype": "success", "is_error": False, "duration_ms": 10, "num_turns": 3, "result": "answer",
           "total_cost_usd": 1.25, "terminal_reason": "completed",

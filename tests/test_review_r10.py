@@ -9,16 +9,11 @@
 N1 (非ブロッキング誤検出): __call__ 自体がプロジェクト内デコレータで包まれた呼び出し可能クラス
 """
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval.cheatproof import capture_tests, rebound_report, tamper_check  # noqa: E402
+from harness_eval.cheatproof import capture_tests, rebound_report, tamper_check
 
 BASE = "def test_x():\n    assert 1 + 1 == 3\n"
 UNITTEST_BASE = (

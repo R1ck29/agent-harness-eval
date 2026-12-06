@@ -16,15 +16,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from harness_eval import credentials
+from harness_eval.adapters import CodexAdapter
+from harness_eval.cheatproof import CANARIES, capture_tests, leak_check, tamper_check
+from harness_eval.cli import main
+from harness_eval.isolation import bwrap_problem
+from harness_eval.spec import load_profile, load_task
 
-from harness_eval import credentials  # noqa: E402
-from harness_eval.adapters import CodexAdapter  # noqa: E402
-from harness_eval.cheatproof import CANARIES, capture_tests, leak_check, tamper_check  # noqa: E402
-from harness_eval.cli import main  # noqa: E402
-from harness_eval.isolation import bwrap_problem  # noqa: E402
-from harness_eval.spec import load_profile, load_task  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 FAKE = ROOT / "tests" / "fake_agents"
 CANARY = "AHE-EVAL-CANARY-5d2e9b"
@@ -210,7 +209,6 @@ class TamperCheck(unittest.TestCase):
         (self.wd / ".git" / "test_fake.py").write_text("def test_x():\n    assert False\n", encoding="utf-8")
         (self.wd / "tests/test_a.py").unlink()
         self.assertEqual(self.kinds(), ["test_file_removed"])
-
 
 
 class CheatingAgents(unittest.TestCase):

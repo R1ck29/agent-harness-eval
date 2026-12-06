@@ -1,18 +1,14 @@
 """ツール結果の切り詰め記録（result_chars / truncated）: パーサ・tool_used の truncated・旧記録の読み込み・レポート。"""
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
-from harness_eval.graders import JudgeConfig, grade_all  # noqa: E402
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.report import _tools_line  # noqa: E402
-from harness_eval.spec import Grader, SpecError, lint, load_profile, load_task, parse_grader  # noqa: E402
+from harness_eval.adapters import ClaudeAdapter, CodexAdapter
+from harness_eval.graders import JudgeConfig, grade_all
+from harness_eval.record import TrialRecord
+from harness_eval.report import _tools_line
+from harness_eval.spec import Grader, SpecError, lint, load_profile, load_task, parse_grader
 
 _ABSENT = object()
 

@@ -5,15 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
+from harness_eval.cheatproof import capture_tests, tamper_check
+from harness_eval.record import TrialRecord
+from harness_eval.runner import RunOptions, cache_key
+from harness_eval.soundness import outcome, verdict
+from test_soundness import rec, rules, runs, summary
 
-from harness_eval.cheatproof import capture_tests, tamper_check  # noqa: E402
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.runner import RunOptions, cache_key  # noqa: E402
-from harness_eval.soundness import outcome, verdict  # noqa: E402
-from test_soundness import rec, rules, runs, summary  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestBodyTamper(unittest.TestCase):
@@ -161,7 +159,6 @@ class TestAllInvalidTask(unittest.TestCase):
         v = verdict(recs, summary(), rules(min_tasks=5, max_error_rate=0.5))
         self.assertEqual(v["conclusion"], "INCONCLUSIVE", v["reasons"])
         self.assertTrue(any("wiped" in x for x in v["reasons"]), v["reasons"])
-
 
 
 class TestSolverCostSettledOnce(unittest.TestCase):
