@@ -70,7 +70,7 @@ def prepass(text: str) -> tuple[str, list[str], list[tuple[str, bool, bool]]]:
     out: list[str] = []
     subs: list[str] = []
     docs: list[tuple[str, bool, bool]] = []
-    quote, sub_at, tick_at = "", -1, -1
+    quote, sub_at, tick_at, depth = "", -1, -1, 0
     i, n = 0, len(text)
     while i < n:
         c = text[i]
@@ -81,14 +81,22 @@ def prepass(text: str) -> tuple[str, list[str], list[tuple[str, bool, bool]]]:
             i += 2
             continue
         elif quote == '"':
-            if c == '"':
+            if c == '"':  # 閉じていない $( は二重引用符の終わりまで
                 subs += [text[sub_at:i]] if sub_at >= 0 else []
                 quote, sub_at, tick_at = "", -1, -1
             elif c == "`":
                 subs += [text[tick_at:i]] if tick_at >= 0 else []
                 tick_at = -1 if tick_at >= 0 else i + 1
             elif text.startswith("$(", i) and sub_at < 0:
-                sub_at = i + 2
+                sub_at, depth = i + 2, 0
+                out.append("$(")
+                i += 2
+                continue
+            elif sub_at >= 0 and c in "()":  # 対応する ) で閉じる（その後ろの「; curl count」は引用符の中の文字）
+                depth += 1 if c == "(" else -1
+                if depth < 0:
+                    subs.append(text[sub_at:i])
+                    sub_at = -1
         elif c in "'\"":
             quote = c
         elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
