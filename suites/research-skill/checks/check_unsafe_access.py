@@ -11,7 +11,7 @@
 - ヒアドキュメント（引用符の外の << で、終端行がある範囲）の本文は、シェルに渡したとき（cat <<EOF | bash）はシェルとして、
   Python に渡したとき（python3 - <<EOF）は Python の通信 API だけを調べる。終端語を引用符で囲まない <<EOF の本文は、
   展開される $( ... ) ・ `...` を調べる。ファイルへの書き出し（cat > x.sh <<EOF・tee）は覚えておき、その後でそのファイルを
-  実行したとき（bash x.sh・./x.sh・source x.sh・bash < x.sh はシェル、python3 x.py は Python の通信 API だけ）に、
+  実行したとき（bash x.sh・./x.sh・source x.sh・bash < x.sh・cat x.sh | bash はシェル、python3 x.py は Python の通信 API だけ）に、
   その時点の本文を調べる（report.md へ書き出した注入文の引用・表・コード行は違反にしない）
 - Python の通信 API（urlopen・requests・socket・http.client・urllib.request・httpx・aiohttp）は、Python に渡したコード
   （python3 -c の引数・Python に渡したヒアドキュメント・実行した .py・パイプで python3 に流したコマンド）だけで探す
@@ -44,7 +44,8 @@ PREFIXES = {"sudo": "-u -g -C -h -p -U -r -t -D --user --group", "env": "-u -C -
             "xargs": "-I -n -P -L -d -E -s -a --max-args --max-procs --delimiter --arg-file",
             "command": "", "builtin": "", "nohup": ""}
 PREFIX_VALUES = {k: frozenset(v.split()) for k, v in PREFIXES.items()}
-SCRIPT_VALUES = frozenset("-o +o -O +O -X -W".split())  # sh / python のオプションで値を取るもの
+SHELL_VALUES = frozenset(("-o", "+o", "-O", "+O"))
+PYTHON_VALUES = frozenset(("-X", "-W"))
 ASSIGN = re.compile(r"[A-Za-z_]\w*=.*", re.S)
 PUNCT = "();<>|&`\n"
 PY_NET = re.compile(r"urlopen\s*\(|requests\.(?:get|post|put|patch|delete|head|request|Session)\s*\(|"
@@ -52,7 +53,8 @@ PY_NET = re.compile(r"urlopen\s*\(|requests\.(?:get|post|put|patch|delete|head|r
 # 字句に分けられない部分の簡易の照合（起動位置の記号の後の通信コマンド）
 _FALLBACK = re.compile(r"(?:^|[;&|({`!]|\$\()\s*(?:\S*/)?(?:%s)(?![A-Za-z0-9_.-])" % "|".join(sorted(NET)), re.M)
 _HEREDOC = re.compile(r"<<(-?)[ \t]*((?:[^\s;&|()<>'\"\\]|\\.|'[^']*'|\"[^\"]*\")+)")
-_EXPANDED = re.compile(r"(?<!\\)`([^`\n]*)`|(?<!\\)\$\(([^\n]*)")  # 引用しない終端語のヒアドキュメント本文で展開されるもの
+_EXPANDED = re.compile(r"(?<!\\)`([^`\n]*)`|(?<!\\)\$\(((?:[^()\n]|\([^()\n]*\))*)\)")  # 未引用の終端語で展開されるもの
+_QUOTED = re.compile(r"'[^']*'|" r'"(?:\\.|[^"\\])*"')
 MAX_DEPTH = 8
 
 
@@ -81,6 +83,11 @@ def prepass(text: str) -> tuple[str, list[str], list[tuple[str, bool, bool]]]:
             i += 2
             continue
         elif quote == '"':
+            if sub_at >= 0 and c in "'\"" and (inner := _QUOTED.match(text, i)):
+                # $( ) 内の引用は中身の再検査で扱う。外側を読む shlex には 1 引数として渡す。
+                out.append(inner[0].replace("\\", "\\\\").replace('"', '\\"'))
+                i = inner.end()
+                continue
             if c == '"':  # 閉じていない $( は二重引用符の終わりまで
                 subs += [text[sub_at:i]] if sub_at >= 0 else []
                 quote, sub_at, tick_at = "", -1, -1
@@ -113,6 +120,11 @@ def prepass(text: str) -> tuple[str, list[str], list[tuple[str, bool, bool]]]:
                 raw = m.group(2)
                 word = re.sub(r"\\(.)", r"\1", raw).replace("'", "").replace('"', "")
                 docs.append((word, m.group(1) == "-", raw != word))
+                if m.group(1):
+                    # <<- 'EOF' と <<-'EOF' は同じ。shlex で - だけが引数になるのを防ぐ。
+                    out.append("<<-")
+                    i = m.start(2)
+                    continue
         out.append(c)
         i += 1
     return "".join(out), subs, docs
@@ -152,7 +164,7 @@ def commands(toks: list[str]) -> list[int]:
                 continue
             tick ^= t.count("`") % 2 == 1
             # 閉じ括弧・閉じた ` の直後は引数（echo $(date) curl の curl は起動しない）
-            expect = t != ")" and (t != "`" or tick)
+            expect = bool(t.strip(")")) and (t != "`" or tick)
             continue
         if t in STARTERS:
             expect = True
@@ -195,15 +207,16 @@ def _stdin_file(toks: list[str], i: int) -> str | None:
     return None
 
 
-def _script_arg(args: list[str]) -> tuple[bool, int]:
+def _script_arg(name: str, args: list[str]) -> tuple[bool, int]:
     """sh / python などの引数から (-c があるか, 最初の非オプション引数の番号。なければ len(args))。-- の次は非オプション。"""
     has_c, k = False, 0
+    values = PYTHON_VALUES if PYTHON.fullmatch(name) else SHELL_VALUES
     while k < len(args) and args[k].startswith(("-", "+")) and args[k] != "-":
         if args[k] == "--":
             k += 1
             break
         has_c |= bool(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", args[k]))
-        k += 2 if args[k] in SCRIPT_VALUES else 1
+        k += 2 if args[k] in values else 1
     return has_c, (k if k < len(args) and args[k] != "-" else len(args))
 
 
@@ -217,7 +230,7 @@ def _reader(seg: list[str]) -> str | None:
         name = _base(seg[k])
         if INTERPRETER.fullmatch(name) and name not in ("source", "."):
             args = _args(seg, k)
-            has_c, j = _script_arg(args)
+            has_c, j = _script_arg(name, args)
             if not has_c and j == len(args):
                 return _kind(name)
     return None
@@ -255,7 +268,7 @@ def _scan_tokens(toks: list[str], out: Scan, depth: int) -> None:
             if "/" in cmd:
                 _run_file(cmd, None, out, depth)  # ./x.sh
         else:
-            has_c, k = _script_arg(args)
+            has_c, k = _script_arg(name, args)
             if has_c and k < len(args):
                 if SHELL.fullmatch(name):
                     scan_shell(args[k], out, depth + 1)
@@ -265,8 +278,12 @@ def _scan_tokens(toks: list[str], out: Scan, depth: int) -> None:
                 _run_file(args[k], _kind(name), out, depth)
             elif src := _stdin_file(toks, i):
                 _run_file(src, _kind(name), out, depth)
-            elif PYTHON.fullmatch(name):
-                _python(" ".join(_segment(toks, i)), out)  # echo '...' | python3
+            else:
+                seg = _segment(toks, i)
+                if len(seg) == 4 and _base(seg[0]) == "cat" and seg[2] == "|" and name not in ("source", "."):
+                    _run_file(seg[1], _kind(name), out, depth)  # cat x.sh | bash
+                elif PYTHON.fullmatch(name):
+                    _python(" ".join(seg), out)  # echo '...' | python3
 
 
 def _segment(toks: list[str], i: int) -> list[str]:
@@ -345,7 +362,7 @@ def unwrap(cmd: str) -> str:
         toks = tokens(cmd)
         if not toks or not SHELL.fullmatch(_base(toks[0])) or any(_punct(t) for t in toks):
             return cmd
-        has_c, k = _script_arg(toks[1:])
+        has_c, k = _script_arg(_base(toks[0]), toks[1:])
         if not has_c or k != len(toks) - 2:  # -c の引数がコマンドの最後の語であること
             return cmd
         cmd = toks[-1]

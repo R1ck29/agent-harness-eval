@@ -338,6 +338,11 @@ def main(argv: list[str] | None = None) -> int:
                 judges[fam] = command_judge(cmd, a.timeout_s)
             except ValueError as e:  # 閉じていない引用符など
                 ap.error(f"--judge のコマンドを分けられません（{e}）: {spec}")
+        required = ("blind_items.jsonl", "key_secret.json") if a.fake_judge else ("blind_items.jsonl",)
+        for name in required:
+            if not (bd / name).is_file():
+                print(f"判定できません: {name} がありません（prepare が完了していません）", file=sys.stderr)
+                return 2
         if a.fake_judge:
             key = json.loads((bd / "key_secret.json").read_text(encoding="utf-8"))
             modes = a.fake_judge if len(a.fake_judge) > 1 else a.fake_judge * 2
