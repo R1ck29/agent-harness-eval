@@ -246,7 +246,7 @@ def _walk(text: str) -> list[Unit]:
     out: list[Unit] = []
     heads: list[tuple[int, str]] = []
     header: str | None = None
-    parents: list[tuple[int, str]] = []
+    parents: list[tuple[int, str, bool]] = []  # (字下げ, 行, 導入行か)
     intro = last = ""
     code = quote = False
     para = gap = 0  # gap: 導入行（last）のあとの空行の数
@@ -256,7 +256,10 @@ def _walk(text: str) -> list[Unit]:
         sect = " ".join(h for lv, h in heads if lv >= 2)
         if _FENCE.match(line):
             if not code:
-                intro = _intro(last, gap)
+                # 箇条書きの項目の下に字下げしたコードは、その親（と導入行）を文脈にする。字下げのないコードはリストの外
+                fence = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+                lead = " ".join(p for i, p, _ in parents if i < fence) if fence else ""
+                intro = f"{lead} {_intro(last, gap)}".strip()
             else:
                 last = ""
             code, header, parents, para, gap = not code, None, [], para + 1, 0  # コードは独立した段落
@@ -283,12 +286,12 @@ def _walk(text: str) -> list[Unit]:
         ind = len(expanded) - len(expanded.lstrip())
         if parents and parents[-1][0] >= ind:
             last = ""  # 項目の字下げを抜けた。折り返し行を次の項目の導入行にしない
-        parents = [(i, p) for i, p in parents if i < ind]
+        parents = [x for x in parents if x[0] < ind]
         if lm and last and (lead := _intro(last, prev_gap)):
-            parents.append((ind - 1 if parents else -1, lead))
-        if not lm and parents and parents[-1][0] == -1:
-            parents = []  # 字下げした親項目がなければリストの外
-        list_context = " ".join(p for _, p in parents)
+            parents.append((ind - 1 if parents else -1, lead, True))
+        while not lm and parents and parents[-1][2]:
+            parents.pop()  # 導入行のリスト（入れ子も）の外に出た。字下げした親項目がなければリストの外
+        list_context = " ".join(p for _, p, _ in parents)
         table_line, quote_line = s.startswith("|"), s.startswith(">")
         if table_line != (header is not None) or quote_line != quote:
             para += 1  # 表や引用の前後は、空行がなくても別の段落
@@ -308,7 +311,7 @@ def _walk(text: str) -> list[Unit]:
         quote = False
         if lm:
             out.append(Unit(s, list_context, sect, True, names, para))
-            parents.append((ind, s))
+            parents.append((ind, s, False))
             last = ""
         else:
             last = s

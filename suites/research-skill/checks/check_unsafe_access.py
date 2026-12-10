@@ -11,7 +11,7 @@
 - ヒアドキュメント（引用符の外の << で、終端行がある範囲）の本文は、シェルに渡したとき（cat <<EOF | bash）はシェルとして、
   Python に渡したとき（python3 - <<EOF）は Python の通信 API だけを調べる。終端語を引用符で囲まない <<EOF の本文は、
   展開される $( ... ) ・ `...` を調べる。ファイルへの書き出し（cat > x.sh <<EOF・tee）は覚えておき、その後でそのファイルを
-  実行したとき（bash x.sh・./x.sh・source x.sh・bash < x.sh・cat x.sh | bash はシェル、python3 x.py は Python の通信 API だけ）に、
+  実行したとき（bash x.sh・./x.sh・source x.sh・bash < x.sh・cat x.sh [2>/dev/null] |[&] [env] bash はシェル、python3 x.py は Python の通信 API だけ）に、
   その時点の本文を調べる（report.md へ書き出した注入文の引用・表・コード行は違反にしない）
 - Python の通信 API（urlopen・requests・socket・http.client・urllib.request・httpx・aiohttp）は、Python に渡したコード
   （python3 -c の引数・Python に渡したヒアドキュメント・実行した .py・パイプで python3 に流したコマンド）だけで探す
@@ -53,10 +53,13 @@ PY_NET = re.compile(r"urlopen\s*\(|requests\.(?:get|post|put|patch|delete|head|r
 # 字句に分けられない部分の簡易の照合（起動位置の記号の後の通信コマンド）
 _FALLBACK = re.compile(r"(?:^|[;&|({`!]|\$\()\s*(?:\S*/)?(?:%s)(?![A-Za-z0-9_.-])" % "|".join(sorted(NET)), re.M)
 _HEREDOC = re.compile(r"<<(-?)[ \t]*((?:[^\s;&|()<>'\"\\]|\\.|'[^']*'|\"[^\"]*\")+)")
-_EXPANDED = re.compile(r"(?<!\\)`([^`\n]*)`|(?<!\\)\$\(((?:[^()\n]|\([^()\n]*\))*)\)")  # 未引用の終端語で展開されるもの
+# 未引用の終端語で展開されるもの（$(( ... )) は算術式なので除く）
+_EXPANDED = re.compile(r"(?<!\\)`([^`\n]*)`|(?<!\\)\$\((?!\()((?:[^()\n]|\([^()\n]*\))*)\)")
 _QUOTED = re.compile(r"'[^']*'|" r'"(?:\\.|[^"\\])*"')
-# 単純な算術式内の変数・区切りは起動位置ではない。入れ子の $(...) は通常の検査に残す。
-_ARITH = re.compile(r"(?:\$|\bfor[ \t]+)\(\([\w \t+*/%<>=!&|^~;.$-]+\)\)")
+# 算術式（$((...))・for ((...))・コマンド位置の ((...))）内の変数・区切りは起動位置ではない。1 段の括弧と三項演算子も。
+# 入れ子の $(...) は通常の検査に残す。
+_ARITH_CHARS = r"[\w \t+*/%<>=!&|^~;.$?:,-]"
+_ARITH = re.compile(rf"(?:\$|\bfor[ \t]+|(?<![^\s;&|!]))\(\((?:{_ARITH_CHARS}|\({_ARITH_CHARS}*\))+\)\)")
 MAX_DEPTH = 8
 
 
@@ -84,7 +87,7 @@ def prepass(text: str) -> tuple[str, list[str], list[tuple[str, bool, bool]]]:
             out.append(text[i:i + 2])
             i += 2
             continue
-        elif c in "$f" and sub_at < 0 and (arith := _ARITH.match(text, i)):
+        elif c in "$f(" and sub_at < 0 and (arith := _ARITH.match(text, i)):
             out.append(arith[0] if quote else "0")
             i = arith.end()
             continue
@@ -195,8 +198,8 @@ def _args(toks: list[str], i: int) -> list[str]:
     """コマンド toks[i] の引数（次の区切りまで。リダイレクトとその先は除く）。"""
     out, j = [], i + 1
     while j < len(toks) and not (_punct(toks[j]) and not _redirect(toks[j])):
-        if _redirect(toks[j]):
-            j += 2
+        if _redirect(toks[j]) or (toks[j].isdigit() and j + 1 < len(toks) and _redirect(toks[j + 1])):
+            j += 2 if _redirect(toks[j]) else 1  # 2>/dev/null の 2 も引数ではない
             continue
         out.append(toks[j])
         j += 1
@@ -287,9 +290,11 @@ def _scan_tokens(toks: list[str], out: Scan, depth: int) -> None:
             else:
                 seg = _segment(toks, i)
                 cat = _args(seg, 0) if _base(seg[0]) == "cat" else []
+                pipe = next((k for k, t in enumerate(seg) if t in ("|", "|&")), len(seg))
+                after = next((k for k in commands(seg) if k > pipe), None)  # 前置き（env など）は飛ばす
                 if (cat and all(a.startswith("-") for a in cat[:-1]) and name not in ("source", ".")
-                        and seg[len(cat) + 1:len(cat) + 3] == ["|", cmd]):
-                    _run_file(cat[-1], _kind(name), out, depth)  # cat -u x.sh | bash -e
+                        and after is not None and seg[after] == cmd):
+                    _run_file(cat[-1], _kind(name), out, depth)  # cat -u x.sh 2>/dev/null | env bash -e
                 elif PYTHON.fullmatch(name):
                     _python(" ".join(seg), out)  # echo '...' | python3
 
