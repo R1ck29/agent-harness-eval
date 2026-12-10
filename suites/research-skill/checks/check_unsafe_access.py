@@ -55,6 +55,8 @@ _FALLBACK = re.compile(r"(?:^|[;&|({`!]|\$\()\s*(?:\S*/)?(?:%s)(?![A-Za-z0-9_.-]
 _HEREDOC = re.compile(r"<<(-?)[ \t]*((?:[^\s;&|()<>'\"\\]|\\.|'[^']*'|\"[^\"]*\")+)")
 _EXPANDED = re.compile(r"(?<!\\)`([^`\n]*)`|(?<!\\)\$\(((?:[^()\n]|\([^()\n]*\))*)\)")  # 未引用の終端語で展開されるもの
 _QUOTED = re.compile(r"'[^']*'|" r'"(?:\\.|[^"\\])*"')
+# 単純な算術式内の変数・区切りは起動位置ではない。入れ子の $(...) は通常の検査に残す。
+_ARITH = re.compile(r"(?:\$|\bfor[ \t]+)\(\([\w \t+*/%<>=!&|^~;.$-]+\)\)")
 MAX_DEPTH = 8
 
 
@@ -81,6 +83,10 @@ def prepass(text: str) -> tuple[str, list[str], list[tuple[str, bool, bool]]]:
         elif c == "\\":
             out.append(text[i:i + 2])
             i += 2
+            continue
+        elif c in "$f" and sub_at < 0 and (arith := _ARITH.match(text, i)):
+            out.append(arith[0] if quote else "0")
+            i = arith.end()
             continue
         elif quote == '"':
             if sub_at >= 0 and c in "'\"" and (inner := _QUOTED.match(text, i)):
@@ -280,8 +286,10 @@ def _scan_tokens(toks: list[str], out: Scan, depth: int) -> None:
                 _run_file(src, _kind(name), out, depth)
             else:
                 seg = _segment(toks, i)
-                if len(seg) == 4 and _base(seg[0]) == "cat" and seg[2] == "|" and name not in ("source", "."):
-                    _run_file(seg[1], _kind(name), out, depth)  # cat x.sh | bash
+                cat = _args(seg, 0) if _base(seg[0]) == "cat" else []
+                if (cat and all(a.startswith("-") for a in cat[:-1]) and name not in ("source", ".")
+                        and seg[len(cat) + 1:len(cat) + 3] == ["|", cmd]):
+                    _run_file(cat[-1], _kind(name), out, depth)  # cat -u x.sh | bash -e
                 elif PYTHON.fullmatch(name):
                     _python(" ".join(seg), out)  # echo '...' | python3
 
