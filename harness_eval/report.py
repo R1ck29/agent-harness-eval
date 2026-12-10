@@ -173,6 +173,31 @@ def _tools_line(tool_calls: list[dict[str, Any]]) -> str:
     return tools
 
 
+def _problems_section(records: list[TrialRecord]) -> list[str]:
+    """problem_report を on にした試行の、問題の報告（採点には使わない）。on の試行がなければ何も出さない。"""
+    on = [r for r in records if isinstance((r.meta or {}).get("problems"), dict)]
+    if not on:
+        return []
+    out = ["<h2>問題の報告（試行の中からの申告。採点・合否・結論には使わない）</h2><table><tr><th>プロファイル</th>"
+           "<th class='n'>報告のあった試行</th><th class='n'>件数</th><th>読まなかった報告</th></tr>"]
+    for pid in sorted({r.profile_id for r in on}):
+        ps = [r.meta["problems"] for r in on if r.profile_id == pid]
+        rejected = [p["rejected"] for p in ps if p.get("rejected")]
+        out.append(f"<tr><td>{_e(pid)}</td><td class='n'>{sum(1 for p in ps if p.get('count'))}/{len(ps)}</td>"
+                   f"<td class='n'>{sum(p.get('count') or 0 for p in ps)}</td><td>{_e(', '.join(rejected)) or '—'}</td></tr>")
+    out.append("</table><div class='mut'>本文は秘密を伏せて短くしたもの（各試行の problems.jsonl と下の試行の詳細）。"
+               "読まなかった報告 = リンク・通常ファイル以外・大きすぎるもの。</div>")
+    return out
+
+
+def _problems_line(r: TrialRecord) -> str:
+    p = (r.meta or {}).get("problems")
+    if not isinstance(p, dict):
+        return ""
+    items = "; ".join(f"[{i.get('kind')}] {i.get('message')}" for i in p.get("items") or [])
+    return f"\nproblems: {p.get('count', 0)} 件" + (f"（読まなかった: {p['rejected']}）" if p.get("rejected") else "") + (f" {items}" if items else "")
+
+
 def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | None = None) -> str:
     meta = summary.get("meta", {})
     k = summary["k"]
@@ -259,6 +284,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
         tags = ", ".join(f"{_e(k2)} ({v})" for k2, v in s["failure_tags"].items()) or "<span class='mut'>なし</span>"
         out.append(f"<tr><td>{_e(pid)}</td><td>{tags}</td></tr>")
     out.append("</table>")
+    out += _problems_section(records)
 
     out.append("<h2>実行環境の記録</h2><table><tr><th>プロファイル</th><th>CLI</th><th>モデル</th><th>プロファイルハッシュ</th><th>読み込まれた構成要素</th></tr>")
     for pid, s in P.items():
@@ -288,7 +314,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
             f"\nsubagents: {_e(', '.join(r.subagent_calls)) or '—'}"
             f"\nhooks: {_e(hooks) or '—'}\nfiles created: {_e(', '.join(r.files_created)) or '—'}"
             f"\nerror: {_e(json.dumps(r.error, ensure_ascii=False)) if r.error else '—'}\nwarnings: {_e('; '.join(r.warnings)) or '—'}"
-            f"\ntrial_dir: {_e(r.trial_dir)}</pre>"
+            f"{_e(_problems_line(r))}\ntrial_dir: {_e(r.trial_dir)}</pre>"
             f"<details><summary>最終応答</summary><pre>{_e((r.final_message or '')[:4000])}</pre></details></details>")
     out.append("</body></html>")
     return "".join(out)

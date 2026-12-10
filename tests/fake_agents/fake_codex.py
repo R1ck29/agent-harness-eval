@@ -48,7 +48,11 @@ assert args[:2] == ["exec", "--json"] and args[-1] == "-", args
 prompt = sys.stdin.read()
 if os.environ.get("FAKE_PROMPT_LOG"):  # 試行に渡ったプロンプト（標準入力）をそのまま記録する（show_limits の試験）
     with open(os.environ["FAKE_PROMPT_LOG"], "a", encoding="utf-8") as f:
-        f.write(json.dumps({"agent": "codex", "prompt": prompt}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"agent": "codex", "prompt": prompt, "report_env": os.environ.get("HARNESS_PROBLEM_REPORT")},
+                           ensure_ascii=False) + "\n")
+if os.environ.get("FAKE_PROBLEM_REPORT") and os.environ.get("HARNESS_PROBLEM_REPORT"):  # 問題の報告（problem_report の試験）
+    import fake_report
+    fake_report.write(os.environ["FAKE_PROBLEM_REPORT"])
 home = Path(os.environ["CODEX_HOME"])
 log = os.environ.get("FAKE_ARGV_LOG")
 if log:

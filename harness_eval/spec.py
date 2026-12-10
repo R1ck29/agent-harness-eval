@@ -76,9 +76,9 @@ PROFILE_KEYS = {"id", "description", "agent", "model", "executable", "isolate_ho
                 "install", "env", "env_unset", "extra_args", "permission_mode",
                 "codex_sandbox", "pricing", "hash_paths", "copy_credentials", "credentials",
                 "isolation_settings", "billing", "inherit_env", "sandbox", "sandbox_ro",
-                "preflight", "components", "trust_workdir", "show_limits"}
+                "preflight", "components", "trust_workdir", "show_limits", "problem_report"}
 # 既定 off の追加機能。off（書かない・false）のときはプロファイルのハッシュに入れない（既存の結果・キャッシュと同じ値のまま）
-OPT_IN_KEYS = ("show_limits",)
+OPT_IN_KEYS = ("show_limits", "problem_report")
 CREDENTIAL_MODES = ("in_place",)  # 判定役（--judge-profile）専用。解く側のプロファイルに書くと Runner が止める
 SANDBOXES = ("bwrap", "off")  # bwrap: Linux で試行を隔離する（既定）／ off: 隔離しない（結果に記録し、verdict が警告する）
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -234,6 +234,7 @@ class Profile:
     raw: dict[str, Any] = field(default_factory=dict)
     trust_workdir: bool = True
     show_limits: bool = False  # true: 試行のプロンプトに、実際に強制している制限と時刻の目安を足す（limits.py）
+    problem_report: bool = False  # true: 試行の中から課題・環境の問題を報告できる（problems.py。採点には使わない）
 
     @property
     def base_dir(self) -> Path:
@@ -497,6 +498,7 @@ def load_profile(path: Path) -> Profile:
         preflight=_preflight(path, d.get("preflight")),
         components=_str_list(path, "components", d.get("components")), raw=d,
         trust_workdir=bool(d.get("trust_workdir", True)), show_limits=d.get("show_limits", False),
+        problem_report=d.get("problem_report", False),
     )
 
 

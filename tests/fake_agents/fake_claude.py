@@ -30,7 +30,11 @@ if log:
 prompt = sys.stdin.read()  # 本物と同じく -p のプロンプトは標準入力から読む
 if os.environ.get("FAKE_PROMPT_LOG"):  # 試行に渡ったプロンプト（標準入力）をそのまま記録する（show_limits の試験）
     with open(os.environ["FAKE_PROMPT_LOG"], "a", encoding="utf-8") as f:
-        f.write(json.dumps({"agent": "claude_code", "prompt": prompt}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"agent": "claude_code", "prompt": prompt, "report_env": os.environ.get("HARNESS_PROBLEM_REPORT")},
+                           ensure_ascii=False) + "\n")
+if os.environ.get("FAKE_PROBLEM_REPORT") and os.environ.get("HARNESS_PROBLEM_REPORT"):  # 問題の報告（problem_report の試験）
+    import fake_report
+    fake_report.write(os.environ["FAKE_PROBLEM_REPORT"])
 fmt = args[args.index("--output-format") + 1]
 
 

@@ -142,6 +142,10 @@ class _Adapter:
         """試行に実際に掛かる制限（show_limits で示す）。制限時間は runner が両方の CLI で強制する。"""
         return {"timeout_s": task.timeout_s}
 
+    def report_args(self, profile: Profile, report_dir: Path) -> list[str]:
+        """problem_report の報告先へ書けるようにする追加の引数（CLI 自身の sandbox が書き込みを止める場合だけ）。"""
+        return []
+
 
 # ---------------------------------------------------------------- Claude Code
 class ClaudeAdapter(_Adapter):
@@ -393,6 +397,13 @@ class CodexAdapter(_Adapter):
         if profile.model:
             cmd += ["-m", profile.model]
         return cmd + (profile.extra_args if extra_args is None else extra_args) + ["-"]
+
+    def report_args(self, profile: Profile, report_dir: Path) -> list[str]:
+        """workspace-write は作業ディレクトリの外へ書けないので、報告先のフォルダだけを書ける場所に足す（Codex の設定
+        sandbox_workspace_write.writable_roots。実機では未確認）。read-only は足さない（報告も書けない）。"""
+        if profile.codex_sandbox != "workspace-write":
+            return []
+        return ["-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(report_dir)])}"]
 
     def judge_cmd(self, model: str | None, in_place: bool = False) -> list[str]:
         cmd = self.exe + ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "read-only"]

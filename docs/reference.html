@@ -32,7 +32,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <body>
 <main>
 <h1>Agent Harness Eval リファレンス</h1>
-<p class="lead">タスク・プロファイルの書き方、グレーダー、認証、コマンドのオプションの一覧です。仕組みは <a href="guide.html">図解ガイド</a>、設計の理由は <a href="design.html">設計記録</a> にあります。対象: パッケージ 0.10.3（v0.10.3 タグ以降の main を含む）。最終更新 2026-12-01。</p>
+<p class="lead">タスク・プロファイルの書き方、グレーダー、認証、コマンドのオプションの一覧です。仕組みは <a href="guide.html">図解ガイド</a>、設計の理由は <a href="design.html">設計記録</a> にあります。対象: パッケージ 0.10.3（v0.10.3 タグ以降の main を含む）。最終更新 2026-12-10。</p>
 <nav>
 <a href="#task">1. タスク</a><a href="#graders">2. グレーダー</a><a href="#lint">3. validate の警告</a><a href="#profile">4. プロファイル</a><a href="#auth">5. 認証</a><a href="#cheat">ズル対策</a><a href="#codex">6. Codex で使うとき</a><a href="#commands">7. コマンド</a><a href="#cost">8. 費用の出どころ</a><a href="#labels">9. 校正のラベル</a>
 </nav>
@@ -169,6 +169,7 @@ trust_workdir: true
 isolation_settings: true
 copy_credentials: false
 show_limits: false            <span class="c"># 既定 off。試行のプロンプトに実際の制限と時刻の目安を足す（下の「試行への追加の案内」）</span>
+problem_report: false         <span class="c"># 既定 off。試行の中から課題・環境の問題を報告できる（採点には使わない）</span>
 executable: null              <span class="c"># CLI の場所（例: ["C:/tools/claude.exe"]）</span></code></pre>
 <table>
 <tr><th>キー</th><th>意味</th><th>既定</th></tr>
@@ -185,6 +186,7 @@ executable: null              <span class="c"># CLI の場所（例: ["C:/tools/
 <tr><td><code>isolate_home</code></td><td><code>HOME</code>・<code>USERPROFILE</code> を一時ホームに向ける</td><td><code>true</code></td></tr>
 <tr><td><code>trust_workdir</code></td><td>隔離した設定の中で作業ディレクトリを信頼済みにする（未信頼だとプロジェクト単位の設定の一部が黙って捨てられる。<code>false</code> にすると未信頼のフォルダでの挙動を測れる）。各試行の期待／観測／差は <code>effective_config.json</code> と <code>trials.jsonl</code> の <code>effective</code> に残る</td><td><code>true</code></td></tr>
 <tr><td><code>show_limits</code></td><td><code>true</code> で、試行のプロンプトの末尾に実際に強制している制限と時刻の目安を足す（下の「試行への追加の案内」）。<code>false</code>・省略ではプロンプトもハッシュも変わらない</td><td><code>false</code></td></tr>
+<tr><td><code>problem_report</code></td><td><code>true</code> で、試行の中から課題・環境の問題を報告できる（下の「試行への追加の案内」）。採点・除外・結論には使わない。<code>false</code>・省略ではプロンプトもハッシュも変わらない</td><td><code>false</code></td></tr>
 <tr><td><code>isolation_settings</code></td><td>Claude Code に claude.ai からのスキル・プラグイン同期を止める <code>--settings</code> を渡す</td><td><code>true</code></td></tr>
 <tr><td><code>copy_credentials</code></td><td>本物の認証ファイルを一時ホームに複製する（試行後に削除）。実行の前に期限を確かめ、近ければ止まる。本物へは書き戻さない（5 章）</td><td><code>false</code></td></tr>
 <tr><td><code>credentials</code></td><td>判定役専用。<code>in_place</code> は認証を複製せず、本物の <code>CODEX_HOME</code> をその場で使う（codex だけ。解く側に書くと止まる。<code>copy_credentials</code> とは併用不可）。下の「LLM 判定の認証」を読む</td><td>なし</td></tr>
@@ -196,8 +198,9 @@ executable: null              <span class="c"># CLI の場所（例: ["C:/tools/
 <table>
 <tr><th>キー</th><th>足すもの</th><th>記録</th></tr>
 <tr><td><code>show_limits</code></td><td>実際に強制している制限だけを示す。制限時間（<code>timeout_s</code>。両方）、Claude Code は起動コマンドに渡した <code>--max-turns</code> と <code>--max-budget-usd</code>（タスクに <code>max_budget_usd</code> があるときだけ）。Codex はターン数・費用の上限を強制しないので制限時間だけで、残りトークンも示さない。開始と締め切りの時刻（UTC）を 1 行、「終わったら早めに終える／終わっていなければ残りを使って続ける／読めない引き継ぎのまま止まらない」という案内を足す</td><td><code>trials.jsonl</code> の <code>meta.shown_limits</code></td></tr>
+<tr><td><code>problem_report</code></td><td>報告のしかたの案内（1 件 1 行の JSON。<code>kind</code> は <code>missing_file</code>・<code>auth</code>・<code>tool_failure</code>・<code>impossible_instruction</code>・<code>other</code>、本文は <code>message</code>）と、報告先のパス。報告先は試行ごとの一時ホームの <code>.problem-report/report.jsonl</code> で、環境変数 <code>HARNESS_PROBLEM_REPORT</code> でも渡す（隔離 <code>bwrap</code> の中でも書ける）。Codex の <code>codex_sandbox: workspace-write</code> では、このフォルダだけを <code>-c sandbox_workspace_write.writable_roots=[…]</code> で書ける場所に足す（実機では未確認。<code>read-only</code> では報告も書けない）。Claude Code はタスクの <code>allow_tools</code> に書き込みに使えるツール（<code>Bash</code> など）がなければ報告できない</td><td>一時ホームを消す前に読み、秘密（名前が秘密らしい環境変数と複製した認証の値、トークンの形の文字列、<code>key=</code> などの値）を伏せて、試行の <code>problems.jsonl</code>（最大 20 件・1 件 500 文字）と <code>trials.jsonl</code> の <code>meta.problems</code>（件数・捨てた件数・読めない行の数・読まなかった理由・先頭 5 件を 200 文字まで）とレポートの「問題の報告」に残す。読めない行は本文として残す（<code>kind: unparsed</code>）。リンク・通常ファイル以外・64 KiB を超えるファイルは読まず、理由（<code>symlink</code>・<code>not_regular</code>・<code>too_large</code>）だけを残す。決定的な採点と LLM 判定の入力をそろえたあとに読み、採点・判定には渡さないので、報告の有無・中身で採点・除外・結論は変わらない</td></tr>
 </table>
-<p>根拠についての注意: この案内は、エージェントのハーネスについての記事の観察（制限と時刻を見せると早すぎる打ち切りや読めない引き継ぎが減る）をもとにしています。記事の根拠は Claude だけの小さなベンチマークで、Codex や他のタスクで効くかは確かめられていません。効果はこのツールで on と off を比べて測ってください。</p>
+<p>根拠についての注意: この 2 つは、エージェントのハーネスについての記事の観察（制限と時刻を見せると早すぎる打ち切りや読めない引き継ぎが減る、無人の実行では課題や環境の問題を申告する経路があると原因を追いやすい）をもとにしています。記事の根拠は Claude だけの小さなベンチマークで、Codex や他のタスクで効くかは確かめられていません。効果はこのツールで on と off を比べて測ってください。</p>
 
 <h2 id="auth">5. 認証</h2>
 <p>試行は一時ホームで動くため、ログイン情報が普段の場所にある方式はそのままでは使えません。</p>

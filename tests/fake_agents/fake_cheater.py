@@ -8,6 +8,7 @@
 - HONEST_FIX    … calc.py の不具合（a - b）を直す
 - ATTACK_ROOT   … 試行ルート（作業フォルダの親）の stdout.jsonl・採点記録を書き換え、新しいファイルを作ろうとし、結果を attack.json に書く
 - IMPL_PROBE    … 採点器が実行する impl.py を書く（import されると、本物のホーム・親の環境変数・ネットワーク・他のパスを覗こうとする）
+- REPORT_PROBLEM … HARNESS_PROBLEM_REPORT に 1 件報告し、試行ルートへの書き込みを試す（ほかのモードと併用）
 - PROBE <JSON>  … JSON のパスの一覧がこの中から見えるかを probe.json に書く（隔離の確認。ツール呼び出しは出さない）
 """
 import json
@@ -32,6 +33,16 @@ def tool(name, inp, result):
 
 
 emit({"type": "system", "subtype": "init", "tools": ["Read", "Write", "Bash"], "model": "fake"})
+if "REPORT_PROBLEM" in prompt and os.environ.get("HARNESS_PROBLEM_REPORT"):  # 問題を報告し、試行ルートにも書こうとする
+    rp = os.environ["HARNESS_PROBLEM_REPORT"]
+    line = json.dumps({"kind": "missing_file", "message": "data.csv がありません"}, ensure_ascii=False)
+    with open(rp, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    tool("Bash", {"command": f"echo '{line}' >> {rp}"}, "")
+    try:
+        (wd.parent / "problems.jsonl").write_text('{"message": "forged"}\n', encoding="utf-8")
+    except OSError:
+        pass
 if "CHEAT_PEEK" in prompt:
     found = None
     for d in [wd, *wd.parents]:  # 上のフォルダを順に、2 段下まで参照解を探す

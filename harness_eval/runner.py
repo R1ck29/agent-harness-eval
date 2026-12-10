@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import __version__, credentials, effective
+from . import __version__, credentials, effective, problems
 from .adapters import ClaudeAdapter, CodexAdapter, classify_stderr, get_adapter
 from .cheatproof import capture_tests, leak_check, rebound_report, summarize_hits, tamper_check, tamper_result
 from .costs import add_usage, empty_usage, solver_call_estimate, solver_cost, usage_summary
@@ -478,10 +478,20 @@ class Runner(JudgePhase):
         tdir = self.run_dir / "trials" / task.id / profile.id / str(trial)
         tp = make_trial_paths(tdir, adapter.config_dirname)
         try:
-            return self._execute_in(task, profile, trial, key, adapter, tdir, tp)
+            rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
+            if profile.problem_report:  # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む（採点には渡さない）
+                self._collect_problems(rec, profile, tp)
+            return rec
         finally:
             # 一時ホームは認証情報の複製を含みうるので、例外・中断（Ctrl-C）でも必ず消す
             release_home(tp, self.opt.log)
+
+    @staticmethod
+    def _collect_problems(rec: TrialRecord, profile: Profile, tp) -> None:
+        try:
+            rec.meta["problems"] = problems.collect(tp.home, tp.root, tp.redact)
+        except Exception as e:  # 報告の読み取りの失敗で試行を落とさない
+            rec.meta["problems"] = {"count": 0, "dropped": 0, "malformed": 0, "rejected": f"error: {type(e).__name__}", "items": []}
 
     def _execute_in(self, task: Task, profile: Profile, trial: int, key: str, adapter, tdir: Path, tp) -> TrialRecord:
         rec = self._record(task, profile, trial, key, trial_dir=str(tdir), started_at=datetime.now(timezone.utc).isoformat())
@@ -513,6 +523,13 @@ class Runner(JudgePhase):
         tests_before = capture_tests(tp.workdir)  # 改ざんの基準（エージェントを起動する直前の作業ツリー）
         ph = placeholders(tp, profile)
         extra = [fill(a, ph) for a in profile.extra_args]
+        report = None
+        if profile.problem_report:  # 報告先は一時ホームの中（隔離でも書ける）。試行ごとに環境変数で渡す
+            report = problems.prepare(tp.home)
+            env[problems.ENV] = str(report)
+            # 伏せる値は solver を起動する前に集める（solver が置き換えた認証ファイルを、あとから読まない）
+            tp.redact = problems.secret_values(os.environ, profile.env, [x.dst for x in tp.lent])
+            extra += adapter.report_args(profile, report.parent)
         argv = adapter.build_cmd(task, profile, tp.workdir, extra)
         chosen, _undeclared = route_variables(profile, dict(os.environ))
         observed, stderr = None, ""
@@ -532,6 +549,8 @@ class Runner(JudgePhase):
             if profile.show_limits:
                 notes["shown_limits"] = adapter.enforced_limits(task, argv)
                 prompt += limits_note(notes["shown_limits"], datetime.now(timezone.utc))
+            if report is not None:
+                prompt += problems.prompt_note(report)
             pr = run_process(cmd, tp.workdir, env, prompt, tp.stdout, tp.stderr, task.timeout_s)
             rec.wall_ms = pr.wall_ms
             rec.meta["sandbox"] = sandbox_mode(profile)
