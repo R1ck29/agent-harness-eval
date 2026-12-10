@@ -33,6 +33,7 @@ from .costs import add_usage, empty_usage, solver_call_estimate, solver_cost, us
 from .graders import JudgeConfig, blocks_score, grade_all, judge_content, rescore
 from .judge_phase import JudgePhase
 from .judging import FAMILIES, JudgeSettings, make_settings
+from .limits import limits_note
 from .isolation import (LOG_LIMIT, fresh_dir, ancestor_instructions, build_env, bwrap_problem, copy_credentials, fill, kill_running, make_trial_paths,
                         placeholders, release_home, replace_text, route_signature, route_variables, run_install,
                         run_process, sandbox_cmd, sandbox_mode, snapshot)
@@ -515,6 +516,7 @@ class Runner(JudgePhase):
         argv = adapter.build_cmd(task, profile, tp.workdir, extra)
         chosen, _undeclared = route_variables(profile, dict(os.environ))
         observed, stderr = None, ""
+        notes: dict[str, Any] = {}  # 既定 off の追加機能（show_limits）が試行に示したもの。off なら記録に何も足さない
         try:
             if profile.agent == "codex" and not self.interrupted.is_set():
                 # 読み込みだけを調べる費用 0 のコマンドは、試行の環境を使ってホスト側で実行する
@@ -526,7 +528,11 @@ class Runner(JudgePhase):
                 rec.valid, rec.error = False, {"type": "interrupted", "message": "Ctrl-C で中断"}
                 return rec
             cmd = sandbox_cmd(argv, tp, env, profile, n_exe=len(adapter.exe)) if sandbox_mode(profile) == "bwrap" else argv
-            pr = run_process(cmd, tp.workdir, env, task.prompt, tp.stdout, tp.stderr, task.timeout_s)
+            prompt = task.prompt
+            if profile.show_limits:
+                notes["shown_limits"] = adapter.enforced_limits(task, argv)
+                prompt += limits_note(notes["shown_limits"], datetime.now(timezone.utc))
+            pr = run_process(cmd, tp.workdir, env, prompt, tp.stdout, tp.stderr, task.timeout_s)
             rec.wall_ms = pr.wall_ms
             rec.meta["sandbox"] = sandbox_mode(profile)
             if pr.log_truncated or any(log.is_file() and log.stat().st_size > _SOLVER_LOG_LIMIT for log in (tp.stdout, tp.stderr)):
@@ -573,6 +579,7 @@ class Runner(JudgePhase):
         rec.num_turns, rec.tokens = parsed.num_turns, parsed.tokens
         rec.meta, rec.warnings, rec.skill_detection = parsed.meta, parsed.warnings, parsed.skill_detection
         rec.meta["sandbox"] = sandbox_mode(profile)
+        rec.meta.update(notes)
         leak = leak_check(rec.tool_calls, "\n".join(out_lines), tdir, self._protected(task), self._sandbox_allow(profile, tp),
                           task.canaries, task.leak_patterns, path_env=env.get("PATH") or "")
         if leak["warnings"]:

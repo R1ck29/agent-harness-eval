@@ -138,6 +138,10 @@ class _Adapter:
     def version_cmd(self) -> list[str]:
         return self.exe + ["--version"]
 
+    def enforced_limits(self, task: Task, argv: list[str]) -> dict[str, Any]:
+        """試行に実際に掛かる制限（show_limits で示す）。制限時間は runner が両方の CLI で強制する。"""
+        return {"timeout_s": task.timeout_s}
+
 
 # ---------------------------------------------------------------- Claude Code
 class ClaudeAdapter(_Adapter):
@@ -164,6 +168,18 @@ class ClaudeAdapter(_Adapter):
         if profile.isolation_settings:
             cmd += ["--settings", json.dumps(CLAUDE_ISOLATION_SETTINGS)]
         return cmd + (profile.extra_args if extra_args is None else extra_args)
+
+    def enforced_limits(self, task: Task, argv: list[str]) -> dict[str, Any]:
+        """起動コマンドに実際に渡したフラグから読む（extra_args で後から上書きしたら、後の値）。渡していなければ示さない。"""
+        out = super().enforced_limits(task, argv)
+        for flag, key, conv in (("--max-turns", "max_turns", int), ("--max-budget-usd", "max_budget_usd", float)):
+            vals = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
+            if vals:
+                try:
+                    out[key] = conv(vals[-1])
+                except ValueError:
+                    pass  # 読めない値は示さない（CLI がどう扱うか分からない）
+        return out
 
     def judge_cmd(self, model: str | None, in_place: bool = False) -> list[str]:
         cmd = self.exe + ["-p", "--output-format", "json", "--max-turns", "1",

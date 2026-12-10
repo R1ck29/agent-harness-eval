@@ -76,7 +76,9 @@ PROFILE_KEYS = {"id", "description", "agent", "model", "executable", "isolate_ho
                 "install", "env", "env_unset", "extra_args", "permission_mode",
                 "codex_sandbox", "pricing", "hash_paths", "copy_credentials", "credentials",
                 "isolation_settings", "billing", "inherit_env", "sandbox", "sandbox_ro",
-                "preflight", "components", "trust_workdir"}
+                "preflight", "components", "trust_workdir", "show_limits"}
+# 既定 off の追加機能。off（書かない・false）のときはプロファイルのハッシュに入れない（既存の結果・キャッシュと同じ値のまま）
+OPT_IN_KEYS = ("show_limits",)
 CREDENTIAL_MODES = ("in_place",)  # 判定役（--judge-profile）専用。解く側のプロファイルに書くと Runner が止める
 SANDBOXES = ("bwrap", "off")  # bwrap: Linux で試行を隔離する（既定）／ off: 隔離しない（結果に記録し、verdict が警告する）
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -231,6 +233,7 @@ class Profile:
     components: list[str] = field(default_factory=list)  # このプロファイルが入れるハーネス部品（タスクの coverage と対応）
     raw: dict[str, Any] = field(default_factory=dict)
     trust_workdir: bool = True
+    show_limits: bool = False  # true: 試行のプロンプトに、実際に強制している制限と時刻の目安を足す（limits.py）
 
     @property
     def base_dir(self) -> Path:
@@ -249,7 +252,7 @@ class Profile:
     def _hash_of(self, slot: str, excluded: tuple[str, ...]) -> str:
         if slot in self.__dict__:
             return self.__dict__[slot]
-        raw = {k: v for k, v in self.raw.items() if k not in excluded}
+        raw = {k: v for k, v in self.raw.items() if k not in excluded and not (k in OPT_IN_KEYS and v is False)}
         raw["trust_workdir"] = self.trust_workdir
         h = hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False).encode())
         srcs = [step["copy"] for step in self.install if "copy" in step] + list(self.hash_paths)
@@ -474,6 +477,9 @@ def load_profile(path: Path) -> Profile:
             raise SpecError(f"{path}: credentials: in_place と copy_credentials: true は同時に使えません")
         if not d.get("isolate_home", True):
             raise SpecError(f"{path}: credentials: in_place には isolate_home: true（既定）が要ります（本物の HOME を判定に見せないため）")
+    for key in OPT_IN_KEYS:
+        if not isinstance(d.get(key, False), bool):
+            raise SpecError(f"{path}: {key} は true / false のどちらか")
     sandbox = d.get("codex_sandbox", "workspace-write")
     if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
         raise SpecError(f"{path}: codex_sandbox は read-only / workspace-write / danger-full-access")
@@ -490,7 +496,7 @@ def load_profile(path: Path) -> Profile:
         sandbox=sbx, sandbox_ro=_str_list(path, "sandbox_ro", d.get("sandbox_ro")),
         preflight=_preflight(path, d.get("preflight")),
         components=_str_list(path, "components", d.get("components")), raw=d,
-        trust_workdir=bool(d.get("trust_workdir", True)),
+        trust_workdir=bool(d.get("trust_workdir", True)), show_limits=d.get("show_limits", False),
     )
 
 

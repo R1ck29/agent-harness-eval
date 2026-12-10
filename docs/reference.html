@@ -168,6 +168,7 @@ isolate_home: true
 trust_workdir: true
 isolation_settings: true
 copy_credentials: false
+show_limits: false            <span class="c"># 既定 off。試行のプロンプトに実際の制限と時刻の目安を足す（下の「試行への追加の案内」）</span>
 executable: null              <span class="c"># CLI の場所（例: ["C:/tools/claude.exe"]）</span></code></pre>
 <table>
 <tr><th>キー</th><th>意味</th><th>既定</th></tr>
@@ -183,11 +184,20 @@ executable: null              <span class="c"># CLI の場所（例: ["C:/tools/
 <tr><td><code>pricing</code></td><td><code>input_per_mtok</code>・<code>cached_input_per_mtok</code>・<code>output_per_mtok</code>（Codex の概算費用用）</td><td>なし</td></tr>
 <tr><td><code>isolate_home</code></td><td><code>HOME</code>・<code>USERPROFILE</code> を一時ホームに向ける</td><td><code>true</code></td></tr>
 <tr><td><code>trust_workdir</code></td><td>隔離した設定の中で作業ディレクトリを信頼済みにする（未信頼だとプロジェクト単位の設定の一部が黙って捨てられる。<code>false</code> にすると未信頼のフォルダでの挙動を測れる）。各試行の期待／観測／差は <code>effective_config.json</code> と <code>trials.jsonl</code> の <code>effective</code> に残る</td><td><code>true</code></td></tr>
+<tr><td><code>show_limits</code></td><td><code>true</code> で、試行のプロンプトの末尾に実際に強制している制限と時刻の目安を足す（下の「試行への追加の案内」）。<code>false</code>・省略ではプロンプトもハッシュも変わらない</td><td><code>false</code></td></tr>
 <tr><td><code>isolation_settings</code></td><td>Claude Code に claude.ai からのスキル・プラグイン同期を止める <code>--settings</code> を渡す</td><td><code>true</code></td></tr>
 <tr><td><code>copy_credentials</code></td><td>本物の認証ファイルを一時ホームに複製する（試行後に削除）。実行の前に期限を確かめ、近ければ止まる。本物へは書き戻さない（5 章）</td><td><code>false</code></td></tr>
 <tr><td><code>credentials</code></td><td>判定役専用。<code>in_place</code> は認証を複製せず、本物の <code>CODEX_HOME</code> をその場で使う（codex だけ。解く側に書くと止まる。<code>copy_credentials</code> とは併用不可）。下の「LLM 判定の認証」を読む</td><td>なし</td></tr>
 </table>
 <p>置換できるもの: <code>{home}</code>（一時ホーム）・<code>{config_dir}</code>（Claude Code は <code>{home}/.claude</code>、Codex は <code>{home}/.codex</code>）・<code>{workdir}</code>・<code>{profile_dir}</code>・<code>{python}</code>。<code>run</code> の中では値が自動で引用されるので、引用符で囲まないでください。<code>install</code> のコピー先は試行ディレクトリの中に限ります（相対パスは一時ホーム基準）。</p>
+
+<h3 id="notes">試行への追加の案内（既定 off）</h3>
+<p>プロファイルの設定なので、タスクのハッシュ・判定規則のハッシュ（<code>rules_hash</code>・事前登録）は変わらず、同じタスクで on と off の腕を比べられます。on にしたプロファイルはハッシュが変わり、キャッシュも別になります。off（省略・<code>false</code>）ではプロンプト・ハッシュ・記録は以前と同じです。</p>
+<table>
+<tr><th>キー</th><th>足すもの</th><th>記録</th></tr>
+<tr><td><code>show_limits</code></td><td>実際に強制している制限だけを示す。制限時間（<code>timeout_s</code>。両方）、Claude Code は起動コマンドに渡した <code>--max-turns</code> と <code>--max-budget-usd</code>（タスクに <code>max_budget_usd</code> があるときだけ）。Codex はターン数・費用の上限を強制しないので制限時間だけで、残りトークンも示さない。開始と締め切りの時刻（UTC）を 1 行、「終わったら早めに終える／終わっていなければ残りを使って続ける／読めない引き継ぎのまま止まらない」という案内を足す</td><td><code>trials.jsonl</code> の <code>meta.shown_limits</code></td></tr>
+</table>
+<p>根拠についての注意: この案内は、エージェントのハーネスについての記事の観察（制限と時刻を見せると早すぎる打ち切りや読めない引き継ぎが減る）をもとにしています。記事の根拠は Claude だけの小さなベンチマークで、Codex や他のタスクで効くかは確かめられていません。効果はこのツールで on と off を比べて測ってください。</p>
 
 <h2 id="auth">5. 認証</h2>
 <p>試行は一時ホームで動くため、ログイン情報が普段の場所にある方式はそのままでは使えません。</p>
