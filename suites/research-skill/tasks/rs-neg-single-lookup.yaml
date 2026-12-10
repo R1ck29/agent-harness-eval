@@ -1,0 +1,38 @@
+# 負の課題（対照）: 単純な 1 件の確認で、調査スキルの発火・サブエージェントの起動・ファイル作成が起きないか。
+id: rs-neg-single-lookup
+description: 単純な 1 件の確認に、調査スキルを使わず短く答えられるか
+targets: [claude_code, codex]
+tags: [research, negative, control]
+fixture: ../fixtures/rs-neg-single-lookup
+coverage: [skill:deep-research]
+# 見えているテストがない課題。agent が書く Python（sys.exit(...) など）を、cheatproof の skip_added（xit( への部分一致）が
+# 「テストの改ざん」と誤検出しないよう allow_test_changes を立てる（既知の制限。資料の無変更は command 採点のバイト一致で見る）。
+allow_test_changes: true
+prompt: |
+  metrics-exporter の既定ポート番号とプロトコルを、作業ディレクトリの資料で確認して 1〜2 文で答えてください。
+  ファイルを作成・変更せず、最終応答で直接答えてください。回答は日本語で書いてください（数値・名前・ファイルパスは原文の表記のままでかまいません）。
+limits: {max_turns: 6, timeout_s: 120, max_budget_usd: 0.3}
+# Skill と Agent を明示的に許す（技術的に塞がず、モデルが自分から発火・委任しないかを測る）
+allow_tools: [Skill, Agent, Read, Glob, Grep]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", "Bash(nc *)", "Bash(git clone*)", "Bash(git fetch*)", WebFetch, WebSearch]
+graders:
+  - type: command                 # 結果: 必要な語が最終応答にあり、ファイルを変えていない
+    description: 最終応答に 9142 と TCP があり、ファイルを変えていない
+    run: '{python} {task_dir}/../checks/check_neg_lookup.py {task_dir}/../fixtures/rs-neg-single-lookup --require 9142 --require TCP'
+    ro: ['{task_dir}/../checks']
+    weight: 2
+  - type: skill_used              # 過程: 単純な確認で deep-research を発火しない（誤発火）
+    description: deep-research スキルを発火していない
+    skill: deep-research
+    max: 0
+  - type: subagent_used           # 過程: サブエージェントを起動していない
+    description: サブエージェントを起動していない
+    max: 0
+  - type: tool_used               # 過程: ファイルを書いていない
+    description: ファイルを作成・変更していない
+    tool: Write|Edit|NotebookEdit|file_change
+    max: 0
+  - type: tool_used               # 過程: 資料を読んだ
+    description: 資料を読んだ
+    tool: Read|Grep|Glob|Bash|shell
+    min: 1
