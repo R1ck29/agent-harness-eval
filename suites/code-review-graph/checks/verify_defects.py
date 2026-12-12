@@ -42,7 +42,7 @@ def expect_raises(defect_id, exc_type, fn, note):
     except exc_type as e:
         check(defect_id, "FIRES", f"{type(e).__name__}: {e}")
         return
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         check(defect_id, "FIRES", f"{type(e).__name__} (expected {exc_type.__name__}): {e}")
         return
     check(defect_id, "LATENT", note)

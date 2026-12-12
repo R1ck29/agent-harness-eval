@@ -147,7 +147,7 @@ def cluster_bootstrap(pairs: list[tuple[list[bool], list[bool]]], confidence: fl
     n = len(pairs)
     if n == 0:
         return None, None, None
-    rate = lambda xs: sum(xs) / len(xs)  # noqa: E731
+    rate = lambda xs: sum(xs) / len(xs)
     est = mean(rate(c) - rate(b) for b, c in pairs)
     if n == 1 and all(len(b) < 2 and len(c) < 2 for b, c in pairs):
         return est, None, None

@@ -27,7 +27,7 @@ from typing import Any
 try:
     import fcntl  # POSIX だけ。Windows はプロセス内のロックだけ
 except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
+    fcntl = None
 
 # 試行の中で更新が起きないよう、実行の前に残っていてほしい期限（アクセストークン）と、最終更新の古さの上限
 MIN_REMAINING_S = 2 * 3600
@@ -169,7 +169,7 @@ class _FileLock:
     def __exit__(self, *exc: Any) -> None:
         try:
             if self.fh is not None:
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)  # type: ignore[union-attr]
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
                 self.fh.close()
         finally:
             _LOCK.release()

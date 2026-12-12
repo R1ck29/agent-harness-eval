@@ -476,7 +476,7 @@ def _header_nodes(node: ast.AST) -> list[ast.AST]:
     out: list[ast.AST] = list(getattr(node, "decorator_list", []))
     if isinstance(node, ast.ClassDef):
         return out + list(node.bases) + [k.value for k in node.keywords]
-    a = node.args  # type: ignore[attr-defined]
+    a = node.args
     out += [*a.defaults, *(d for d in a.kw_defaults if d is not None)]
     out += [x.annotation for x in (*a.posonlyargs, *a.args, a.vararg, *a.kwonlyargs, a.kwarg) if x is not None and x.annotation]
     ret = getattr(node, "returns", None)
@@ -655,7 +655,7 @@ class _PureAddition:
 
     def same(self, old: ast.stmt, new: ast.stmt, owner: ast.ClassDef | None) -> bool:
         if isinstance(old, ast.ClassDef) and isinstance(new, ast.ClassDef):
-            head = lambda c: ast.dump(ast.ClassDef(c.name, c.bases, c.keywords, [], c.decorator_list), include_attributes=False)  # noqa: E731
+            head = lambda c: ast.dump(ast.ClassDef(c.name, c.bases, c.keywords, [], c.decorator_list), include_attributes=False)
             return head(old) == head(new) and self.ok(old.body, new.body, old)
         if owner is None and isinstance(old, ast.ImportFrom) and isinstance(new, ast.ImportFrom) \
                 and (old.module, old.level) == (new.module, new.level):
@@ -1501,7 +1501,7 @@ def _baseline_test_positions(path: str, text: str, dumps: dict[str, str] | None 
         tree = ast.parse(text)
     except SyntaxError:
         return {}
-    first = lambda n: min([n.lineno, *(d.lineno for d in n.decorator_list)])  # noqa: E731
+    first = lambda n: min([n.lineno, *(d.lineno for d in n.decorator_list)])
     out: dict[str, int] = {}
     if _test_false(tree.body):  # モジュールの `__test__ = False`: pytest は何も集めない
         return out
@@ -1892,7 +1892,7 @@ def _known_wrapper_digests(root: Path, before: dict[str, str], *, callables: boo
     原則として基準ソース（before[path]）のダイジェストと照合する。例外は非テストファイルの既存 `@wraps` 付き入れ子デコレータのみ
     （プロジェクト内デコレータ本体の正当な修正を許す r7 仕様）。with_qual なら末尾に qualname を足した 4 つ組にする。"""
     defs_fn = _all_fn_defs if all_fns else (_callable_class_defs if callables else _nested_defs)
-    first = lambda n: min([n.lineno, *(d.lineno for d in getattr(n, "decorator_list", []))])  # noqa: E731
+    first = lambda n: min([n.lineno, *(d.lineno for d in getattr(n, "decorator_list", []))])
     out: set[tuple[Any, ...]] = set()
     for path, text in before.items():
         if not path.endswith(".py"):

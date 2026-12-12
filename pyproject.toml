@@ -51,5 +51,5 @@ line-length = 140
 extend-exclude = ["suites/*/fixtures", "suites/*/references"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "B"]
+select = ["E4", "E7", "E9", "F", "B", "RUF100"]  # RUF100: a noqa that suppresses nothing is a stale constraint; delete it
 ignore = ["E731", "E741"]  # 短い lambda と変数名 l はこのコードベースの書き方
