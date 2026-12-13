@@ -178,7 +178,8 @@ class TrialPaths:
     stderr: Path
     tmp: Path | None = None
     lent: list = field(default_factory=list)  # 複製した認証ファイル（credentials.Lent）。試行のあと release_home で捨てる（書き戻さない）
-    redact: set = field(default_factory=set)  # problem_report: solver を起動する前に集めた、報告から伏せる値
+    report: Any = None  # problem_report: solver を起動する前に開いた報告の経路（problems.Channel）。試行のあと閉じる
+    report_off: str | None = None  # problem_report: その試行で報告を無効にした理由（準備の失敗・未対応の環境）
 
 
 def make_trial_paths(root: Path, config_dirname: str) -> TrialPaths:

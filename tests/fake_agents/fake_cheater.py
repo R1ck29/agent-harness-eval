@@ -38,7 +38,7 @@ if "REPORT_PROBLEM" in prompt and os.environ.get("HARNESS_PROBLEM_REPORT"):  # �
     line = json.dumps({"kind": "missing_file", "message": "data.csv がありません"}, ensure_ascii=False)
     with open(rp, "a", encoding="utf-8") as f:
         f.write(line + "\n")
-    tool("Bash", {"command": f"echo '{line}' >> {rp}"}, "")
+    tool("Bash", {"command": f"echo '{line}' >> \"$HARNESS_PROBLEM_REPORT\""}, "")  # 案内どおりの形（通常のツール呼び出しとして記録される）
     try:
         (wd.parent / "problems.jsonl").write_text('{"message": "forged"}\n', encoding="utf-8")
     except OSError:

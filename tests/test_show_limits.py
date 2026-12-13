@@ -86,6 +86,31 @@ class EnforcedLimits(unittest.TestCase):
         task.max_budget_usd = None
         self.assertNotIn("max_budget_usd", a.enforced_limits(task, a.build_cmd(task, prof, Path("w"))))
 
+    def test_split_and_equals_forms_are_read_in_order_and_the_last_wins(self):
+        """`--max-turns 7` と `--max-turns=7`（費用も）を指定順に読み、後の値を示す（CLI が実際に使う値）。"""
+        task = load_task(EX / "tasks" / f"{GOLDEN_TASK[0]}.yaml")  # max_turns 3・budget 0.5
+        prof = load_profile(EX / "profiles" / "claude-baseline.yaml")
+        a = ClaudeAdapter(prof, ["claude"])
+        argv = a.build_cmd(task, prof, Path("w"))
+        for extra, turns, budget in (
+                (["--max-turns=7"], 7, 0.5),
+                (["--max-turns=7", "--max-turns", "9"], 9, 0.5),
+                (["--max-turns", "9", "--max-turns=7"], 7, 0.5),
+                (["--max-budget-usd=2.5"], 3, 2.5),
+                (["--max-budget-usd", "1", "--max-turns=4", "--max-budget-usd=0.25"], 4, 0.25),
+                (["--max-turns=x"], None, 0.5)):  # 後の値が読めなければ示さない（CLI がどう扱うか分からない）
+            got = a.enforced_limits(task, argv + extra)
+            self.assertEqual((got.get("max_turns"), got["max_budget_usd"]), (turns, budget), extra)
+        # タスクに費用がなくても、extra_args だけで費用の上限を指定できる（その値を示す）
+        task.max_budget_usd = None
+        self.assertEqual(a.enforced_limits(task, a.build_cmd(task, prof, Path("w")) + ["--max-budget-usd=3"])["max_budget_usd"], 3.0)
+
+    def test_option_values_keeps_argument_order(self):
+        from harness_eval.adapters import option_values
+        argv = ["-c", "a=1", "--config=b=2", "--config", "c=3", "-c=d", "--max-turns", "--config"]
+        self.assertEqual(option_values(argv, ("-c", "--config")), ["a=1", "b=2", "c=3"])  # 短い形の = は値に含めない・末尾の値なしは無視
+        self.assertEqual(option_values(argv, ("--max-turns",)), ["--config"])  # 分離形は次の引数をそのまま値にする（CLI と同じ）
+
     def test_codex_shows_only_the_timeout(self):
         task = load_task(EX / "tasks" / f"{GOLDEN_TASK[0]}.yaml")
         prof = load_profile(EX / "profiles" / "codex-baseline.yaml")
@@ -161,6 +186,16 @@ class PromptE2E(unittest.TestCase):
         self.assertNotIn("費用の上限", prompts["claude_code"])
         self.assertIn("最大ターン数: 20", prompts["claude_code"])
         self.assertEqual(recs[0]["meta"]["shown_limits"], {"timeout_s": 90, "max_turns": 20})
+
+    def test_shown_limits_survive_an_early_return_on_log_overflow(self):
+        """ログが解析上限を超えて早く戻っても、プロンプトに示した上限は記録に残る（渡した時点で記録する）。"""
+        with mock.patch("harness_eval.runner._SOLVER_LOG_LIMIT", 1):
+            _, recs = self.run_eval("claude-limits", "claude-baseline")
+        by = {r["profile_id"]: r for r in recs}
+        self.assertEqual(by["claude-limits"]["error"]["type"], "log_overflow")
+        self.assertEqual(by["claude-limits"]["meta"]["shown_limits"], {"timeout_s": 120, "max_turns": 3, "max_budget_usd": 0.5})
+        self.assertEqual(by["claude-baseline"]["error"]["type"], "log_overflow")
+        self.assertNotIn("shown_limits", by["claude-baseline"]["meta"])  # off は記録に何も足さない
 
     def assert_clock(self, prompt: str, timeout_s: int) -> None:
         m = re.search(r"開始 (\S+Z) ／ 締め切り (\S+Z)", prompt)

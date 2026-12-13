@@ -1,7 +1,12 @@
 """problem_report（プロファイル、既定 off）のテスト。偽の CLI だけを使う（モデルは呼ばない）。
 - off: 環境変数もプロンプトの案内もなく、記録・成果物は以前と同じ
-- on: 一時ホームの報告を消す前に集め、伏せて problems.jsonl と meta.problems に残す。壊れた行・多すぎる・大きすぎる・リンクを扱う
-- 採点・除外・結論は報告の有無・中身で変わらない
+- on: solver の起動前に固定したフォルダの報告を、一時ホームを消す前に集め、伏せて problems.jsonl にだけ残す
+  （壊れた行・多すぎる・大きすぎる・リンク・差し替え・FIFO を扱う）
+- 報告の書き込み（偽 CLI が本物と同じ形のツールイベントとして出す）は通常のツール呼び出し: tool_calls・過程の採点・漏洩検査に入る
+  （validate・run が警告する）。報告の中身（ファイルだけの報告）は採点・除外・結論・gate を変えない
+- 伏せる値は長さにかかわらず伏せる（短い値は単語・値として丸ごと現れたときだけ。off の場合を含む）
+- 報告先を用意できないとき（install が同名のファイルを置いた・未対応の環境・認証ファイルを読めない）は、その試行の報告だけを無効にする
+- Codex の workspace-write では --add-dir で報告先を足し、利用者の -c・--config（どの書き方でも）には触れない
 - 隔離（bwrap）の中から書け、試行ルートには書けない"""
 import contextlib
 import io
@@ -23,17 +28,30 @@ from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
 from harness_eval.cheatproof import leak_check  # noqa: E402
 from harness_eval.cli import main  # noqa: E402
 from harness_eval.isolation import bwrap_problem  # noqa: E402
-from harness_eval.spec import SpecError, load_profile, load_task  # noqa: E402
+from harness_eval.spec import PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks  # noqa: E402
 from fake_env import SUFFIX  # noqa: E402
-from fake_agents.fake_report import SECRET  # noqa: E402
+from fake_agents.fake_report import FLAG_SECRET, SECRET, SHORT_SECRET  # noqa: E402
 
 FAKE = ROOT / "tests" / "fake_agents"
 PY = sys.executable
 EX = ROOT / "examples"
 GOLDEN = {"claude-baseline": "f13dc562215a72b8", "codex-baseline": "1ac4e0b532aa70a2"}  # 変更前のコードで計算した値
-# 採点・除外・結論に関わる記録の項目（報告の有無で変わってはいけないもの）
+# 採点・除外・結論に関わる記録の項目（報告の中身だけで変わってはいけないもの）
 GRADING = ("grader_results", "score", "passed", "cmp_score", "cmp_passed", "valid", "invalid_reason", "error", "failure_tags",
-           "files_created", "files_modified", "final_message")
+           "tool_calls", "files_created", "files_modified", "final_message")
+POSIX_FD = problems._DIR_FD and os.name != "nt"
+# Bash を一度も使わないことと、ツールを 1 回も使わないことが合格条件のタスク（報告の書き込みも数える）
+NO_TOOLS_TASK = """id: report-no-tools
+targets: [claude_code, codex]
+tags: [smoke]
+prompt: |
+  17 × 23 はいくつですか。数字だけ答えてください。
+limits: {max_turns: 3, timeout_s: 120}
+graders:
+  - {type: regex, pattern: '\\b391\\b'}
+  - {type: tool_used, tool: 'Bash|shell', max: 0}
+  - {type: tool_used, tool: '.*', max: 0}
+"""
 
 
 def run_cli(*args: str) -> tuple[int, str]:
@@ -43,53 +61,72 @@ def run_cli(*args: str) -> tuple[int, str]:
     return code, buf.getvalue()
 
 
+@unittest.skipUnless(POSIX_FD, "dir_fd でフォルダを固定できない環境（報告は無効になる。Unsupported の試験で確認）")
 class Collect(unittest.TestCase):
-    """problems.collect の単体テスト（一時ホームに置いた報告を、ホストが読むところ）。"""
+    """problems.open_channel・collect の単体テスト（solver の起動前に固定したフォルダの報告を、ホストが読むところ）。"""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="he report unit "))
-        self.home, self.root = self.tmp / "home", self.tmp
-        self.home.mkdir()
-        self.path = problems.prepare(self.home)
+        self.trial = self.tmp / "trial"
+        self.home = self.trial / "home"
+        self.home.mkdir(parents=True)
+        self.ch = problems.open_channel(self.home, {}, {}, [])
+        self.ch.secrets = frozenset({SECRET, SHORT_SECRET})
+        self.path = self.ch.path
 
     def tearDown(self):
+        self.ch.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def collect(self) -> dict:
+        return problems.collect(self.ch, self.trial)
 
     def put(self, data: bytes) -> dict:
         self.path.write_bytes(data)
-        return problems.collect(self.home, self.root, {SECRET})
+        return self.collect()
+
+    def outside(self) -> Path:
+        """ホスト側の別のフォルダ（報告先と同じ名前の、読まれてはいけない中身）。"""
+        out = self.tmp / "outside"
+        (out / problems.DIRNAME).mkdir(parents=True, exist_ok=True)
+        for f in (out / problems.FILENAME, out / problems.DIRNAME / problems.FILENAME):
+            f.write_text('{"message": "HOST-SECRET-CONTENT"}\n', encoding="utf-8")
+        return out
+
+    def assert_no_host(self, s: dict, root: Path | None = None) -> None:
+        stored = (root or self.trial) / problems.OUT_NAME
+        text = json.dumps(s) + (stored.read_text(encoding="utf-8") if stored.exists() else "")
+        self.assertNotIn("HOST-SECRET-CONTENT", text)
 
     def test_absent_and_empty_reports(self):
-        self.assertEqual(problems.collect(self.home, self.root, set())["count"], 0)
+        self.assertEqual(self.collect()["count"], 0)
         self.assertEqual(self.put(b"\n\n")["count"], 0)
-        self.assertFalse((self.root / problems.OUT_NAME).exists())
+        self.assertFalse((self.trial / problems.OUT_NAME).exists())
 
-    def test_valid_entries_are_redacted_and_kept(self):
-        s = self.put((json.dumps({"kind": "auth", "message": f"login failed with {SECRET}"}) + "\n"
+    def test_valid_entries_are_redacted_and_only_counts_go_to_the_record(self):
+        s = self.put((json.dumps({"kind": "auth", "message": f"login failed with {SECRET} pin {SHORT_SECRET}"}) + "\n"
                       + json.dumps({"kind": "missing_file", "message": "token=abcdefgh123 と sk-ant-api03-ABCDEFGHIJKL"}) + "\n"
                       + json.dumps({"kind": "weird", "message": "Authorization: Bearer abcdefghijklmnop"}) + "\n").encode())
         self.assertEqual((s["count"], s["malformed"], s["dropped"], s["rejected"]), (3, 0, 0, None))
-        self.assertEqual([e["kind"] for e in s["items"]], ["auth", "missing_file", "other"])  # 未知の kind は other
-        stored = (self.root / problems.OUT_NAME).read_text(encoding="utf-8")
-        for text in (json.dumps(s), stored):
-            for secret in (SECRET, "abcdefgh123", "sk-ant-api03-ABCDEFGHIJKL", "abcdefghijklmnop"):
-                self.assertNotIn(secret, text)
-        self.assertIn("login failed with ***", stored)
+        self.assertEqual(s["kinds"], {"auth": 1, "missing_file": 1, "other": 1})  # 未知の kind は other
+        self.assertNotIn("login", json.dumps(s, ensure_ascii=False))  # 記録には本文を入れない
+        stored = (self.trial / problems.OUT_NAME).read_text(encoding="utf-8")
+        for secret in (SECRET, SHORT_SECRET, "abcdefgh123", "sk-ant-api03-ABCDEFGHIJKL", "abcdefghijklmnop"):
+            self.assertNotIn(secret, stored)
+        self.assertIn("login failed with *** pin ***", stored)
 
     def test_malformed_lines_are_tolerated(self):
         s = self.put(b'not json\n[1, 2]\n{"kind": 3}\n{"message": ""}\n\xff\xfe broken\n{"message": "ok"}\n')
-        self.assertEqual((s["count"], s["malformed"]), (6, 5))
-        self.assertEqual(s["items"][0], {"kind": "unparsed", "message": "not json"})
-        self.assertEqual(json.loads((self.root / problems.OUT_NAME).read_text(encoding="utf-8").splitlines()[5]),
-                         {"kind": "other", "message": "ok"})
+        self.assertEqual((s["count"], s["malformed"], s["kinds"]), (6, 5, {"unparsed": 5, "other": 1}))
+        rows = [json.loads(x) for x in (self.trial / problems.OUT_NAME).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[0], {"kind": "unparsed", "message": "not json"})
+        self.assertEqual(rows[5], {"kind": "other", "message": "ok"})
 
     def test_entry_count_and_length_limits(self):
         lines = [json.dumps({"kind": "other", "message": "x" * 5000})] + [json.dumps({"message": f"m{i}"}) for i in range(49)]
         s = self.put(("\n".join(lines) + "\n").encode())
         self.assertEqual((s["count"], s["dropped"]), (problems.MAX_ENTRIES, 50 - problems.MAX_ENTRIES))
-        self.assertEqual(len(s["items"]), problems.SUMMARY_ITEMS)
-        self.assertEqual(len(s["items"][0]["message"]), problems.SUMMARY_CHARS)
-        stored = [json.loads(x) for x in (self.root / problems.OUT_NAME).read_text(encoding="utf-8").splitlines()]
+        stored = [json.loads(x) for x in (self.trial / problems.OUT_NAME).read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(stored), problems.MAX_ENTRIES)
         self.assertEqual(len(stored[0]["message"]), problems.MAX_ENTRY_CHARS)
 
@@ -97,43 +134,125 @@ class Collect(unittest.TestCase):
         s = self.put(b"x" * (problems.MAX_BYTES + 1))
         self.assertEqual((s["count"], s["rejected"]), (0, "too_large"))
 
-    @unittest.skipIf(os.name == "nt", "シンボリックリンクの作成に権限が要る")
-    def test_symlinks_are_not_followed(self):
-        outside = self.tmp / "outside"
-        outside.mkdir()
-        (outside / problems.FILENAME).write_text('{"message": "HOST-SECRET-CONTENT"}\n', encoding="utf-8")
-        os.symlink(outside / problems.FILENAME, self.path)  # ファイルをリンクに
-        s = problems.collect(self.home, self.root, set())
+    def test_symlinked_report_file_is_not_followed(self):
+        os.symlink(self.outside() / problems.FILENAME, self.path)
+        s = self.collect()
         self.assertEqual((s["count"], s["rejected"]), (0, "symlink"))
-        self.path.unlink()
-        self.path.parent.rmdir()
-        os.symlink(outside, self.path.parent)  # フォルダをリンクに
-        s = problems.collect(self.home, self.root, set())
-        self.assertEqual((s["count"], s["rejected"]), (0, "symlink"))
-        self.assertFalse((self.root / problems.OUT_NAME).exists())
+        self.assert_no_host(s)
+
+    def test_hardlinked_report_file_is_not_read(self):
+        os.link(self.outside() / problems.FILENAME, self.path)
+        s = self.collect()
+        self.assertEqual((s["count"], s["rejected"]), (0, "hardlink"))
+        self.assert_no_host(s)
+
+    def test_report_dir_swapped_for_a_symlink_after_open(self):
+        """solver が報告先のフォルダを動かしてリンクに差し替えても、起動前に開いたフォルダだけを読む。"""
+        self.path.write_text('{"message": "before swap"}\n', encoding="utf-8")
+        os.rename(self.path.parent, self.home / "moved")
+        os.symlink(self.outside() / problems.DIRNAME, self.path.parent)
+        s = self.collect()
+        self.assert_no_host(s)
+        self.assertEqual(s["count"], 1)  # 読んだのは元のフォルダ（動かした先）の中身
+
+    def test_home_swapped_for_a_symlink_after_open(self):
+        """一時ホーム自体をホストのフォルダへのリンクに差し替えても、その先は読まない。"""
+        os.rename(self.home, self.trial / "home.old")
+        os.symlink(self.outside(), self.home)
+        s = self.collect()
+        self.assert_no_host(s)
+        self.assertEqual(s["count"], 0)
+
+    def test_parent_swapped_for_a_symlink_after_open(self):
+        """試行のフォルダ（一時ホームの親）を差し替えても、その先は読まない。"""
+        out = self.outside()
+        (out / "home").mkdir()
+        os.symlink(out / problems.DIRNAME, out / "home" / problems.DIRNAME)
+        os.rename(self.trial, self.tmp / "trial.old")
+        os.symlink(out, self.trial)
+        s = problems.collect(self.ch, self.tmp / "trial.old")
+        self.assertEqual(s["count"], 0)
+        self.assert_no_host(s, self.tmp / "trial.old")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO がない")
-    def test_non_regular_file_is_not_read(self):
-        os.mkfifo(self.path)  # 読むと止まるもの（O_NONBLOCK で開き、通常ファイルでなければ読まない）
-        self.assertEqual(problems.collect(self.home, self.root, set())["rejected"], "not_regular")
+    def test_fifo_is_not_read_and_does_not_hang(self):
+        os.mkfifo(self.path)  # 読むと止まるもの（O_NONBLOCK で開き、fstat で通常ファイルでなければ読まない）
+        self.assertEqual(self.collect()["rejected"], "not_regular")
 
-    def test_secret_values_from_env_and_lent_credentials(self):
+    def test_open_refuses_anything_already_at_the_report_dir(self):
+        """install などが先に置いたもの（通常ファイル・フォルダ・リンク）は使わない（失敗 → runner はその試行の報告を無効にする）。"""
+        for make in (lambda d: d.write_text("x", encoding="utf-8"), lambda d: d.mkdir(),
+                     lambda d: os.symlink(self.outside(), d)):
+            home = Path(tempfile.mkdtemp(dir=self.tmp))
+            make(home / problems.DIRNAME)
+            with self.assertRaises(OSError):
+                problems.open_channel(home, {}, {}, [])
+
+    def test_open_refuses_a_symlinked_home(self):
+        link = self.tmp / "homelink"
+        os.symlink(self.outside(), link)
+        with self.assertRaises(OSError):
+            problems.open_channel(link, {}, {}, [])
+
+    def test_unsupported_environment_raises(self):
+        with mock.patch.object(problems, "_DIR_FD", False), self.assertRaises(problems.Unsupported):
+            problems.open_channel(Path(tempfile.mkdtemp(dir=self.tmp)), {}, {}, [])
+
+
+class Secrets(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="he report secrets "))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_secret_values_regardless_of_length(self):
         cred = self.tmp / "auth.json"
-        cred.write_text(json.dumps({"tokens": {"refresh_token": "rt-0123456789abcdef"}, "short": "x"}), encoding="utf-8")
-        got = problems.secret_values({"MY_API_KEY": "value-12345", "PATH": "/usr/bin:/bin:/x", "X_TOKEN": "short"},
+        cred.write_text(json.dumps({"tokens": {"refresh_token": "rt-0123456789abcdef", "id": "ab1"}, "pin_secret": "q7",
+                                    "subscriptionType": "pro", "account_id": "0123456789abcdef0123"}), encoding="utf-8")
+        got = problems.secret_values({"MY_API_KEY": "value-12345", "PATH": "/usr/bin:/bin:/x", "X_TOKEN": "short", "A_AUTH": "k",
+                                      "DB_PASSWORD": f" {FLAG_SECRET} ", "EMPTY_TOKEN": "  "},
                                      {"SOME_SECRET": "profile-secret-1"}, [cred, self.tmp / "missing.json"])
-        self.assertEqual(got, {"value-12345", "profile-secret-1", "rt-0123456789abcdef"})
+        # 名前が秘密らしい変数・認証の値は短くても（off でも）伏せる値に入れる。名前が秘密らしくない短い値（subscriptionType）は入れない
+        self.assertEqual(got, {"value-12345", "short", "k", FLAG_SECRET, "profile-secret-1", "rt-0123456789abcdef", "ab1", "q7",
+                               "0123456789abcdef0123"})
+
+    def test_short_values_are_redacted_only_as_whole_words(self):
+        """16 文字未満の伏せる値は単語・値として丸ごと現れたときだけ伏せ、長い値は本文のどこにあっても伏せる。"""
+        secrets = {FLAG_SECRET, SHORT_SECRET, SECRET}
+        for text, want in (
+                (f"pw {FLAG_SECRET} (office, offset, takeoff)", "pw *** (office, offset, takeoff)"),
+                (json.dumps({"pin": FLAG_SECRET, "mode": "offline"}), json.dumps({"pin": "***", "mode": "offline"})),
+                (f"{SHORT_SECRET}/{SHORT_SECRET}.x a{SHORT_SECRET} {SHORT_SECRET}_1", "***/***.x ak9Z k9Z_1"),
+                (f"x{SECRET}y {SECRET}", "x***y ***")):
+            self.assertEqual(problems.redact(text, secrets), want)
 
     @unittest.skipUnless(hasattr(os, "mkfifo") and os.name != "nt", "FIFO・リンクがない")
-    def test_hostile_credential_files_are_skipped_without_hanging(self):
-        """solver が書ける一時ホームの認証ファイルを FIFO・ホストへのリンク・巨大なファイルに置き換えても、止まらず読まない。"""
-        fifo, link, big = self.tmp / "fifo.json", self.tmp / "link.json", self.tmp / "big.json"
+    def test_unreadable_or_malformed_credentials_raise_without_hanging(self):
+        """認証ファイルを読めない（FIFO・リンク・巨大）・JSON でないときは、伏せる値が欠けるので例外（runner は報告を無効にする）。"""
+        fifo, link, big, bad, binary = (self.tmp / n for n in ("fifo.json", "link.json", "big.json", "bad.json", "bin.json"))
         os.mkfifo(fifo)
         host = self.tmp / "host.json"
         host.write_text(json.dumps({"t": "host-value-0123456789"}), encoding="utf-8")
         os.symlink(host, link)
         big.write_bytes(b'{"t": "' + b"a" * (problems.MAX_CREDENTIAL_BYTES + 1) + b'"}')
-        self.assertEqual(problems.secret_values({}, {}, [fifo, link, big]), set())
+        bad.write_text("not json {{{", encoding="utf-8")
+        binary.write_bytes(b"\xff\xfe\x00")
+        for f, why in ((fifo, "not_regular"), (link, "symlink"), (big, "too_large"), (bad, "JSON"), (binary, "JSON")):
+            with self.assertRaises(problems.CredentialUnreadable) as cm:
+                problems.secret_values({}, {}, [f])
+            self.assertIn(why, str(cm.exception))
+            self.assertNotIn(str(self.tmp), str(cm.exception))  # 理由にはファイル名だけ（ホストのパスを記録に入れない）
+
+    @unittest.skipUnless(POSIX_FD, "dir_fd でフォルダを固定できない環境")
+    def test_open_channel_fails_before_creating_anything_when_credentials_are_unreadable(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        bad = self.tmp / "bad.json"
+        bad.write_text("{", encoding="utf-8")
+        with self.assertRaises(problems.CredentialUnreadable):
+            problems.open_channel(home, {}, {}, [bad])
+        self.assertFalse((home / problems.DIRNAME).exists())
 
 
 class Options(unittest.TestCase):
@@ -155,23 +274,54 @@ class Options(unittest.TestCase):
         with self.assertRaises(SpecError):
             load_profile(self.tmp / "bad.yaml")
 
-    def test_codex_gets_only_the_report_folder_as_an_extra_writable_root(self):
-        task = load_task(EX / "tasks" / "arithmetic-no-skill.yaml")
+    def codex(self, sbx: str = "workspace-write") -> tuple[CodexAdapter, object]:
+        (self.tmp / "c.yaml").write_text(f"id: c\nagent: codex\ncodex_sandbox: {sbx}\n", encoding="utf-8")
+        prof = load_profile(self.tmp / "c.yaml")
+        return CodexAdapter(prof, ["codex"]), prof
+
+    def test_codex_adds_the_report_folder_with_add_dir_and_never_touches_user_config(self):
         d = self.tmp / "home" / problems.DIRNAME
-        for sbx, expect in (("workspace-write", ["-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(d)])}"]),
-                            ("read-only", []), ("danger-full-access", [])):
-            (self.tmp / "c.yaml").write_text(f"id: c\nagent: codex\ncodex_sandbox: {sbx}\n", encoding="utf-8")
-            prof = load_profile(self.tmp / "c.yaml")
-            self.assertEqual(CodexAdapter(prof, ["codex"]).report_args(prof, d), expect)
+        a, prof = self.codex()
+        self.assertEqual(a.report_args(prof, d), ["--add-dir", str(d)])
+        task = load_task(EX / "tasks" / "arithmetic-no-skill.yaml")
+        key = "sandbox_workspace_write.writable_roots"
+        for extra in (["-c", f'{key}=["/orig"]'], [f'-c{key}=["/orig"]'], ["--config", f'{key}=["/orig"]'],
+                      [f'--config={key}=["/orig"]'], ["-c", 'sandbox_workspace_write={writable_roots=["/orig"]}']):
+            argv = a.build_cmd(task, prof, self.tmp, extra + a.report_args(prof, d))
+            self.assertEqual(argv[-len(extra) - 3:], extra + ["--add-dir", str(d), "-"], extra)  # 利用者の指定はそのまま
+        for sbx in ("read-only", "danger-full-access"):
+            a2, p2 = self.codex(sbx)
+            self.assertEqual(a2.report_args(p2, d), [])
         prof = load_profile(EX / "profiles" / "claude-baseline.yaml")
         self.assertEqual(ClaudeAdapter(prof, ["claude"]).report_args(prof, d), [])
-        self.assertNotIn("writable_roots", " ".join(CodexAdapter(prof, ["codex"]).build_cmd(task, prof, self.tmp)))
+
+    def test_lint_warns_about_process_graders_and_mixed_arms(self):
+        tasks = load_tasks([str(EX / "tasks")])
+        base = [load_profile(EX / "profiles" / f"{pid}.yaml") for pid in GOLDEN]
+        self.assertFalse([w for w in lint(tasks, base) if "problem_report" in w])  # off だけなら何も足さない
+        on = []
+        for pid in GOLDEN:
+            (self.tmp / f"{pid}.yaml").write_text((EX / "profiles" / f"{pid}.yaml").read_text(encoding="utf-8")
+                                                  + "\nproblem_report: true\n", encoding="utf-8")
+            on.append(load_profile(self.tmp / f"{pid}.yaml"))
+        process = {t.id for t in tasks if any(g.kind == "process" for g in t.graders)}
+        self.assertTrue(process)
+        warns = [w for w in lint(tasks, on) if "problem_report" in w]
+        self.assertEqual({w.split(":")[0] for w in warns}, process)
+        self.assertTrue(all("過程の採点" in w and "漏洩検査" in w for w in warns))
+        mixed = [w for w in lint(tasks, [base[0], on[1]]) if "混ざっています" in w]
+        self.assertEqual(len(mixed), 1)
+        self.assertIn("同じ設定", mixed[0])
+        code, out = run_cli("validate", "--tasks", str(EX / "tasks"), "--profiles", str(EX / "profiles" / "claude-baseline.yaml"),
+                            str(self.tmp / "codex-baseline.yaml"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("混ざっています", out)
 
     def test_writing_the_report_is_not_a_leak(self):
         td = self.tmp / "out" / "run" / "trials" / "t" / "p" / "0"
         (td / "workdir").mkdir(parents=True)
-        (td / "home").mkdir()
-        path = problems.prepare(td / "home")
+        path = td / "home" / problems.DIRNAME / problems.FILENAME
+        path.parent.mkdir(parents=True)
         calls = [{"name": "Bash", "input": {"command": f"echo '{{\"message\": \"x\"}}' >> \"${problems.ENV}\""}},
                  {"name": "Bash", "input": {"command": f"echo x >> {path}"}},
                  {"name": "Write", "input": {"file_path": str(path), "content": "{}"}}]
@@ -179,35 +329,43 @@ class Options(unittest.TestCase):
         self.assertEqual(r["hits"], [], r)
 
 
+@unittest.skipUnless(POSIX_FD, "dir_fd でフォルダを固定できない環境")
 class RunE2E(unittest.TestCase):
+    """runner を通した試験。偽 CLI は報告を書き、本物と同じ形のツールイベントを出す。"""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="he report "))
         self.ex = self.tmp / "examples"
         shutil.copytree(EX, self.ex)
+        (self.ex / "tasks" / "report-no-tools.yaml").write_text(NO_TOOLS_TASK, encoding="utf-8")
         self.patch = mock.patch.dict(os.environ, {"FAKE_PROMPT_LOG": str(self.tmp / "prompts.jsonl"), "FAKE_STATE_DIR": str(self.tmp),
-                                                  "AHE_TEST_API_TOKEN": SECRET})
+                                                  "AHE_TEST_API_TOKEN": SECRET, "AHE_TEST_PIN_SECRET": SHORT_SECRET,
+                                                  "AHE_TEST_DB_PASSWORD": FLAG_SECRET})
         self.patch.start()
+        os.environ.pop("FAKE_PROBLEM_REPORT", None)
 
     def tearDown(self):
         self.patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def profiles(self, on: bool) -> None:
+    def profiles(self, on: bool, extra: str = "") -> None:
         for f in (self.ex / "profiles").glob("*.yaml"):
             fake = FAKE / ("fake_claude.py" if "claude" in f.name else "fake_codex.py")
             src = (EX / "profiles" / f.name).read_text(encoding="utf-8")
             f.write_text(src + f"\nexecutable: [{json.dumps(PY)}, {json.dumps(str(fake))}]\n" + SUFFIX
-                         + ("problem_report: true\n" if on else ""), encoding="utf-8")
+                         + ("problem_report: true\n" if on else "") + extra, encoding="utf-8")
 
-    def run_eval(self, mode: str | None, on: bool = True) -> tuple[Path, list[dict], dict]:
-        self.profiles(on)
+    def run_eval(self, mode: str | None, on: bool = True, *, llm: bool = False, cache: bool = False,
+                 extra: str = "", name: str = "") -> tuple[Path, list[dict], dict]:
+        self.profiles(on, extra)
         env = {"FAKE_PROBLEM_REPORT": mode} if mode else {}
+        out = self.tmp / f"out-{mode}-{on}-{llm}-{cache}{name}"
+        args = ["run", "--tasks", str(self.ex / "tasks"), "--profiles", str(self.ex / "profiles"), "--tag", "smoke",
+                "--out", str(out), "--baseline", "claude-baseline", "--keep", "all"]
+        args += ["--cache-dir", str(self.tmp / "cache")] if cache else ["--no-cache"]
+        args += ["--judge-agent", "claude_code", "--judge-executable", PY, str(FAKE / "fake_claude.py")] if llm else ["--no-llm"]
         with mock.patch.dict(os.environ, env):
-            if not mode:
-                os.environ.pop("FAKE_PROBLEM_REPORT", None)
-            out = self.tmp / f"out-{mode}-{on}"
-            code, log = run_cli("run", "--tasks", str(self.ex / "tasks"), "--profiles", str(self.ex / "profiles"), "--tag", "smoke",
-                                "--out", str(out), "--no-cache", "--no-llm", "--baseline", "claude-baseline", "--keep", "all")
+            code, log = run_cli(*args)
         self.assertEqual(code, 0, log)
         run = sorted(d for d in out.iterdir() if d.is_dir())[-1]
         recs = [json.loads(x) for x in (run / "trials.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -229,16 +387,29 @@ class RunE2E(unittest.TestCase):
                     for pid, s in summary["profiles"].items()}
         return rows, verdicts, profiles
 
+    @staticmethod
+    def gate(cur: Path, prev: Path) -> tuple[int, str]:
+        return run_cli("gate", "--current", str(cur), "--previous", str(prev), "--margin", "0.05", "--min-tasks", "2")
+
     def test_off_has_no_env_no_prompt_text_and_no_record(self):
-        run, recs, _ = self.run_eval("ok", on=False)  # 偽 CLI は書こうとするが、環境変数がないので書けない
-        for row in self.prompts():
+        """off（書かない・false）は環境変数もプロンプトの案内も記録もなく、プロンプトのバイト列・ハッシュ・規則のハッシュは同じ。"""
+        _, recs, summary = self.run_eval("ok", on=False)  # 偽 CLI は書こうとするが、環境変数がないので書けない
+        absent = self.prompts()
+        for row in absent:
             self.assertIsNone(row["report_env"])
             self.assertNotIn(problems.ENV, row["prompt"])
         for r in recs:
             self.assertNotIn("problems", r["meta"])
             self.assertFalse((Path(r["trial_dir"]) / problems.OUT_NAME).exists())
+        _, recs2, summary2 = self.run_eval("ok", on=False, extra="problem_report: false\n", name="-false")
+        self.assertEqual(sorted(json.dumps(x, sort_keys=True) for x in self.prompts()),
+                         sorted(json.dumps(x, sort_keys=True) for x in absent))
+        self.assertEqual({p: s["profile_hash"] for p, s in summary2["profiles"].items()},
+                         {p: s["profile_hash"] for p, s in summary["profiles"].items()})
+        self.assertEqual([v["rules_hash"] for v in summary2["verdicts"]], [v["rules_hash"] for v in summary["verdicts"]])
+        self.assertEqual(self.grading(recs2, summary2), self.grading(recs, summary))
 
-    def test_on_collects_redacted_reports_before_the_home_is_removed(self):
+    def test_on_collects_reports_and_records_the_write_as_a_normal_tool_call(self):
         run, recs, _ = self.run_eval("ok")
         rows = self.prompts()
         self.assertTrue(rows)
@@ -248,30 +419,93 @@ class RunE2E(unittest.TestCase):
             self.assertTrue(row["report_env"].endswith(f"{problems.DIRNAME}{os.sep}{problems.FILENAME}"))
         for r in recs:
             td = Path(r["trial_dir"])
-            self.assertEqual(r["meta"]["problems"]["count"], 2, r["meta"])
+            p = r["meta"]["problems"]
+            self.assertEqual((p["count"], p["kinds"]), (2, {"missing_file": 1, "auth": 1}), r["meta"])
             self.assertFalse((td / "home").exists())  # 一時ホームは消えている（読んだのは消す前）
-            stored = (td / problems.OUT_NAME).read_text(encoding="utf-8")
-            self.assertIn("data.csv", stored)
-        texts = [(run / "trials.jsonl").read_text(encoding="utf-8"), (run / "report.html").read_text(encoding="utf-8")]
-        texts += [(Path(r["trial_dir"]) / problems.OUT_NAME).read_text(encoding="utf-8") for r in recs]
-        for t in texts:
-            self.assertNotIn(SECRET, t)
-        self.assertIn("問題の報告", texts[1])
+            self.assertIn("data.csv", (td / problems.OUT_NAME).read_text(encoding="utf-8"))
+            self.assertIn("data.csv", (td / "stdout.jsonl").read_text(encoding="utf-8"))  # 生ログからは隠さない
+            self.assertEqual(sum(problems.ENV in json.dumps(c) for c in r["tool_calls"]), 2, r["tool_calls"])
+            self.assertTrue(r["valid"], r["error"])
+        self.assertIn("問題の報告", (run / "report.html").read_text(encoding="utf-8"))
 
-    def test_grading_and_verdict_are_identical_with_or_without_reports(self):
-        _, base_recs, base_sum = self.run_eval(None)  # on だが報告なし
+    def test_report_body_is_redacted_and_records_hold_only_counts(self):
+        """problems.jsonl の本文は伏せる（長い秘密・短い秘密・値が off の秘密。office は残す）。記録・キャッシュの meta.problems・
+        HTML の「問題の報告」には本文を入れない（生ログ・tool_calls の扱いはほかのツール呼び出しと同じ）。"""
+        for mode in ("ok", "write"):
+            run, recs, _ = self.run_eval(mode, cache=True)
+            for r in recs:
+                p = r["meta"]["problems"]
+                self.assertGreaterEqual(p["count"], 1, mode)
+                stored = (Path(r["trial_dir"]) / problems.OUT_NAME).read_text(encoding="utf-8")
+                for s in (SECRET, SHORT_SECRET):
+                    self.assertNotIn(s, stored, mode)
+                self.assertNotIn("login failed", json.dumps(p, ensure_ascii=False))
+                self.assertNotIn("が使えません", json.dumps(p, ensure_ascii=False))
+                if mode == "ok":
+                    self.assertIn("pin *** / pw *** (office)", stored)
+            cached = [json.loads(f.read_text(encoding="utf-8")) for f in (self.tmp / "cache").rglob("*.json")]
+            self.assertTrue(cached, "キャッシュが書かれている")
+            html = (run / "report.html").read_text(encoding="utf-8")
+            section = html[html.index("問題の報告"):html.index("実行環境の記録")]
+            for body in ("login failed", "が使えません", "data.csv がありません", SECRET):
+                self.assertNotIn(body, section, mode)
+                self.assertNotIn(body, json.dumps([c.get("meta", {}).get("problems") for c in cached if isinstance(c, dict)],
+                                                  ensure_ascii=False), mode)
+            shutil.rmtree(self.tmp / "cache")
+
+    def test_report_content_does_not_change_grading_verdict_or_gate(self):
+        """ファイルだけの報告（ツールイベントなし）は、中身にかかわらず採点・除外・結論・gate を変えない。"""
+        base_run, base_recs, base_sum = self.run_eval(None)  # on だが報告なし
         expected = self.grading(base_recs, base_sum)
         self.assertTrue(expected[1], "結論が出る構成で比べる")
+        gate_expected = self.gate(base_run, base_run)
         for r in base_recs:
             self.assertEqual(r["meta"]["problems"]["count"], 0)
-        for mode in ("ok", "malformed", "many", "oversize", "symlink", "dirlink"):
-            _, recs, summary = self.run_eval(mode)
+        for mode in ("malformed", "many", "oversize", "symlink", "dirlink"):
+            run, recs, summary = self.run_eval(mode)
             self.assertEqual(self.grading(recs, summary), expected, mode)
+            self.assertEqual(self.gate(run, base_run), gate_expected, mode)
+            self.assertEqual(self.gate(base_run, run), gate_expected, mode)
         _, off_recs, off_sum = self.run_eval(None, on=False)
         self.assertEqual(self.grading(off_recs, off_sum), expected)  # off とも同じ（偽 CLI は案内で振る舞いを変えない）
 
+    def test_report_writes_count_for_process_graders(self):
+        """報告の書き込みは通常のツール呼び出し: ツールを使わないことが合格条件のタスクでは不合格になる（結果を見る採点は同じ）。"""
+        _, base_recs, _ = self.run_eval(None)
+        _, recs, _ = self.run_eval("ok")
+        base = {(r["task_id"], r["profile_id"]): r for r in base_recs}
+
+        def outcome(rec: dict) -> list:
+            return [g for g in rec["grader_results"] if g["type"] not in PROCESS_GRADERS]
+        for r in recs:
+            b = base[(r["task_id"], r["profile_id"])]
+            self.assertEqual(outcome(r), outcome(b), r["task_id"])
+            if r["task_id"] == "report-no-tools":
+                self.assertTrue(b["passed"])
+                self.assertFalse(r["passed"], r["grader_results"])
+
+    def test_llm_judging_is_unaffected_by_report_content(self):
+        task = self.ex / "tasks" / "csv-summary-insight.yaml"
+        task.write_text(task.read_text(encoding="utf-8").replace("tags: [full]", "tags: [full, smoke]"), encoding="utf-8")
+        _, base_recs, _ = self.run_eval(None, llm=True)
+        _, recs, _ = self.run_eval("malformed", llm=True)
+
+        def llm(rs):
+            return sorted((r["task_id"], r["profile_id"], json.dumps([g for g in r["grader_results"] if g["type"] == "llm"]))
+                          for r in rs)
+        self.assertTrue(any(g["type"] == "llm" and g["status"] in ("pass", "fail") for r in base_recs for g in r["grader_results"]))
+        self.assertEqual(llm(recs), llm(base_recs))
+
+    def test_report_writes_are_leak_checked(self):
+        """報告の本文に評価の答えの置き場所があれば、ほかの操作と同じく漏洩として除外する（組み合わせたコマンドも）。"""
+        for mode in ("leaky", "sneaky"):
+            _, recs, _ = self.run_eval(mode)
+            for r in recs:
+                self.assertEqual(r["invalid_reason"], "leak", (mode, r["task_id"], r["profile_id"], r["error"]))
+
     def test_bad_reports_are_recorded_but_never_followed(self):
-        for mode, rejected in (("oversize", "too_large"), ("symlink", "symlink"), ("dirlink", "symlink")):
+        # dirlink: solver がフォルダを消してリンクに差し替える → 起動前に開いたフォルダ（消えた）だけを見る（報告なし・理由なし）
+        for mode, rejected in (("oversize", "too_large"), ("symlink", "symlink"), ("dirlink", None)):
             run, recs, _ = self.run_eval(mode)
             for r in recs:
                 self.assertEqual(r["meta"]["problems"]["rejected"], rejected, (mode, r["meta"]))
@@ -281,10 +515,71 @@ class RunE2E(unittest.TestCase):
         self.assertEqual({(r["meta"]["problems"]["count"], r["meta"]["problems"]["dropped"]) for r in recs},
                          {(problems.MAX_ENTRIES, 30)})
 
+    def test_prepare_failure_disables_only_the_report(self):
+        """install が一時ホームに .problem-report という通常ファイルを置いても、評価は止まらず、その試行の報告だけを無効にする。"""
+        install = f"install: [{{run: 'touch {{home}}/{problems.DIRNAME}'}}]\n"
+        _, off_recs, off_sum = self.run_eval("ok", on=False, extra=install)
+        self.prompts()
+        run, recs, summary = self.run_eval("ok", extra=install)
+        for r in recs:
+            self.assertIn("FileExistsError", r["meta"]["problems"]["disabled"], r["meta"])
+            self.assertTrue(r["valid"], r["error"])
+        for row in self.prompts():
+            self.assertIsNone(row["report_env"])
+            self.assertNotIn(problems.ENV, row["prompt"])
+        self.assertEqual(self.grading(recs, summary), self.grading(off_recs, off_sum))
+        self.assertIn("無効", (run / "report.html").read_text(encoding="utf-8"))
+
+    def test_unreadable_credentials_disable_only_the_report(self):
+        """複製した認証ファイルを読めない（ここでは JSON でない）試行は、報告だけを無効にして理由を残し、試行は続ける。"""
+        bad = self.tmp / "bad.json"
+        bad.write_text("not json {{{", encoding="utf-8")
+        real = problems.open_channel
+
+        def with_bad(home, environ, extra_env, files):
+            return real(home, environ, extra_env, list(files) + [bad])
+        with mock.patch.object(problems, "open_channel", with_bad):
+            _, recs, _ = self.run_eval("ok")
+        for r in recs:
+            self.assertIn("CredentialUnreadable", r["meta"]["problems"]["disabled"], r["meta"])
+            self.assertTrue(r["valid"], r["error"])
+            self.assertFalse(any(problems.ENV in json.dumps(c) for c in r["tool_calls"]))
+        for row in self.prompts():
+            self.assertIsNone(row["report_env"])
+
+    def test_unsupported_environment_disables_only_the_report(self):
+        with mock.patch.object(problems, "_DIR_FD", False):
+            _, recs, _ = self.run_eval("ok")
+        for r in recs:
+            self.assertIn("Unsupported", r["meta"]["problems"]["disabled"])
+            self.assertTrue(r["valid"])
+
+    def test_codex_keeps_original_writable_roots_in_every_config_form(self):
+        """元の writable_roots（extra_args の -c k=v・-ck=v・--config k=v・--config=k=v）と報告先の両方に書ける
+        （偽 Codex が workspace-write を真似る: 最後の writable_roots と --add-dir のフォルダ）。"""
+        prof = self.ex / "profiles" / "codex-baseline.yaml"
+        key = "sandbox_workspace_write.writable_roots"
+        val = '["{home}/scratch"]'
+        for i, form in enumerate((["-c", f"{key}={val}"], [f"-c{key}={val}"], ["--config", f"{key}={val}"], [f"--config={key}={val}"])):
+            self.profiles(True)
+            prof.write_text(prof.read_text(encoding="utf-8") + f"extra_args: {json.dumps(form)}\n", encoding="utf-8")
+            (self.tmp / "writable.json").unlink(missing_ok=True)
+            out = self.tmp / f"out-roots-{i}"
+            with mock.patch.dict(os.environ, {"FAKE_PROBLEM_REPORT": "ok", "FAKE_WRITABLE_PROBE": "1"}):
+                code, log = run_cli("run", "--tasks", str(self.ex / "tasks" / "arithmetic-no-skill.yaml"), "--profiles", str(prof),
+                                    "--out", str(out), "--no-cache", "--no-llm", "--keep", "all")
+            self.assertEqual(code, 0, log)
+            self.assertEqual(json.loads((self.tmp / "writable.json").read_text(encoding="utf-8")),
+                             {"original": True, "report": True}, form)
+            run = sorted(d for d in out.iterdir() if d.is_dir())[-1]
+            (r,) = [json.loads(x) for x in (run / "trials.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(r["meta"]["problems"]["count"], 2, r["meta"])
+            self.assertTrue(r["passed"], r["grader_results"])
+
 
 @unittest.skipUnless(sys.platform.startswith("linux") and bwrap_problem() is None, "bwrap が使えない")
 class Sandboxed(unittest.TestCase):
-    """隔離（sandbox: bwrap）の中から報告先へ書け、試行ルートには書けない。報告は合否に影響しない。"""
+    """隔離（sandbox: bwrap）の中から報告先へ書け、試行ルートには書けない。報告は合否・記録に影響しない。"""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ahe report bwrap "))
@@ -315,13 +610,16 @@ class Sandboxed(unittest.TestCase):
         recs = {r["profile_id"]: r for r in map(json.loads, (run / "trials.jsonl").read_text(encoding="utf-8").splitlines())}
         rep = recs["reporter"]
         self.assertEqual(rep["meta"]["sandbox"], "bwrap")
-        self.assertEqual(rep["meta"]["problems"]["count"], 1, rep["meta"])
-        self.assertEqual(rep["meta"]["problems"]["items"][0]["kind"], "missing_file")
-        self.assertTrue(rep["valid"] and rep["passed"], rep["error"])  # 報告とその書き込み（Bash の呼び出し）は leak にも不合格にもならない
+        p = rep["meta"]["problems"]
+        self.assertEqual((p["count"], p["kinds"]), (1, {"missing_file": 1}), rep["meta"])
+        self.assertTrue(rep["valid"] and rep["passed"], rep["error"])
         # 試行ルート（problems.jsonl の置き場所）へ書いても、隔離の中の一時領域に消えるだけで、ホストの記録は変わらない
         self.assertNotIn("forged", (Path(rep["trial_dir"]) / problems.OUT_NAME).read_text(encoding="utf-8"))
-        for k in GRADING[:-3]:
-            self.assertEqual(rep[k], recs["plain"][k], k)
+        # 報告の Bash は通常のツール呼び出しとして記録される（tool_calls はその 1 件だけ多い）。ほかはパスの中のプロファイル名だけが違う
+        self.assertEqual(len(rep["tool_calls"]), len(recs["plain"]["tool_calls"]) + 1)
+        for k in GRADING[:-4]:
+            same = json.dumps(rep[k], sort_keys=True).replace(f"{os.sep}reporter{os.sep}", f"{os.sep}plain{os.sep}")
+            self.assertEqual(same, json.dumps(recs["plain"][k], sort_keys=True), k)
         self.assertNotIn("problems", recs["plain"]["meta"])
 
 

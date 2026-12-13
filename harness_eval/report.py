@@ -182,11 +182,14 @@ def _problems_section(records: list[TrialRecord]) -> list[str]:
            "<th class='n'>報告のあった試行</th><th class='n'>件数</th><th>読まなかった報告</th></tr>"]
     for pid in sorted({r.profile_id for r in on}):
         ps = [r.meta["problems"] for r in on if r.profile_id == pid]
-        rejected = [p["rejected"] for p in ps if p.get("rejected")]
+        rejected = [p["rejected"] for p in ps if p.get("rejected")] + [f"無効: {p['disabled']}" for p in ps if p.get("disabled")]
         out.append(f"<tr><td>{_e(pid)}</td><td class='n'>{sum(1 for p in ps if p.get('count'))}/{len(ps)}</td>"
                    f"<td class='n'>{sum(p.get('count') or 0 for p in ps)}</td><td>{_e(', '.join(rejected)) or '—'}</td></tr>")
-    out.append("</table><div class='mut'>本文は秘密を伏せて短くしたもの（各試行の problems.jsonl と下の試行の詳細）。"
-               "読まなかった報告 = リンク・通常ファイル以外・大きすぎるもの。</div>")
+    out.append("</table><div class='mut'>本文は秘密を伏せて各試行の problems.jsonl にだけ残す（この表は試行の数・件数・理由だけ。"
+               "種類ごとの件数は各試行の詳細、捨てた件数・読めない行の数は trials.jsonl の meta.problems）。"
+               "読まなかった報告 = リンク・ハードリンク・通常ファイル以外・大きすぎるもの。無効 = 報告先を用意できない・認証ファイルを読めない"
+               "などで、その試行では報告を案内しなかった。報告の書き込みはほかと同じツール呼び出しとして記録し、過程の採点・漏洩検査にも入る"
+               "（比べる腕は problem_report を同じ設定にする）。</div>")
     return out
 
 
@@ -194,8 +197,9 @@ def _problems_line(r: TrialRecord) -> str:
     p = (r.meta or {}).get("problems")
     if not isinstance(p, dict):
         return ""
-    items = "; ".join(f"[{i.get('kind')}] {i.get('message')}" for i in p.get("items") or [])
-    return f"\nproblems: {p.get('count', 0)} 件" + (f"（読まなかった: {p['rejected']}）" if p.get("rejected") else "") + (f" {items}" if items else "")
+    items = ", ".join(f"{k} {n}" for k, n in sorted((p.get("kinds") or {}).items()))
+    note = (f"（読まなかった: {p['rejected']}）" if p.get("rejected") else "") + (f"（無効: {p['disabled']}）" if p.get("disabled") else "")
+    return f"\nproblems: {p.get('count', 0)} 件" + note + (f" {items}" if items else "")
 
 
 def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | None = None) -> str:

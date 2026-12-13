@@ -29,6 +29,21 @@ def _exe(profile_exe: list[str] | None, default: str) -> list[str]:
     return [found or default]
 
 
+def option_values(argv: list[str], flags: tuple[str, ...]) -> list[str]:
+    """argv に渡した flags の値を指定順に返す（`--flag 値` と `--flag=値` の両方。CLI では後の指定が勝つ）。"""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in flags and i + 1 < len(argv):
+            out.append(argv[i + 1])
+            i += 2
+            continue
+        out += [a[len(f) + 1:] for f in flags if f.startswith("--") and a.startswith(f + "=")]
+        i += 1
+    return out
+
+
 def _jsonl(lines: Iterable[str], warnings: list[str]) -> Iterable[dict[str, Any]]:
     bad = 0
     for line in lines:
@@ -143,7 +158,8 @@ class _Adapter:
         return {"timeout_s": task.timeout_s}
 
     def report_args(self, profile: Profile, report_dir: Path) -> list[str]:
-        """problem_report の報告先へ書けるようにする追加の引数（CLI 自身の sandbox が書き込みを止める場合だけ）。"""
+        """problem_report の報告先へ書けるようにする追加の引数（CLI 自身の sandbox が書き込みを止める場合だけ）。
+        extra_args の後ろに足す（利用者の extra_args は変えない）。"""
         return []
 
 
@@ -177,7 +193,7 @@ class ClaudeAdapter(_Adapter):
         """起動コマンドに実際に渡したフラグから読む（extra_args で後から上書きしたら、後の値）。渡していなければ示さない。"""
         out = super().enforced_limits(task, argv)
         for flag, key, conv in (("--max-turns", "max_turns", int), ("--max-budget-usd", "max_budget_usd", float)):
-            vals = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
+            vals = option_values(argv, (flag,))  # `--max-turns 7` と `--max-turns=7` を指定順に読み、後の値を示す
             if vals:
                 try:
                     out[key] = conv(vals[-1])
@@ -399,11 +415,12 @@ class CodexAdapter(_Adapter):
         return cmd + (profile.extra_args if extra_args is None else extra_args) + ["-"]
 
     def report_args(self, profile: Profile, report_dir: Path) -> list[str]:
-        """workspace-write は作業ディレクトリの外へ書けないので、報告先のフォルダだけを書ける場所に足す（Codex の設定
-        sandbox_workspace_write.writable_roots。実機では未確認）。read-only は足さない（報告も書けない）。"""
+        """workspace-write は作業ディレクトリの外へ書けないので、報告先のフォルダを --add-dir で書ける場所に足す（Codex の
+        --add-dir は書ける場所を足すだけで、-c・--config の sandbox_workspace_write.writable_roots は置き換えない。利用者の
+        -c・--config には触れない）。read-only は足さない（報告も書けない）。danger-full-access は足すまでもない。"""
         if profile.codex_sandbox != "workspace-write":
             return []
-        return ["-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(report_dir)])}"]
+        return ["--add-dir", str(report_dir)]
 
     def judge_cmd(self, model: str | None, in_place: bool = False) -> list[str]:
         cmd = self.exe + ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "read-only"]

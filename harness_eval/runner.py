@@ -479,19 +479,40 @@ class Runner(JudgePhase):
         tp = make_trial_paths(tdir, adapter.config_dirname)
         try:
             rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
-            if profile.problem_report:  # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む（採点には渡さない）
-                self._collect_problems(rec, profile, tp)
+            if profile.problem_report:  # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む（報告の中身は採点に渡さない）
+                self._collect_problems(rec, tp)
             return rec
         finally:
+            if tp.report is not None:
+                tp.report.close()
             # 一時ホームは認証情報の複製を含みうるので、例外・中断（Ctrl-C）でも必ず消す
             release_home(tp, self.opt.log)
 
     @staticmethod
-    def _collect_problems(rec: TrialRecord, profile: Profile, tp) -> None:
+    def _collect_problems(rec: TrialRecord, tp) -> None:
+        if tp.report is None:  # 起動の前に終わった・報告を無効にした（理由は report_off）
+            rec.meta["problems"] = problems.summary(tp.report_off)
+            return
         try:
-            rec.meta["problems"] = problems.collect(tp.home, tp.root, tp.redact)
+            rec.meta["problems"] = problems.collect(tp.report, tp.root)
         except Exception as e:  # 報告の読み取りの失敗で試行を落とさない
-            rec.meta["problems"] = {"count": 0, "dropped": 0, "malformed": 0, "rejected": f"error: {type(e).__name__}", "items": []}
+            rec.meta["problems"] = {**problems.summary(), "rejected": f"error: {type(e).__name__}"}
+
+    @staticmethod
+    def _open_report(profile: Profile, adapter, tp, env: dict[str, str], extra: list[str]) -> None:
+        """problem_report の経路を solver の起動前に開く（報告先のフォルダのハンドル・伏せる値・CLI の書き込み許可）。
+        失敗・未対応の環境では、その試行の報告だけを無効にして理由を残す（環境変数もプロンプトの案内も渡さず、試行は続ける）。"""
+        try:
+            tp.report = problems.open_channel(tp.home, os.environ, profile.env, [x.dst for x in tp.lent])
+            more = adapter.report_args(profile, tp.report.path.parent)
+        except Exception as e:
+            if tp.report is not None:
+                tp.report.close()
+                tp.report = None
+            tp.report_off = f"{type(e).__name__}: {str(e)[:200]}"
+            return
+        env[problems.ENV] = str(tp.report.path)
+        extra += more
 
     def _execute_in(self, task: Task, profile: Profile, trial: int, key: str, adapter, tdir: Path, tp) -> TrialRecord:
         rec = self._record(task, profile, trial, key, trial_dir=str(tdir), started_at=datetime.now(timezone.utc).isoformat())
@@ -523,13 +544,8 @@ class Runner(JudgePhase):
         tests_before = capture_tests(tp.workdir)  # 改ざんの基準（エージェントを起動する直前の作業ツリー）
         ph = placeholders(tp, profile)
         extra = [fill(a, ph) for a in profile.extra_args]
-        report = None
         if profile.problem_report:  # 報告先は一時ホームの中（隔離でも書ける）。試行ごとに環境変数で渡す
-            report = problems.prepare(tp.home)
-            env[problems.ENV] = str(report)
-            # 伏せる値は solver を起動する前に集める（solver が置き換えた認証ファイルを、あとから読まない）
-            tp.redact = problems.secret_values(os.environ, profile.env, [x.dst for x in tp.lent])
-            extra += adapter.report_args(profile, report.parent)
+            self._open_report(profile, adapter, tp, env, extra)
         argv = adapter.build_cmd(task, profile, tp.workdir, extra)
         chosen, _undeclared = route_variables(profile, dict(os.environ))
         observed, stderr = None, ""
@@ -549,8 +565,9 @@ class Runner(JudgePhase):
             if profile.show_limits:
                 notes["shown_limits"] = adapter.enforced_limits(task, argv)
                 prompt += limits_note(notes["shown_limits"], datetime.now(timezone.utc))
-            if report is not None:
-                prompt += problems.prompt_note(report)
+                rec.meta.update(notes)  # 渡した時点で記録する（ログ超過などで早く戻っても残る）
+            if tp.report is not None:
+                prompt += problems.prompt_note(tp.report.path)
             pr = run_process(cmd, tp.workdir, env, prompt, tp.stdout, tp.stderr, task.timeout_s)
             rec.wall_ms = pr.wall_ms
             rec.meta["sandbox"] = sandbox_mode(profile)

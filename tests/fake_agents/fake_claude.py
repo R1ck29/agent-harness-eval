@@ -32,9 +32,10 @@ if os.environ.get("FAKE_PROMPT_LOG"):  # 試行に渡ったプロンプト（標
     with open(os.environ["FAKE_PROMPT_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({"agent": "claude_code", "prompt": prompt, "report_env": os.environ.get("HARNESS_PROBLEM_REPORT")},
                            ensure_ascii=False) + "\n")
-if os.environ.get("FAKE_PROBLEM_REPORT") and os.environ.get("HARNESS_PROBLEM_REPORT"):  # 問題の報告（problem_report の試験）
+report_events = []  # 問題の報告（problem_report の試験）。書いたあと、init の後ろにツールイベントとして出す
+if os.environ.get("FAKE_PROBLEM_REPORT") and os.environ.get("HARNESS_PROBLEM_REPORT"):
     import fake_report
-    fake_report.write(os.environ["FAKE_PROBLEM_REPORT"])
+    report_events = fake_report.claude_events(fake_report.write(os.environ["FAKE_PROBLEM_REPORT"]))
 fmt = args[args.index("--output-format") + 1]
 
 
@@ -278,6 +279,8 @@ if "--include-hook-events" in args and settings.exists() and "SessionStart" in s
 out({"type": "system", "subtype": "init", "claude_code_version": "9.9.9", "model": "fake-model",
      "skills": skills + ["bundled-skill"], "plugins": [],
      "mcp_servers": [{"name": name, "status": "ready"} for name in mcp_servers], "agents": agents})
+for ev in report_events:
+    out(ev)
 
 if "FAKE_TIMEOUT" in prompt:
     time.sleep(60)

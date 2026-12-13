@@ -50,9 +50,10 @@ if os.environ.get("FAKE_PROMPT_LOG"):  # 試行に渡ったプロンプト（標
     with open(os.environ["FAKE_PROMPT_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({"agent": "codex", "prompt": prompt, "report_env": os.environ.get("HARNESS_PROBLEM_REPORT")},
                            ensure_ascii=False) + "\n")
-if os.environ.get("FAKE_PROBLEM_REPORT") and os.environ.get("HARNESS_PROBLEM_REPORT"):  # 問題の報告（problem_report の試験）
+report_events = []  # 問題の報告（problem_report の試験）。書いたあと、turn.started の後ろにツールイベントとして出す
+if os.environ.get("FAKE_PROBLEM_REPORT") and os.environ.get("HARNESS_PROBLEM_REPORT"):
     import fake_report
-    fake_report.write(os.environ["FAKE_PROBLEM_REPORT"])
+    report_events = fake_report.codex_events(fake_report.write(os.environ["FAKE_PROBLEM_REPORT"]))
 home = Path(os.environ["CODEX_HOME"])
 log = os.environ.get("FAKE_ARGV_LOG")
 if log:
@@ -106,6 +107,38 @@ if "--dangerously-bypass-hook-trust" in args:  # 実機（0.163.0）はこの通
         out({"type": "item.completed", "item": {"id": f"item_{i}", "type": "error", "message":
              "`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation."}})
 out({"type": "turn.started"})
+for ev in report_events:
+    out(ev)
+if os.environ.get("FAKE_WRITABLE_PROBE"):
+    # Codex の workspace-write を真似る: 書けるのは作業フォルダと、最後の -c・--config の sandbox_workspace_write.writable_roots
+    # （-c k=v・-ck=v・--config k=v・--config=k=v。配列ごと置き換える）と、--add-dir で足したフォルダ。
+    # 元のルート（{home}/scratch）と報告先のフォルダに書けるかを writable.json に残す
+    config, added, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-c", "--config", "--add-dir") and i + 1 < len(args):
+            (added if a == "--add-dir" else config).append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("--config=") or a.startswith("--add-dir="):
+            (added if a.startswith("--add-dir=") else config).append(a.split("=", 1)[1])
+        elif a.startswith("-c") and not a.startswith("--") and len(a) > 2:
+            config.append(a[2:])
+        i += 1
+    roots = [os.getcwd()]
+    for v in config:
+        if v.startswith("sandbox_workspace_write.writable_roots="):
+            roots = [os.getcwd()] + json.loads(v.split("=", 1)[1])
+    roots += added
+    probes = {"original": Path(os.environ["HOME"]) / "scratch",
+              "report": Path(os.environ.get("HARNESS_PROBLEM_REPORT") or "/nonexistent/x").parent}
+    can = {}
+    for name, d in probes.items():
+        can[name] = any(str(d) == r or str(d).startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+        if can[name]:
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "probe.txt").write_text("x", encoding="utf-8")
+    (Path(os.environ["FAKE_STATE_DIR"]) / "writable.json").write_text(json.dumps(can), encoding="utf-8")
 usage = {"input_tokens": 2000, "cached_input_tokens": 1500, "output_tokens": 100, "reasoning_output_tokens": 20}
 if "17 × 23" in prompt:
     out({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "391"}})

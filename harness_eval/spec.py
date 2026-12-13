@@ -234,7 +234,7 @@ class Profile:
     raw: dict[str, Any] = field(default_factory=dict)
     trust_workdir: bool = True
     show_limits: bool = False  # true: 試行のプロンプトに、実際に強制している制限と時刻の目安を足す（limits.py）
-    problem_report: bool = False  # true: 試行の中から課題・環境の問題を報告できる（problems.py。採点には使わない）
+    problem_report: bool = False  # true: 試行の中から課題・環境の問題を報告できる（problems.py。報告の中身は採点に使わない。書き込みは通常のツール呼び出し）
 
     @property
     def base_dir(self) -> Path:
@@ -575,6 +575,7 @@ def lint(tasks: list[Task], profiles: list[Profile]) -> list[str]:
         if "claude_code" in t.targets and "claude_code" in agents and not t.allow_tools:
             warns.append(f"{t.id}: allow_tools が空です。-p モードでは承認が必要なツール（Write/Edit/Bash 等）は拒否されます")
     warns += _coverage_warnings(tasks, profiles)
+    warns += _problem_report_warnings(tasks, profiles)
     for p in profiles:
         if p.preflight:
             warns.append(f"{p.id}: preflight はホストで隔離なしに実行されます。自分たちで確認したコマンドだけを書いてください")
@@ -589,6 +590,26 @@ def lint(tasks: list[Task], profiles: list[Profile]) -> list[str]:
         if parts:
             warns.append(f"{p.id}: 実行される部品 {parts} を含みます。利用者の権限で動き、sandbox はないため、"
                          "自分たちでレビュー済みの配布物だけを評価してください")
+    return warns
+
+
+def _problem_report_warnings(tasks: list[Task], profiles: list[Profile]) -> list[str]:
+    """problem_report の報告の書き込みは通常のツール呼び出し（記録・過程の採点・漏洩検査から外さない）。on にすると
+    過程の採点（tool_used の回数など）と漏洩検査の結果が変わりうるので、その組み合わせと、on・off の混在を警告する。"""
+    on = [p for p in profiles if p.problem_report]
+    if not on:
+        return []
+    warns = []
+    for t in tasks:
+        types = sorted({g.type for g in t.graders if g.kind == "process"})
+        ids = [p.id for p in on if p.agent in t.targets]
+        if types and ids:
+            warns.append(f"{t.id}: problem_report が on のプロファイル {ids} では、報告の書き込みも通常のツール呼び出しとして"
+                         f"過程の採点（{'/'.join(types)}）と漏洩検査に入ります（報告の中身は採点に使いませんが、回数などの結果は変わりえます）")
+    off = [p.id for p in profiles if not p.problem_report]
+    if off:
+        warns.append(f"problem_report が on のプロファイル {[p.id for p in on]} と off のプロファイル {off} が混ざっています。"
+                     "報告の書き込みは過程の採点・漏洩検査に入るため、比べる腕は problem_report を同じ設定にしてください")
     return warns
 
 
