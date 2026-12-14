@@ -213,7 +213,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <table>
 <tr><th>#</th><th>加えたもの</th><th>出どころ</th><th>理由</th></tr>
 <tr><td>1</td><td>タスクの <code>split</code>（train / dev / holdout）と <code>family</code>。<code>run --split</code>。1 つの family が複数の分割にまたがると警告</td><td>AutoSaddler・arXiv:2607.12227（グループ単位の分割）、Meta-Harness</td><td>同じ依頼から派生した似たタスクが分割をまたぐと答えが漏れる</td></tr>
-<tr><td>2</td><td>holdout と他のタスクを 1 回の実行に混ぜると止める。holdout の実行はキャッシュを読まず書かない</td><td>Meta-Harness、Darwin Gödel Machine</td><td>改善役に渡す結果フォルダ・共有のキャッシュに holdout のトランスクリプトを入れない。候補と現行を同じ時点で実行する</td></tr>
+<tr><td>2</td><td>holdout と他のタスクを 1 回の実行に混ぜると止める。holdout の実行は試行・判定の結果をキャッシュから再利用せず、保存もしない（費用の見積もりだけは既存のキャッシュの費用を読む）</td><td>Meta-Harness、Darwin Gödel Machine</td><td>改善役に渡す結果フォルダ・共有のキャッシュに holdout のトランスクリプトを入れない。候補と現行を同じ時点で実行する</td></tr>
 <tr><td>3</td><td>holdout 利用台帳（<code>holdout_uses.jsonl</code>。id とハッシュだけ）</td><td>holdout の使い回しによる過学習、組織の「プロンプトをログに書かない」規則</td><td>holdout を見るたびに偶然の勝ちが出やすくなる。回数を多重比較の補正に使う</td></tr>
 <tr><td>4</td><td>タスク単位の改善・悪化の数と正確な両側符号検定（Δ・<code>gate</code>・<code>promote</code>）</td><td>The Regression Tax（arXiv:2607.22520。回帰が改善の 59% を打ち消した。正確 McNemar）</td><td>区間だけでは、平均が上がって一部のタスクが壊れる変更が見えない</td></tr>
 <tr><td>5</td><td><code>gate --max-regressions</code>（回帰予算）</td><td>GRASP（arXiv:2605.29668）の R(c) ≤ R₀</td><td>リリース判定でも、宣言した件数を超える悪化を止められる（既定は数えず v0.4.0 と同じ）</td></tr>

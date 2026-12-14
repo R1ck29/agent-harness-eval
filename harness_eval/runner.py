@@ -214,10 +214,14 @@ def _progress_mark(rec: TrialRecord, *, show_cache: bool = True) -> str:
 
 def _report_unavailable(rec: TrialRecord) -> bool:
     """problem_report が on なのに、その試行では報告を無効にした（準備の失敗・未対応の環境。案内も環境変数も渡していない）か、
-    報告の読み取りがハーネス側の例外で失敗した（rejected: "error: …"）。キャッシュに保存せず、再利用もしない。
-    リンク・大きすぎるなど solver が置いたものを読まなかった理由（rejected）は試行の結果なので対象にしない。"""
+    報告の読み取りがハーネス側で失敗した（例外の rejected: "error: …"、一時的な I/O の失敗の rejected: "io_error"）。
+    キャッシュに保存せず、再利用もしない。リンク・大きすぎるなど solver が置いたものを読まなかった理由（rejected）は試行の結果なので
+    対象にしない。"""
     p = (rec.meta or {}).get("problems")
-    return isinstance(p, dict) and (bool(p.get("disabled")) or str(p.get("rejected") or "").startswith("error:"))
+    if not isinstance(p, dict):
+        return False
+    rejected = str(p.get("rejected") or "")
+    return bool(p.get("disabled")) or rejected == problems.IO_ERROR or rejected.startswith("error:")
 
 
 def cache_key(task: Task, profile: Profile, version: str | None, trial: int, opt: RunOptions, route: str = "", *,
@@ -241,8 +245,10 @@ class Runner(JudgePhase):
         mixing = split_mixing(list({t.id: t for t, _ in self.pairs}.values()))
         if mixing:
             raise SpecError(mixing)
-        # holdout はキャッシュを読まず書かない: 候補と現行を同じ時点で実行して比べるため（キャッシュの現行は別の時点の結果）、
-        # また holdout の試行の記録（最終応答・ツール入力）を、train と共有するキャッシュフォルダに残さないため
+        # holdout は試行の結果をキャッシュから再利用せず、保存もしない: 候補と現行を同じ時点で実行して比べるため（キャッシュの現行は
+        # 別の時点の結果）、また holdout の試行の記録（最終応答・ツール入力）を、train と共有するキャッシュフォルダに残さないため。
+        # 費用の見積もり（plan の _cost_history・judge_estimate の _judge_history）は --no-cache と同じく既存のキャッシュの費用・
+        # トークンを読む
         self.holdout = any(t.split == "holdout" for t, _ in self.pairs)
         if self.holdout:
             opt.use_cache = False
@@ -447,6 +453,7 @@ class Runner(JudgePhase):
         return plan["solver"]["estimated_cost_usd"] + (j.get("estimated_cost_usd_max") or 0.0)
 
     def _cost_history(self) -> dict[tuple[str, str | None], float]:
+        """キャッシュの試行の実測費用の平均（見積もり用）。--no-cache・holdout でも読む（試行の結果は再利用しないが、費用の履歴は使う）。"""
         acc: dict[tuple[str, str | None], list[float]] = {}
         d = self.opt.cache_dir
         if d.is_dir():
@@ -475,7 +482,8 @@ class Runner(JudgePhase):
 
     def _cache_put(self, rec: TrialRecord) -> None:
         # 再利用してよいのは有効な結果だけ。タイムアウトはネットワーク断などの一時的な原因でも起きるため保存しない。
-        # problem_report を無効にした試行も保存しない（案内・環境変数を渡しておらず、同じキーの試行と条件が違う）
+        # problem_report を無効にした試行も保存しない（案内・環境変数を渡しておらず、同じキーの試行と条件が違う）。報告をハーネス側の
+        # 一時的な I/O の失敗で読めなかった試行（io_error）も保存しない（読み直せば読めうる）
         if not self.opt.use_cache or not rec.valid or (rec.error or {}).get("type") == "timeout" or _report_unavailable(rec):
             return
         self.opt.cache_dir.mkdir(parents=True, exist_ok=True)

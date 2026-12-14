@@ -12,13 +12,15 @@
   （キャッシュの同じ項目も）とレポートの「問題の報告」には件数と種類だけを入れる。ただし報告の書き込み（コマンド・Write の本文）は
   通常の操作なので、生ログ stdout.jsonl（--keep none では消す）と tool_calls（trials.jsonl・保存したときのキャッシュ）に伏せずに残る
   （本文に書かれた秘密も残りうる。案内で書かないよう求めるだけ）
-- 報告を無効にした試行はキャッシュに保存せず、再利用もしない（runner._report_unavailable）。ENV は報告先を開けた試行にだけ
+- 報告を無効にした試行と、報告をハーネス側の一時的な I/O の失敗（EMFILE・EIO など。rejected: "io_error"）で読めなかった試行は
+  キャッシュに保存せず、再利用もしない（runner._report_unavailable）。ENV は報告先を開けた試行にだけ
   runner が渡し、inherit_env・env の同じ名前の値は build_env で消す
 - 集めた報告ファイルは直接は採点・除外・結論に使わない（runner は採点と LLM 判定の入力をそろえたあとに読む）。書き込みの操作は
   評価対象のツール呼び出しで、tool_used の input_match などは書き込みコマンドの本文にも一致しうる
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -51,6 +53,11 @@ _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | _CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | _CLOEXEC | getattr(os, "O_BINARY", 0)
 _NEW_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _CLOEXEC | getattr(os, "O_BINARY", 0)
+# 読まなかった理由のうち、報告そのものではなくハーネス側の一時的な I/O の失敗（ファイル記述子・メモリの不足・EIO など）。同じ報告を
+# 読み直せば読めうるので、試行の結果としてキャッシュに残さない（runner._report_unavailable）
+IO_ERROR = "io_error"
+# リンクを O_NOFOLLOW で開いたときの errno（Linux などは ELOOP、FreeBSD は EMLINK、NetBSD は EFTYPE）
+_LINK_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, getattr(errno, "EFTYPE", errno.ELOOP)})
 
 
 class Unsupported(OSError):
@@ -159,14 +166,15 @@ def redact(text: str, secrets: Iterable[str]) -> str:
 def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[bytes | None, str | None]:
     """(中身, 読まなかった理由)。なければ (None, None)。dir_fd を渡すと、そのフォルダの中の name（区切りなし）を開く。
     リンクはたどらず（O_NOFOLLOW）、FIFO で止まらない（O_NONBLOCK）。開いたものを fstat で確かめ、通常ファイル以外・
-    リンク数が 2 以上（ハードリンク）・max_bytes を超えるものは読まない。"""
+    リンク数が 2 以上（ハードリンク）・max_bytes を超えるものは読まない。OSError は _os_reason で、ファイルが原因の理由と
+    ハーネス側の一時的な失敗（io_error）に分ける。"""
     kw = {"dir_fd": dir_fd} if dir_fd is not None else {}
     try:
         st = os.stat(name, follow_symlinks=False, **kw)
     except FileNotFoundError:
         return None, None
-    except OSError:
-        return None, "unreadable"
+    except OSError as e:
+        return None, _os_reason(e)
     if stat.S_ISLNK(st.st_mode):
         return None, "symlink"
     if not stat.S_ISREG(st.st_mode):
@@ -175,8 +183,8 @@ def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[by
         fd = os.open(name, _FILE_FLAGS, **kw)
     except FileNotFoundError:
         return None, None
-    except OSError:
-        return None, "symlink"  # 調べたあとにリンクへ差し替えられた（ELOOP）など
+    except OSError as e:
+        return None, _os_reason(e, opening=True)  # 調べたあとにリンクへ差し替えられた（ELOOP）など
     try:  # 開いた fd はここで必ず閉じる（調べたあとにフォルダ・FIFO へ差し替えられても、どの道でも漏らさない）
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -190,12 +198,24 @@ def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[by
         while size <= max_bytes and (chunk := os.read(fd, max_bytes + 1 - size)):
             chunks.append(chunk)
             size += len(chunk)
-    except OSError:
-        return None, "unreadable"
+    except OSError as e:
+        return None, _os_reason(e)
     finally:
         os.close(fd)
     data = b"".join(chunks)
     return (None, "too_large") if len(data) > max_bytes else (data, None)
+
+
+def _os_reason(e: OSError, opening: bool = False) -> str:
+    """読めなかった理由。ファイル（solver が置いたもの）が原因と分かるものだけをその理由にし、ほかはハーネス側の一時的な失敗
+    （EMFILE・ENFILE・EIO・ENOMEM・EAGAIN など。io_error）として扱う（試行の結果としてキャッシュに残さない側に倒す）。"""
+    if opening and e.errno in _LINK_ERRNOS:
+        return "symlink"
+    if opening and e.errno == errno.ENXIO:  # 調べたあとにソケットなどへ差し替えられた
+        return "not_regular"
+    if e.errno in (errno.EACCES, errno.EPERM):  # 権限を外された
+        return "unreadable"
+    return IO_ERROR
 
 
 def _entry(line: str) -> tuple[dict[str, str], bool]:

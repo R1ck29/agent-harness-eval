@@ -4,7 +4,10 @@ import io
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from datetime import datetime
@@ -22,11 +25,109 @@ from fake_env import FAKE_VARS, SUFFIX  # noqa: E402
 FAKE = ROOT / "tests" / "fake_agents"
 
 
+def _alive(pid: int) -> bool:
+    """pid のプロセスが動いている（回収待ちのゾンビは止まったとみなす）。"""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+@contextlib.contextmanager
+def reap_on_failure(proc, pid_log: Path):
+    """本体（アサーションを含む）が失敗したら、ハーネス（proc。別セッションで起動したもの）のプロセスグループと、pid_log
+    （偽 CLI が 1 行 1 件の JSON で pid を残す）に記録された偽 CLI（別セッションのリーダー）のプロセスグループを止めてから失敗を
+    伝える。成功したときは止めない（止まったことを確かめた pid が再利用されていても、別のプロセスを止めないため）。"""
+    try:
+        yield
+    except BaseException:
+        for pgid in [proc.pid] + [json.loads(x).get("pid") for x in (pid_log.read_text().splitlines() if pid_log.exists() else [])
+                                  if x.strip()]:
+            try:
+                os.killpg(int(pgid), signal.SIGKILL)
+            except (OSError, TypeError, ValueError):
+                pass
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=10)
+        raise
+
+
 def run_cli(*args: str) -> tuple[int, str]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
         code = main(list(args))
     return code, buf.getvalue()
+
+
+# reap_on_failure の確認用の「ハーネス」: 別セッションの偽 CLI（pid を記録）と、同じグループの子を起動し、偽 CLI を止めずに
+# 抜ける（exit）か、動き続ける（stay）
+_FAKE_HARNESS = """
+import json, subprocess, sys, time
+log, child_file, mode = sys.argv[1:]
+sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+fake = subprocess.Popen(sleep, start_new_session=True)
+child = subprocess.Popen(sleep)
+open(log, "a").write(json.dumps({"pid": fake.pid}) + "\\n")
+open(child_file, "w").write(str(child.pid))
+if mode == "stay":
+    time.sleep(60)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "プロセスグループを使うため POSIX のみ")
+class ReapOnFailure(unittest.TestCase):
+    """Ctrl-C のテストの後始末: 検証のアサーションで失敗しても、ハーネスと偽 CLI のプロセスを残さない。"""
+
+    def start(self, mode: str) -> tuple[subprocess.Popen, Path, list[int]]:
+        tmp = Path(tempfile.mkdtemp(prefix="he reap "))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log, child = tmp / "argv.jsonl", tmp / "child.pid"
+        proc = subprocess.Popen([sys.executable, "-c", _FAKE_HARNESS, str(log), str(child), mode],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        deadline = time.monotonic() + 20
+        while not (log.exists() and child.exists() and child.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        pids = [json.loads(log.read_text())["pid"], int(child.read_text())]
+        if mode == "exit":
+            proc.wait(timeout=10)  # ハーネスは偽 CLI を止めずに先に抜けた
+        return proc, log, pids
+
+    @staticmethod
+    def kill_groups(proc: subprocess.Popen, pgids: list[int]) -> None:
+        for pgid in pgids:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        proc.communicate()
+
+    def assert_gone(self, pids: list[int]) -> None:
+        deadline = time.monotonic() + 5  # 親が抜けたあと init が回収するまで少し待つ
+        while any(map(_alive, pids)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([p for p in pids if _alive(p)], [])
+
+    def test_assertion_failure_kills_the_harness_and_fake_cli_groups(self):
+        for mode in ("exit", "stay"):
+            with self.subTest(mode=mode):
+                proc, log, pids = self.start(mode)
+                self.assertTrue(all(map(_alive, pids)))
+                with self.assertRaises(AssertionError):
+                    with reap_on_failure(proc, log):
+                        self.assertEqual(proc.returncode, 130)  # 検証の失敗（communicate のあとのアサーション）
+                self.assert_gone(pids + ([proc.pid] if mode == "stay" else []))
+                self.assertIsNotNone(proc.returncode)
+
+    def test_success_leaves_processes_alone(self):
+        proc, log, pids = self.start("stay")
+        self.addCleanup(self.kill_groups, proc, [proc.pid, pids[0]])
+        with reap_on_failure(proc, log):
+            pass
+        self.assertTrue(all(map(_alive, [proc.pid, *pids])))
 
 
 class E2E(unittest.TestCase):
@@ -243,9 +344,6 @@ class E2E(unittest.TestCase):
 
     def _ctrl_c_run(self, launch: list[str]) -> None:
         """Ctrl-C で未開始の試行は始めず、実行中のエージェントは止め、一時ホームを残さない。launch は harness_eval の前に付ける起動のしかた。"""
-        import signal
-        import subprocess
-        import time
         t = self.ex / "tasks" / "slow.yaml"
         t.write_text("id: slow\ntargets: [claude_code]\nprompt: FAKE_TIMEOUT\nlimits: {timeout_s: 120}\nallow_tools: [Read]\n"
                      "graders: [{type: regex, pattern: ok}, {type: tool_used, tool: Bash, max: 0}]\n", encoding="utf-8")
@@ -256,17 +354,9 @@ class E2E(unittest.TestCase):
         cmd = [*launch, "-m", "harness_eval", "run", "--tasks", str(t), "--profiles",
                str(self.ex / "profiles" / "claude-baseline.yaml"), "--trials", "3", "--no-llm",
                "--out", str(self.out), "--cache-dir", str(self.cache)]
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        fake_pid = None
-
-        def kill_fakes() -> None:  # 記録に残った偽 CLI（別セッションのリーダー）をすべて止める（後の試行で起動したものも）
-            for line in (self.argv_log.read_text().splitlines() if self.argv_log.exists() else []):
-                try:
-                    os.killpg(json.loads(line)["pid"], signal.SIGKILL)
-                except (OSError, ValueError, KeyError):
-                    pass
-
-        try:
+        # ハーネスは別セッションで起動する（失敗時にハーネスとその子をプロセスグループごと止められるように。SIGINT は pid に送る）
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        with reap_on_failure(proc, self.argv_log):  # 検証（アサーション）の失敗でも、ハーネスと偽 CLI を置き土産にしない
             deadline = time.monotonic() + 20
             while not (self.argv_log.exists() and self.argv_log.read_text().strip()) and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -275,25 +365,15 @@ class E2E(unittest.TestCase):
             t0 = time.monotonic()
             proc.send_signal(signal.SIGINT)
             out, _ = proc.communicate(timeout=30)
-        except BaseException:
-            proc.kill()  # 失敗したときに、子と別セッションの偽 CLI を置き土産にしない
-            proc.communicate()
-            kill_fakes()
-            raise
-        self.assertLess(time.monotonic() - t0, 15, out)
-        self.assertEqual(proc.returncode, 130, out)
-        self.assertEqual(len(self.argv_log.read_text().splitlines()), 1, out)  # 2・3 試行目は始まらない
-        self.assertEqual(list(self.out.rglob("home")), [])
-        self.assertEqual(list(self.cache.glob("*.json")) if self.cache.exists() else [], [])  # 中断した試行はキャッシュしない
-        deadline = time.monotonic() + 5  # 実行中だった偽 CLI も止まっている（親が抜けたあと init が回収するまで少し待つ）
-        while time.monotonic() < deadline:
-            try:
-                os.kill(fake_pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.1)
-        else:
-            self.fail(f"偽 CLI（pid {fake_pid}）が残っている\n{out}")
+            self.assertLess(time.monotonic() - t0, 15, out)
+            self.assertEqual(proc.returncode, 130, out)
+            self.assertEqual(len(self.argv_log.read_text().splitlines()), 1, out)  # 2・3 試行目は始まらない
+            self.assertEqual(list(self.out.rglob("home")), [])
+            self.assertEqual(list(self.cache.glob("*.json")) if self.cache.exists() else [], [])  # 中断した試行はキャッシュしない
+            deadline = time.monotonic() + 5  # 実行中だった偽 CLI も止まっている（親が抜けたあと init が回収するまで少し待つ）
+            while _alive(fake_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(_alive(fake_pid), f"偽 CLI（pid {fake_pid}）が残っている\n{out}")
 
     @unittest.skipIf(os.name == "nt", "SIGINT の送り方が異なるため POSIX のみ")
     def test_ctrl_c_stops_quickly_and_cleans_up(self):

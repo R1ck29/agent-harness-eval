@@ -144,7 +144,8 @@ def route_signature(profile: Profile, environ: dict[str, str]) -> str:
     秘密（キー・トークン・ヘッダ）は名前だけ。秘密でないもの（モデルの別名の実体・接続先・切り替え）は値の短いハッシュも含め、
     値だけを変えても再実行されるようにする（値そのものは残さない）。"""
     chosen, _ = route_variables(profile, environ)
-    dropped = set(INHERITED_UNSET) | set(profile.env_unset)
+    # HARNESS_PROBLEM_REPORT は inherit_env にあっても solver に渡さない（build_env が消す）ので数えない
+    dropped = set(INHERITED_UNSET) | set(profile.env_unset) | {PROBLEM_REPORT_ENV}
     extra = [n for n in profile.inherit_env if n not in chosen and environ.get(n) and n not in dropped]
     parts = []
     for name in sorted(chosen + extra):

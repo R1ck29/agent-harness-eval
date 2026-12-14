@@ -12,6 +12,8 @@
 - Codex の workspace-write では --add-dir で報告先を足し、利用者の -c・--config（どの書き方でも）には触れない
 - 隔離（bwrap）の中から書け、試行ルートには書けない"""
 import contextlib
+import dataclasses
+import errno
 import io
 import json
 import os
@@ -55,6 +57,48 @@ graders:
   - {type: tool_used, tool: 'Bash|shell', max: 0}
   - {type: tool_used, tool: '.*', max: 0}
 """
+
+
+class FailingOs:
+    """problems の中の os だけを差し替える（ほかの属性は本物）。call（open・read・fstat・stat）が報告ファイル（open・stat は名前、
+    read・fstat は開いた報告ファイルの fd）に対して呼ばれたら OSError(code) を出す。ハーネス側の一時的な I/O の失敗の注入用。"""
+
+    def __init__(self, call: str, code: int):
+        self.call, self.code, self._fds = call, code, set()
+
+    def __getattr__(self, name: str):
+        return getattr(os, name)
+
+    def _fail(self, name: str, target) -> None:
+        if name == self.call and (target == problems.FILENAME or target in self._fds):
+            raise OSError(self.code, os.strerror(self.code))
+
+    def open(self, path, *a, **k):
+        self._fail("open", path)
+        fd = os.open(path, *a, **k)
+        if path == problems.FILENAME:
+            self._fds.add(fd)
+        return fd
+
+    def stat(self, path, *a, **k):
+        self._fail("stat", path)
+        return os.stat(path, *a, **k)
+
+    def fstat(self, fd):
+        self._fail("fstat", fd)
+        return os.fstat(fd)
+
+    def read(self, fd, n):
+        self._fail("read", fd)
+        return os.read(fd, n)
+
+    def close(self, fd):
+        self._fds.discard(fd)
+        return os.close(fd)
+
+
+IO_FAILURES = (("open", errno.EMFILE), ("open", errno.ENFILE), ("read", errno.EIO), ("fstat", errno.EIO),
+               ("stat", errno.ENOMEM), ("read", errno.EAGAIN))
 
 
 def stat_mode(p: Path) -> int:
@@ -146,6 +190,26 @@ class Collect(unittest.TestCase):
         s = self.collect()
         self.assertEqual((s["count"], s["rejected"]), (0, "symlink"))
         self.assert_no_host(s)
+
+    def test_transient_io_errors_are_io_error_not_a_report_rejection(self):
+        """ハーネス側の一時的な I/O の失敗（EMFILE・ENFILE・EIO・ENOMEM・EAGAIN）は、報告が原因の理由（symlink・unreadable）に
+        せず io_error にする。fd は漏らさない。"""
+        self.path.write_text('{"message": "x"}\n', encoding="utf-8")
+        for call, code in IO_FAILURES:
+            with self.subTest(call=call, errno=errno.errorcode[code]):
+                fake = FailingOs(call, code)
+                with mock.patch.object(problems, "os", fake):
+                    s = self.collect()
+                self.assertEqual((s["count"], s["rejected"]), (0, problems.IO_ERROR))
+                self.assertEqual(fake._fds, set())  # 開いた報告ファイルは閉じた
+        self.assertEqual(self.collect()["count"], 1)  # 失敗がなければ同じ報告を読める
+
+    def test_report_caused_open_errors_keep_their_reasons(self):
+        """リンクへの差し替え（ELOOP）・ソケットなど（ENXIO）・権限（EACCES）は、従来どおり報告が原因の理由にする。"""
+        self.path.write_text('{"message": "x"}\n', encoding="utf-8")
+        for code, why in ((errno.ELOOP, "symlink"), (errno.ENXIO, "not_regular"), (errno.EACCES, "unreadable")):
+            with self.subTest(errno=errno.errorcode[code]), mock.patch.object(problems, "os", FailingOs("open", code)):
+                self.assertEqual(self.collect()["rejected"], why)
 
     def test_hardlinked_report_file_is_not_read(self):
         os.link(self.outside() / problems.FILENAME, self.path)
@@ -333,6 +397,35 @@ class Options(unittest.TestCase):
         (self.tmp / "bad.yaml").write_text("id: x\nagent: codex\nproblem_report: 1\n", encoding="utf-8")
         with self.assertRaises(SpecError):
             load_profile(self.tmp / "bad.yaml")
+
+    def test_python_built_profiles_get_distinct_cache_keys(self):
+        """dataclasses.replace で既定 off のフラグ（show_limits・problem_report）を変えたプロファイルも、YAML と同じく
+        キャッシュキーが分かれる（実際の値を見る）。off（YAML の省略・false、replace で false）のハッシュは従来どおり。"""
+        task = load_task(EX / "tasks" / "arithmetic-no-skill.yaml")
+        opt = runner.RunOptions()
+        flags = {"off": {}, "limits": {"show_limits": True}, "report": {"problem_report": True},
+                 "both": {"show_limits": True, "problem_report": True}}
+        for pid, golden in GOLDEN.items():
+            src = (EX / "profiles" / f"{pid}.yaml").read_text(encoding="utf-8")
+            base = load_profile(EX / "profiles" / f"{pid}.yaml")
+            keys = {}
+            for name, kw in flags.items():
+                with self.subTest(pid=pid, flags=name):
+                    built = dataclasses.replace(base, **kw)
+                    (self.tmp / f"{name}.yaml").write_text(src + "".join(f"\n{k}: true\n" for k in kw), encoding="utf-8")
+                    from_yaml = load_profile(self.tmp / f"{name}.yaml")
+                    self.assertEqual((built.content_hash(), built.harness_hash()),
+                                     (from_yaml.content_hash(), from_yaml.harness_hash()))  # YAML と同じ値
+                    keys[name] = runner.cache_key(task, built, "1.0", 0, opt)
+            self.assertEqual(len(set(keys.values())), len(flags), keys)  # off・各フラグ・両方ですべて別のキー
+            self.assertEqual(base.content_hash(), golden)
+            for kw in ({"show_limits": False}, {"problem_report": False}):
+                self.assertEqual(dataclasses.replace(base, **kw).content_hash(), golden)
+            (self.tmp / "false.yaml").write_text(src + "\nshow_limits: false\nproblem_report: false\n", encoding="utf-8")
+            self.assertEqual(load_profile(self.tmp / "false.yaml").content_hash(), golden)
+            # YAML で on にしたプロファイルを replace で off に戻すと、off のキーに戻る（raw に残った true を使わない）
+            on = load_profile(self.tmp / "both.yaml")
+            self.assertEqual(dataclasses.replace(on, show_limits=False, problem_report=False).content_hash(), golden)
 
     def codex(self, sbx: str = "workspace-write") -> tuple[CodexAdapter, object]:
         (self.tmp / "c.yaml").write_text(f"id: c\nagent: codex\ncodex_sandbox: {sbx}\n", encoding="utf-8")
@@ -707,6 +800,25 @@ class RunE2E(unittest.TestCase):
         self.assertTrue(all(row["report_env"] for row in self.prompts()))
         _, recs, _ = self.run_eval("ok", cache=True, name="-hit")  # 正常な結果は従来どおり再利用する
         self.assertTrue(recs and all(r["from_cache"] for r in recs))
+
+    def test_transient_read_failures_are_never_cached_or_reused(self):
+        """報告の読み取りがハーネス側の一時的な I/O の失敗（os.open の EMFILE、os.read・os.fstat の EIO）で失敗した試行は
+        io_error として残し、保存しない（以前の版が保存したものも再利用しない）。報告が原因の理由（symlink）は従来どおり保存する。"""
+        for call, code in (("open", errno.EMFILE), ("read", errno.EIO), ("fstat", errno.EIO)):
+            with self.subTest(call=call), mock.patch.object(problems, "os", FailingOs(call, code)):
+                _, recs, _ = self.run_eval("ok", cache=True, name=f"-io-{call}")
+                self.assertTrue(recs and all(r["meta"]["problems"]["rejected"] == problems.IO_ERROR and r["valid"] for r in recs), recs)
+                self.assertEqual(self.cached(), [])
+        _, recs, _ = self.run_eval("symlink", cache=True, name="-link")
+        self.assertTrue(recs and all(r["meta"]["problems"]["rejected"] == "symlink" for r in recs), recs)
+        self.assertEqual(len(self.cached()), len(recs))
+        for f in (self.tmp / "cache").glob("*.json"):  # 以前の版が io_error の試行を保存していた場合
+            d = json.loads(f.read_text(encoding="utf-8"))
+            d["meta"]["problems"]["rejected"] = problems.IO_ERROR
+            f.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        _, recs, _ = self.run_eval("ok", cache=True, name="-after-io")
+        self.assertTrue(recs and not any(r["from_cache"] for r in recs))
+        self.assertEqual({(r["meta"]["problems"]["count"], r["meta"]["problems"]["rejected"]) for r in recs}, {(2, None)})
 
     def test_preset_report_variable_never_reaches_the_solver(self):
         """inherit_env・env で HARNESS_PROBLEM_REPORT を渡しても、off と報告を無効にした試行では solver に届かず、on では

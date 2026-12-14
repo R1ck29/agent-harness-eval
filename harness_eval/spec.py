@@ -253,8 +253,11 @@ class Profile:
     def _hash_of(self, slot: str, excluded: tuple[str, ...]) -> str:
         if slot in self.__dict__:
             return self.__dict__[slot]
-        raw = {k: v for k, v in self.raw.items() if k not in excluded and not (k in OPT_IN_KEYS and v is False)}
+        raw = {k: v for k, v in self.raw.items() if k not in excluded and k not in OPT_IN_KEYS}
         raw["trust_workdir"] = self.trust_workdir
+        # 既定 off の項目は raw ではなく実際の値から、有効なときだけ入れる（YAML で省略・false のハッシュは従来どおり。Python で
+        # dataclasses.replace したプロファイルも、有効にすればキーが分かれる）
+        raw.update({k: True for k in OPT_IN_KEYS if getattr(self, k)})
         h = hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False).encode())
         srcs = [step["copy"] for step in self.install if "copy" in step] + list(self.hash_paths)
         for s in srcs:
