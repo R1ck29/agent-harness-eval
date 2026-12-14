@@ -19,7 +19,7 @@ from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
 from harness_eval.graders import JudgeConfig, grade_all, is_clarification_question  # noqa: E402
 from harness_eval.isolation import (build_env, make_trial_paths, run_install, run_process)  # noqa: E402
 from harness_eval.metrics import decide, deltas, gate, paired_bootstrap, pass_hat_k, summarize  # noqa: E402
-from harness_eval.runner import RunOptions, Runner, append_spend, cache_key, month_spent, schedule, select_pairs  # noqa: E402
+from harness_eval.runner import RunOptions, Runner, append_spend, cache_entry, cache_key, month_spent, schedule, select_pairs  # noqa: E402
 from harness_eval.adapters import older_than_verified  # noqa: E402
 from harness_eval.isolation import (INHERITED_UNSET, ancestor_instructions, missing_gateway_models,  # noqa: E402
                                     missing_inherited, dropped_vars, route_signature, route_variables)
@@ -812,7 +812,8 @@ class NoCacheEstimateTests(unittest.TestCase):
         stored = TrialRecord(run_id="old", task_id=self.task.id, profile_id=self.prof.id, agent="claude_code", trial=0,
                              cache_key=key, task_hash="th", profile_hash="ph", cli_version="v", cost_usd=1.25)
         (self.tmp / "cache").mkdir()
-        (self.tmp / "cache" / f"{key}.json").write_text(json.dumps(stored.to_dict()), encoding="utf-8")
+        (self.tmp / "cache" / f"{key}.json").write_text(json.dumps({**stored.to_dict(), "cache_entry": cache_entry(self.prof)}),
+                                                        encoding="utf-8")
         self.assertEqual(r.plan()["cache_hits"], 1)  # 対照: キャッシュを使う実行は再利用する
         holdout = dataclasses.replace(self.task, split="holdout")
         for name, rn in (("--no-cache", self.runner(self.task, use_cache=False)), ("holdout", self.runner(holdout))):
@@ -821,7 +822,7 @@ class NoCacheEstimateTests(unittest.TestCase):
                 plan = rn.plan()
                 self.assertEqual((plan["cache_hits"], plan["agent_calls"], plan["unknown_cost_calls"]), (0, 1, 0))
                 self.assertAlmostEqual(plan["estimated_cost_usd"], 1.25)  # 既存のキャッシュの費用を見積もりに使う
-                rn._cache_put(dataclasses.replace(stored, run_id="new", cache_key="new-key"))
+                rn._cache_put(dataclasses.replace(stored, run_id="new", cache_key="new-key"), self.prof)
                 self.assertEqual(sorted(f.name for f in (self.tmp / "cache").glob("*.json")), [f"{key}.json"])  # 保存しない
 
     def test_docs_say_the_estimate_still_reads_the_cache(self):

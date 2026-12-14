@@ -441,6 +441,8 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <li>タスク定義・フィクスチャ・採点スクリプトの中身（グレーダーを直すと、そのタスクは全プロファイルで再実行）</li>
 <li>プロファイル定義・配布物（copy 元・<code>hash_paths</code>）の中身</li>
 <li>CLI のバージョン・試行番号・harness-eval の版と記録の形式（ツールを更新すると全試行を再実行。<code>trust_workdir</code> を変えても再実行）</li>
+<li>試行キャッシュのスキーマの版（<code>CACHE_SCHEMA</code>。<code>problem_report</code> の報告の読み取りの版もこれで表す。15 で <code>show_limits</code>・<code>problem_report</code> を足したので、以前の版のキャッシュはすべて一度だけ再実行。保存する項目にも版と既定 off の項目の値を記録し、読み込み時に照合する）</li>
+<li>既定 off の <code>show_limits</code>・<code>problem_report</code> の値（プロファイルのハッシュに入る。off ではハッシュは以前と同じ）と、プロファイルの <code>env</code>・<code>inherit_env</code> に書いた予約された変数（<code>HARNESS_PROBLEM_REPORT</code>・<code>HOME</code> など）</li>
 <li>経路の変数の名前（秘密でないものは値のハッシュも。キー・トークン・ヘッダの値は使わない）</li>
 <li>LLM 判定の有無（<code>--no-llm</code>）</li>
 </ul>
@@ -553,15 +555,16 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/trials.jsonl</code></td><td>1 行 1 試行の記録（最終応答・ツール呼び出しの入力を含む）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/trials/&lt;タスク&gt;/&lt;プロファイル&gt;/&lt;n&gt;/stdout.jsonl</code>・<code>stderr.txt</code></td><td>エージェントの生出力（プロンプトと応答を含む）</td><td><code>--keep none</code> で削除</td></tr>
 <tr><td><code>trials/…/&lt;n&gt;/workdir/</code></td><td>エージェントが作ったファイル</td><td>既定は不合格の試行だけ残す（<code>--keep</code>）</td></tr>
+<tr><td><code>trials/…/&lt;n&gt;/problems.jsonl</code></td><td><code>problem_report</code> が on の試行で集めた報告（秘密を伏せた本文。最大 20 件・1 件 500 文字。報告があったときだけ書く）。件数・種類だけは <code>trials.jsonl</code> の <code>meta.problems</code></td><td>残る（<code>--keep</code> によらない。<code>--keep none</code> でも消さない）</td></tr>
 <tr><td><code>trials/…/&lt;n&gt;/home/</code></td><td>一時ホーム（認証ファイルの複製を含みうる）</td><td>試行の終わりに必ず削除（中断時も）</td></tr>
 <tr><td><code>trials/…/&lt;n&gt;/effective_config.json</code></td><td>置いた部品と読み込まれた部品・信頼したパス。試行の起動まで進んだときだけ書く。キャッシュ命中や準備の失敗では、今回の試行フォルダに無いことがある。準備の失敗は試行の <code>error</code> に残る。観測できた分の集計は <code>summary.json</code> の <code>profiles[ID].harness_load</code>。古いキャッシュでは <code>trials.jsonl</code> の <code>effective</code> も空になり得る</td><td>条件付きで残る</td></tr>
 <tr><td><code>&lt;--out&gt;/_doctor/&lt;実行ID&gt;/</code></td><td><code>doctor --live</code> の記録。成功するとこの実行 ID のフォルダは削除される</td><td>NG のとき残る</td></tr>
-<tr><td><code>.harness-eval-cache/</code></td><td>キャッシュ（試行の記録と同じ内容）。<code>judge/</code> は判定キャッシュ（1 票ごとの結果と理由・トークン・費用。判定入力は残さない）</td><td>残る（<code>--no-cache</code>・holdout のタスクを含む実行では作らない。保存しない試行は 6 章の表と、<code>problem_report</code> を無効にした・報告をハーネス側の一時的な I/O の失敗で読めなかった試行）</td></tr>
+<tr><td><code>.harness-eval-cache/</code></td><td>キャッシュ（試行の記録と同じ内容）。<code>judge/</code> は判定キャッシュ（1 票ごとの結果と理由・トークン・費用。判定入力は残さない）</td><td>残る（<code>--no-cache</code>・holdout のタスクを含む実行では作らない。保存しない試行は 6 章の表と、<code>problem_report</code> を無効にした・報告の経路でハーネス側の I/O が失敗した（読めなかった・ハンドルを閉じられなかった）試行。以前のスキーマの版の項目は再利用しない）</td></tr>
 <tr><td><code>&lt;--out&gt;/spend.jsonl</code></td><td>費用台帳（1 行 <code>{at, usd, run_id, agent, billing}</code>）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/holdout_uses.jsonl</code></td><td>holdout 利用台帳（holdout のタスクを含む実行ごとに 1 行。id とハッシュだけで、プロンプト・応答は書かない。11 章）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/promote.json</code></td><td><code>promote</code> の判定と根拠（11 章）</td><td>残る</td></tr>
 </table>
-<p><code>--keep none</code> でも、trials.jsonl とキャッシュ（保存した試行）には最終応答とツール呼び出しの入力（書き込んだ内容やコマンド）が、report.html には最終応答（先頭 4000 文字）とツールの名前が残ります。評価には合成データだけを使い、結果フォルダとキャッシュを社外に出さないでください。</p>
+<p><code>--keep none</code> でも、trials.jsonl とキャッシュ（保存した試行）には最終応答とツール呼び出しの入力（書き込んだ内容やコマンド）が、report.html には最終応答（先頭 4000 文字）とツールの名前が、<code>problem_report</code> が on なら problems.jsonl に伏せた報告の本文が残ります。評価には合成データだけを使い、結果フォルダとキャッシュを社外に出さないでください。</p>
 <p><b>中断（Ctrl-C）</b>：未開始の試行は取り消し、実行中のエージェントは子プロセスごと止めます（トークンを使い続けません）。その実行の集計とレポートは作られませんが、<code>trials.jsonl</code> には完了済みの試行が残ります。キャッシュに保存された試行（除外・タイムアウト・中断は保存しない）は、同じコマンドを再実行すると再利用します。中断で止めた試行は <code>interrupted</code> としてやり直し、holdout の実行と <code>--no-cache</code> では最初からです。</p>
 
 <h2 id="loop">11. 自己改善ループでの使い方</h2>

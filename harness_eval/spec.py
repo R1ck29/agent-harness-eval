@@ -245,6 +245,10 @@ class Profile:
         billing（課金の数え方）と説明・components・preflight は結果に影響しないので含めない。id は含める（キャッシュをプロファイルごとに分ける）。"""
         return self._hash_of("_hash", ("billing", "description", "components", "preflight"))
 
+    def run_flags(self) -> dict[str, bool]:
+        """既定 off の項目の実際の値（キャッシュの項目に記録し、読み込み時に要求と照合する）。"""
+        return {k: bool(getattr(self, k)) for k in OPT_IN_KEYS}
+
     def harness_hash(self) -> str:
         """配布物としての同一性（content_hash から id も除く）。同じ配布物を別の id で評価しても同じ値になり、
         holdout 利用台帳で「評価済みの候補」を数えるときと、promote が候補と現行の同一を見分けるときに使う。"""

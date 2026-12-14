@@ -12,8 +12,9 @@
   （キャッシュの同じ項目も）とレポートの「問題の報告」には件数と種類だけを入れる。ただし報告の書き込み（コマンド・Write の本文）は
   通常の操作なので、生ログ stdout.jsonl（--keep none では消す）と tool_calls（trials.jsonl・保存したときのキャッシュ）に伏せずに残る
   （本文に書かれた秘密も残りうる。案内で書かないよう求めるだけ）
-- 報告を無効にした試行と、報告をハーネス側の一時的な I/O の失敗（EMFILE・EIO など。rejected: "io_error"）で読めなかった試行は
-  キャッシュに保存せず、再利用もしない（runner._report_unavailable）。ENV は報告先を開けた試行にだけ
+- 報告を無効にした試行と、報告の経路でハーネス側の I/O が失敗した試行（EMFILE・EIO などの読み取りの失敗、試行のあとにハンドルを
+  閉じる失敗。rejected: "io_error"）はキャッシュに保存せず、再利用もしない（runner._storable）。ハンドルは cleanup.run_steps の
+  1 つの経路で閉じる（どれかの close が失敗しても残りを閉じ、失敗は記録に入れる）。ENV は報告先を開けた試行にだけ
   runner が渡し、inherit_env・env の同じ名前の値は build_env で消す
 - 集めた報告ファイルは直接は採点・除外・結論に使わない（runner は採点と LLM 判定の入力をそろえたあとに読む）。書き込みの操作は
   評価対象のツール呼び出しで、tool_used の input_match などは書き込みコマンドの本文にも一致しうる
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from .cleanup import Failure, fatal, note, run_steps
 from .effective import _SECRET_ARG
 
 ENV = "HARNESS_PROBLEM_REPORT"
@@ -53,12 +55,9 @@ _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | _CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | _CLOEXEC | getattr(os, "O_BINARY", 0)
 _NEW_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _CLOEXEC | getattr(os, "O_BINARY", 0)
-# 読まなかった理由のうち、報告そのものではなくハーネス側の一時的な I/O の失敗（ファイル記述子・メモリの不足・EIO など）。同じ報告を
-# 読み直せば読めうるので、試行の結果としてキャッシュに残さない（runner._report_unavailable）
+# 読まなかった理由のうち、報告そのものではなくハーネス側の I/O の失敗（ファイル記述子・メモリの不足・EIO、ハンドルを閉じる失敗など）。
+# 同じ報告を読み直せば読めうるので、試行の結果としてキャッシュに残さない（runner._storable）
 IO_ERROR = "io_error"
-# 報告の読み取りの版（problem_report が on のプロファイルのキャッシュキーにだけ入る）。保存した meta.problems の意味が変わったら
-# 上げる。2: 一時的な I/O の失敗を io_error に分けた（以前の版は symlink・unreadable として保存しえた）
-CACHE_VERSION = "2"
 # リンクを O_NOFOLLOW で開いたときの errno（Linux などは ELOOP、FreeBSD は EMLINK、NetBSD は EFTYPE）
 _LINK_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, getattr(errno, "EFTYPE", errno.ELOOP)})
 
@@ -79,27 +78,17 @@ class Channel:
     root_fd: int = -1  # 試行ルートのハンドル（solver の起動前に開いた。problems.jsonl はこの中に書く）
     secrets: frozenset = field(default_factory=frozenset)  # 伏せる値（solver の起動前に集めた）
 
-    def close(self) -> None:
-        """両方のハンドルを閉じる（片方の close が EIO などで失敗しても、もう片方も閉じる）。失敗は閉じ終えてから最初のものを出す。
+    def close(self) -> list[Failure]:
+        """両方のハンドルを閉じ、閉じられなかったものを返す（出さない。片方の close が EIO などで失敗しても、もう片方も閉じる）。
         失敗した fd も -1 にする（close の失敗後は fd が解放済みでありうるので、閉じ直して別のファイルを閉じない）。"""
-        fds = (self.dir_fd, self.root_fd)
+        fds = {"close report dir_fd": self.dir_fd, "close trial root_fd": self.root_fd}
         self.dir_fd = self.root_fd = -1
-        err = _close_all(fds)
-        if err is not None:
-            raise err
+        return close_fds(fds)
 
 
-def _close_all(fds: Iterable[int]) -> OSError | None:
-    """fd（負の値は飛ばす）をすべて閉じ、最初の失敗を返す（出さない）。"""
-    first = None
-    for fd in fds:
-        if fd < 0:
-            continue
-        try:
-            os.close(fd)
-        except OSError as e:
-            first = first or e
-    return first
+def close_fds(fds: Mapping[str, int]) -> list[Failure]:
+    """fd（負の値は飛ばす）をすべて閉じ、失敗を返す（cleanup.run_steps。出さない）。"""
+    return run_steps((name, lambda fd=fd: os.close(fd)) for name, fd in fds.items() if fd >= 0)
 
 
 def open_channel(root: Path, home: Path, environ: Mapping[str, str], extra_env: Mapping[str, str],
@@ -121,8 +110,9 @@ def open_channel(root: Path, home: Path, environ: Mapping[str, str], extra_env: 
             dfd = os.open(DIRNAME, _DIR_FLAGS, dir_fd=hfd)
         finally:
             os.close(hfd)
-    except BaseException:
-        _close_all((dfd, rfd))  # 開いた分はすべて閉じる（hfd の close の失敗でも dfd を漏らさない）。閉じる失敗で元の例外を隠さない
+    except BaseException as e:
+        # 開いた分はすべて閉じる（hfd の close の失敗でも dfd を漏らさない）。閉じる失敗は元の例外に注記し、元の例外を隠さない
+        note(e, close_fds({"close report dir_fd": dfd, "close trial root_fd": rfd}))
         raise
     return Channel(Path(home) / DIRNAME / FILENAME, dfd, rfd, secrets)
 
@@ -205,23 +195,31 @@ def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[by
         return None, None
     except OSError as e:
         return None, _os_reason(e, opening=True)  # 調べたあとにリンクへ差し替えられた（ELOOP）など
-    try:  # 開いた fd はここで必ず閉じる（調べたあとにフォルダ・FIFO へ差し替えられても、どの道でも漏らさない）
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, "not_regular"
-        if st.st_nlink > 1:
-            return None, "hardlink"
-        if st.st_size > max_bytes:
-            return None, "too_large"
-        chunks: list[bytes] = []
-        size = 0
-        while size <= max_bytes and (chunk := os.read(fd, max_bytes + 1 - size)):
-            chunks.append(chunk)
-            size += len(chunk)
+    try:
+        got = _read_open(fd, max_bytes)
     except OSError as e:
-        return None, _os_reason(e)
-    finally:
-        os.close(fd)
+        got = None, _os_reason(e)
+    # 開いた fd はどの道でもここで閉じる（調べたあとにフォルダ・FIFO へ差し替えられても漏らさない）。閉じる失敗はハーネス側の失敗
+    failed = close_fds({"close report file": fd})
+    if fatal(failed):  # 中断（Ctrl-C）は読めなかった理由にしない
+        raise fatal(failed)[0].error
+    return (None, IO_ERROR) if failed else got
+
+
+def _read_open(fd: int, max_bytes: int) -> tuple[bytes | None, str | None]:
+    """開いた fd を fstat で確かめて読む（閉じない）。OSError は呼び出し側で理由に変える。"""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        return None, "not_regular"
+    if st.st_nlink > 1:
+        return None, "hardlink"
+    if st.st_size > max_bytes:
+        return None, "too_large"
+    chunks: list[bytes] = []
+    size = 0
+    while size <= max_bytes and (chunk := os.read(fd, max_bytes + 1 - size)):
+        chunks.append(chunk)
+        size += len(chunk)
     data = b"".join(chunks)
     return (None, "too_large") if len(data) > max_bytes else (data, None)
 
@@ -248,6 +246,14 @@ def _entry(line: str) -> tuple[dict[str, str], bool]:
         kind = obj.get("kind")
         return {"kind": kind if isinstance(kind, str) and kind in KINDS else "other", "message": obj["message"]}, False
     return {"kind": "unparsed", "message": line}, True
+
+
+def mark_io_error(out: dict[str, Any], failures: Iterable[Failure]) -> dict[str, Any]:
+    """報告の経路でハーネス側の I/O が失敗した（試行のあとにハンドルを閉じられなかった など）ことを要約に入れる: rejected を io_error
+    にし（キャッシュに保存・再利用しない）、どの段階が失敗したかを io_errors に残す。読めた件数・種類はそのまま残す。"""
+    out["rejected"] = IO_ERROR
+    out.setdefault("io_errors", []).extend(str(f)[:200] for f in failures)
+    return out
 
 
 def summary(disabled: str | None = None) -> dict[str, Any]:
@@ -281,7 +287,8 @@ def collect(channel: Channel) -> dict[str, Any]:
     data, rejected = _read_file(FILENAME, MAX_BYTES, channel.dir_fd)
     entries: list[dict[str, str]] = []
     malformed = dropped = 0
-    for raw in (data or b"").decode("utf-8", errors="replace").splitlines():
+    # JSONL の行の区切りは LF だけ（str.splitlines は U+2028・U+0085 なども区切り、正しい JSON 1 件を壊すので使わない）。CRLF の CR は strip で除く
+    for raw in (data or b"").decode("utf-8", errors="replace").split("\n"):
         line = raw.strip()
         if not line:
             continue
