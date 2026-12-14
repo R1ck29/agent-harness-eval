@@ -241,7 +241,7 @@ class Profile:
         return self.path.parent
 
     def content_hash(self) -> str:
-        """プロファイル定義 + コピー元ファイル + hash_paths の中身から計算するハッシュ（1 実行内では 1 回だけ計算）。
+        """プロファイル定義 + コピー元ファイル + hash_paths の中身から計算するハッシュ（1 実行内では 1 回だけ計算。trust_workdir・既定 off の項目を書き換えたら計算し直す）。
         billing（課金の数え方）と説明・components・preflight は結果に影響しないので含めない。id は含める（キャッシュをプロファイルごとに分ける）。"""
         return self._hash_of("_hash", ("billing", "description", "components", "preflight"))
 
@@ -251,8 +251,12 @@ class Profile:
         return self._hash_of("_harness_hash", ("billing", "description", "id", "components", "preflight"))
 
     def _hash_of(self, slot: str, excluded: tuple[str, ...]) -> str:
-        if slot in self.__dict__:
-            return self.__dict__[slot]
+        # raw ではなく属性の実際の値から入れる項目（trust_workdir・既定 off の項目）は、メモを使う判定にも含める（計算したあとに
+        # p.show_limits = True などと書き換えても、古いハッシュ・キャッシュキーを返さない）
+        live = (self.trust_workdir, *(bool(getattr(self, k)) for k in OPT_IN_KEYS))
+        memo = self.__dict__.get(slot)
+        if memo is not None and memo[0] == live:
+            return memo[1]
         raw = {k: v for k, v in self.raw.items() if k not in excluded and k not in OPT_IN_KEYS}
         raw["trust_workdir"] = self.trust_workdir
         # 既定 off の項目は raw ではなく実際の値から、有効なときだけ入れる（YAML で省略・false のハッシュは従来どおり。Python で
@@ -268,8 +272,8 @@ class Profile:
                 _hash_tree(h, p)
             else:
                 h.update(f"missing:{s}".encode())
-        self.__dict__[slot] = h.hexdigest()[:16]
-        return self.__dict__[slot]
+        self.__dict__[slot] = (live, h.hexdigest()[:16])
+        return self.__dict__[slot][1]
 
 
 def _hash_tree(h: Any, p: Path) -> None:

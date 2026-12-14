@@ -267,7 +267,7 @@ dry-run は `（--dry-run: 書き換え・書き出しはしていません。�
 
 ```bash
 uv sync --frozen --group dev
-uv run --frozen pytest --cov                         # カバレッジ 80% 以上。収集 862 件、この環境では 861 成功・1 スキップ（Ctrl-C のテストは、bgjob など SIGINT を無視して起動した環境でも、子プロセスの SIGINT を既定に戻すので通る）
+uv run --frozen pytest --cov                         # カバレッジ 80% 以上。収集 871 件、この環境では 870 成功・1 スキップ（Ctrl-C のテストは、bgjob など SIGINT を無視して起動した環境でも、子プロセスの SIGINT を既定に戻すので通る）
 uv run --frozen ruff check .
 uv run --frozen python -m unittest discover -s tests        # 偽 CLI を使い、トークンは使わない
 ```

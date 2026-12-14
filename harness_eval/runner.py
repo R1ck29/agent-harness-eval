@@ -232,8 +232,13 @@ def cache_key(task: Task, profile: Profile, version: str | None, trial: int, opt
     # 段階や判定モデルを変えても解く側を再実行しない。ツールの版は入れる（起動コマンドや採点の作りが変われば再実行する）
     # LLM 判定の有無（--no-llm）は入れる: --no-llm では判定入力が記録に残らないため、同じ結果を LLM 判定ありの実行で再利用すると
     # 必須の LLM 判定を飛ばして採用できてしまう。段階・判定モデルは入れない（判定キャッシュで行うので）
-    raw = "|".join([CACHE_SCHEMA, __version__, task.id, task.content_hash(), profile.id, profile.content_hash(), str(version), str(trial),
-                    route, "llm" if opt.llm else "no-llm"])
+    parts = [CACHE_SCHEMA, __version__, task.id, task.content_hash(), profile.id, profile.content_hash(), str(version), str(trial),
+             route, "llm" if opt.llm else "no-llm"]
+    # problem_report が on のときだけ、報告の読み取りの版を入れる（off のキーは従来どおり）。以前の版が保存した on の結果
+    # （一時的な I/O の失敗を symlink・unreadable に誤って分けたものを含みうる）は再利用しない
+    if profile.problem_report:
+        parts.append(f"problem_report:{problems.CACHE_VERSION}")
+    raw = "|".join(parts)
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
@@ -501,11 +506,24 @@ class Runner(JudgePhase):
             # ほかと同じく tool_calls に入り、過程の採点・漏洩検査の対象で、trials.jsonl と、保存したときのキャッシュにも残る）
             if profile.problem_report:
                 self._collect_problems(rec, tp)
-            return rec
-        finally:
+        except BaseException:
+            self._release(tp, raise_close=False)  # 元の例外（中断の Ctrl-C など）を、ハンドルを閉じる失敗で置き換えない
+            raise
+        self._release(tp)
+        return rec
+
+    def _release(self, tp, *, raise_close: bool = True) -> None:
+        """報告のハンドルを閉じ、一時ホームを消す。一時ホームは認証情報の複製を含みうるので、例外・中断（Ctrl-C）でも、閉じるのに
+        失敗しても（EIO など）必ず消す。閉じる失敗は、試行がすでに例外で終わっているとき（raise_close=False）は記録だけにし、
+        ほかは消したあとに出す。"""
+        try:
             if tp.report is not None:
                 tp.report.close()
-            # 一時ホームは認証情報の複製を含みうるので、例外・中断（Ctrl-C）でも必ず消す
+        except OSError as e:
+            if raise_close:
+                raise
+            self.opt.log(f"  報告のハンドルを閉じられません: {e}")
+        finally:
             release_home(tp, self.opt.log)
 
     @staticmethod
@@ -528,8 +546,11 @@ class Runner(JudgePhase):
             more = adapter.report_args(profile, tp.report.path.parent)
         except Exception as e:
             if tp.report is not None:
-                tp.report.close()
-                tp.report = None
+                report, tp.report = tp.report, None
+                try:
+                    report.close()  # 閉じる失敗（EIO など）で、無効にする理由（元の例外）を置き換えない
+                except OSError:
+                    pass
             tp.report_off = f"{type(e).__name__}: {str(e)[:200]}"
             return
         env[problems.ENV] = str(tp.report.path)

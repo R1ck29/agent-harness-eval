@@ -14,7 +14,9 @@
 import contextlib
 import dataclasses
 import errno
+import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -28,12 +30,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from harness_eval import credentials, problems, runner  # noqa: E402
+from harness_eval import credentials, problems, report, runner  # noqa: E402
 from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
 from harness_eval.cheatproof import leak_check  # noqa: E402
 from harness_eval.cli import main  # noqa: E402
 from harness_eval.isolation import bwrap_problem  # noqa: E402
-from harness_eval.spec import PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks  # noqa: E402
+from harness_eval.record import TrialRecord  # noqa: E402
+from harness_eval.spec import OPT_IN_KEYS, PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks  # noqa: E402
 from fake_env import FAKE_VARS, SUFFIX  # noqa: E402
 from fake_agents.fake_report import FLAG_SECRET, SECRET, SHORT_SECRET  # noqa: E402
 
@@ -99,6 +102,39 @@ class FailingOs:
 
 IO_FAILURES = (("open", errno.EMFILE), ("open", errno.ENFILE), ("read", errno.EIO), ("fstat", errno.EIO),
                ("stat", errno.ENOMEM), ("read", errno.EAGAIN))
+
+
+class CloseEIO:
+    """problems の中の os だけを差し替える（ほかの属性は本物）。close で fd を閉じたあと EIO を出す（Linux と同じく、close が失敗しても
+    fd は解放される）。fail が None なら最初の 1 回だけ、集合なら、その中の fd のときだけ失敗する。"""
+
+    def __init__(self, fail: set | None = None):
+        self.fail, self.calls = fail, []
+
+    def __getattr__(self, name: str):
+        return getattr(os, name)
+
+    def close(self, fd):
+        self.calls.append(fd)
+        os.close(fd)
+        if (len(self.calls) == 1) if self.fail is None else (fd in self.fail):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+
+def fd_count() -> int:
+    return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
+
+
+def legacy_key(task, profile, version, trial, opt, route="", *, routes=None) -> str:
+    """c30bbb7 までの cache_key（報告の読み取りの版を入れない）。以前の版が保存したキャッシュの再現用。"""
+    route = routes if routes is not None else route
+    raw = "|".join([runner.CACHE_SCHEMA, runner.__version__, task.id, task.content_hash(), profile.id, profile.content_hash(),
+                    str(version), str(trial), route, "llm" if opt.llm else "no-llm"])
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+FLAGS = {"off": {}, "limits": {"show_limits": True}, "report": {"problem_report": True},
+         "both": {"show_limits": True, "problem_report": True}}
 
 
 def stat_mode(p: Path) -> int:
@@ -290,6 +326,33 @@ class Collect(unittest.TestCase):
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
         self.assertFalse((self.trial / problems.OUT_NAME).exists())
 
+    def test_close_closes_every_fd_even_if_one_close_fails(self):
+        """Channel.close の最初の os.close（報告先のフォルダ）が EIO で失敗しても、試行ルートのハンドルも閉じてから EIO を出す
+        （FD の数は開く前に戻る）。2 回目の close は何もしない（解放済みの番号を閉じ直さない）。"""
+        before = fd_count()
+        fake = CloseEIO()
+        with mock.patch.object(problems, "os", fake), self.assertRaises(OSError) as cm:
+            self.ch.close()
+        self.assertEqual(cm.exception.errno, errno.EIO)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fd_count(), before - 2)
+        self.assertEqual((self.ch.dir_fd, self.ch.root_fd), (-1, -1))
+        self.ch.close()
+        self.assertEqual(fd_count(), before - 2)
+
+    def test_open_channel_does_not_leak_fds_when_a_close_fails(self):
+        """open_channel の途中で一時ホームのハンドルの close が EIO で失敗しても、開いた報告先と試行ルートのハンドルを閉じて
+        元の EIO を出す（FD は増えない）。"""
+        home = self.tmp / "trial2" / "home"
+        home.mkdir(parents=True)
+        before = fd_count()
+        fake = CloseEIO()
+        with mock.patch.object(problems, "os", fake), self.assertRaises(OSError) as cm:
+            problems.open_channel(home.parent, home, {}, {}, [])
+        self.assertEqual(cm.exception.errno, errno.EIO)
+        self.assertEqual(len(fake.calls), 3)  # 一時ホーム（失敗）・報告先・試行ルート
+        self.assertEqual(fd_count(), before)
+
     def test_open_refuses_anything_already_at_the_report_dir(self):
         """install などが先に置いたもの（通常ファイル・フォルダ・リンク）は使わない（失敗 → runner はその試行の報告を無効にする）。"""
         for make in (lambda d: d.write_text("x", encoding="utf-8"), lambda d: d.mkdir(),
@@ -426,6 +489,56 @@ class Options(unittest.TestCase):
             # YAML で on にしたプロファイルを replace で off に戻すと、off のキーに戻る（raw に残った true を使わない）
             on = load_profile(self.tmp / "both.yaml")
             self.assertEqual(dataclasses.replace(on, show_limits=False, problem_report=False).content_hash(), golden)
+
+    def test_mutating_flags_after_hashing_changes_the_key(self):
+        """ハッシュを計算したあとに属性を直接書き換えても（p.show_limits = True など）古いハッシュを返さない。off・各フラグ・両方で
+        キャッシュキーが分かれ、YAML の同じ設定と同じ値になる。off に戻すと既定のハッシュ（GOLDEN）・キーに戻る。trust_workdir も同じ。"""
+        task = load_task(EX / "tasks" / "arithmetic-no-skill.yaml")
+        opt = runner.RunOptions()
+        for pid, golden in GOLDEN.items():
+            src = (EX / "profiles" / f"{pid}.yaml").read_text(encoding="utf-8")
+            p = load_profile(EX / "profiles" / f"{pid}.yaml")
+            keys = {}
+            for name, kw in FLAGS.items():
+                with self.subTest(pid=pid, flags=name):
+                    for k in OPT_IN_KEYS:
+                        setattr(p, k, kw.get(k, False))
+                    (self.tmp / f"{name}.yaml").write_text(src + "".join(f"\n{k}: true\n" for k in kw), encoding="utf-8")
+                    from_yaml = load_profile(self.tmp / f"{name}.yaml")
+                    self.assertEqual((p.content_hash(), p.harness_hash()), (from_yaml.content_hash(), from_yaml.harness_hash()))
+                    keys[name] = runner.cache_key(task, p, "1.0", 0, opt)
+            self.assertEqual(len(set(keys.values())), len(FLAGS), keys)
+            p.show_limits = p.problem_report = False
+            self.assertEqual(p.content_hash(), golden)
+            self.assertEqual(runner.cache_key(task, p, "1.0", 0, opt), keys["off"])
+            p.trust_workdir = False
+            self.assertNotEqual(p.content_hash(), golden)
+            p.trust_workdir = True
+            self.assertEqual(p.content_hash(), golden)
+
+    def test_report_cache_version_is_only_in_keys_with_reporting_on(self):
+        """報告の読み取りの版は problem_report が on のキャッシュキーにだけ入る（off・show_limits だけのキーは c30bbb7 と同じ）。"""
+        task = load_task(EX / "tasks" / "arithmetic-no-skill.yaml")
+        opt = runner.RunOptions()
+        for pid in GOLDEN:
+            base = load_profile(EX / "profiles" / f"{pid}.yaml")
+            for kw in ({}, {"show_limits": True}, {"problem_report": False}):
+                with self.subTest(pid=pid, kw=kw):
+                    p = dataclasses.replace(base, **kw)
+                    self.assertEqual(runner.cache_key(task, p, "1.0", 0, opt, routes="r"), legacy_key(task, p, "1.0", 0, opt, routes="r"))
+            on = dataclasses.replace(base, problem_report=True)
+            self.assertNotEqual(runner.cache_key(task, on, "1.0", 0, opt, routes="r"), legacy_key(task, on, "1.0", 0, opt, routes="r"))
+
+    def test_html_explains_every_rejection_reason_and_what_is_not_cached(self):
+        """HTML の「問題の報告」の説明に、読まなかった理由のすべて（reference と同じ。unreadable・io_error を含む）と、一時的な
+        I/O の失敗の試行を保存しないことがある。"""
+        rec = TrialRecord(run_id="r", task_id="t", profile_id="p", agent="claude_code", trial=0, cache_key="k", task_hash="h",
+                          profile_hash="h", cli_version=None, meta={"problems": problems.summary()})
+        html = "".join(report._problems_section([rec]))
+        note = html[html.index("<div class='mut'>"):]
+        for reason in ("symlink", "hardlink", "not_regular", "too_large", "unreadable", problems.IO_ERROR, "error: "):
+            self.assertIn(reason, note)
+        self.assertIn("一時的な I/O の失敗で報告を読めなかった試行は保存しない", note)
 
     def codex(self, sbx: str = "workspace-write") -> tuple[CodexAdapter, object]:
         (self.tmp / "c.yaml").write_text(f"id: c\nagent: codex\ncodex_sandbox: {sbx}\n", encoding="utf-8")
@@ -820,6 +933,31 @@ class RunE2E(unittest.TestCase):
         self.assertTrue(recs and not any(r["from_cache"] for r in recs))
         self.assertEqual({(r["meta"]["problems"]["count"], r["meta"]["problems"]["rejected"]) for r in recs}, {(2, None)})
 
+    def test_results_cached_by_the_previous_report_version_are_not_reused(self):
+        """c30bbb7 は一時的な I/O の失敗を symlink・unreadable として保存しえた。on のキーには報告の読み取りの版が入るので、以前の版の
+        キー（版なし）で保存されたそれらの結果は再利用せず実行し直す（以前のキーのままなら再利用される＝対照）。off のキーは変わらず、
+        以前の版が保存した off の結果は従来どおり再利用する。"""
+        with mock.patch.object(runner, "cache_key", legacy_key):
+            _, recs, _ = self.run_eval("ok", cache=True, name="-old")
+            _, off, _ = self.run_eval("ok", on=False, cache=True, name="-old-off")
+        stored = sorted((self.tmp / "cache").glob("*.json"))
+        self.assertEqual(len(stored), len(recs) + len(off))
+        reasons = itertools.cycle(("symlink", "unreadable"))
+        for f in stored:  # 以前の版が、一時的な I/O の失敗を報告が原因の理由として保存した結果
+            d = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(d["meta"].get("problems"), dict):
+                d["meta"]["problems"].update(count=0, kinds={}, rejected=next(reasons))
+                f.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.object(runner, "cache_key", legacy_key):
+            _, hit, _ = self.run_eval("ok", cache=True, name="-old-hit")
+        self.assertTrue(hit and all(r["from_cache"] for r in hit))
+        self.assertEqual({r["meta"]["problems"]["rejected"] for r in hit}, {"symlink", "unreadable"})
+        _, recs, _ = self.run_eval("ok", cache=True, name="-new")
+        self.assertTrue(recs and not any(r["from_cache"] for r in recs))
+        self.assertEqual({(r["meta"]["problems"]["count"], r["meta"]["problems"]["rejected"]) for r in recs}, {(2, None)})
+        _, off, _ = self.run_eval("ok", on=False, cache=True, name="-new-off")
+        self.assertTrue(off and all(r["from_cache"] and "problems" not in r["meta"] for r in off))
+
     def test_preset_report_variable_never_reaches_the_solver(self):
         """inherit_env・env で HARNESS_PROBLEM_REPORT を渡しても、off と報告を無効にした試行では solver に届かず、on では
         試行ごとの報告先で置き換わる。"""
@@ -877,6 +1015,63 @@ class RunE2E(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and bwrap_problem() is None, "bwrap が使えない")
+@unittest.skipUnless(POSIX_FD, "dir_fd でフォルダを固定できない環境")
+class ReleaseOnCloseFailure(unittest.TestCase):
+    """Runner._execute: 報告のハンドルを閉じるのに失敗しても（EIO）、残りの FD を閉じ、一時ホーム（複製した認証ファイル）を消す。
+    試行が例外で終わっていたときは、その例外を閉じる失敗で置き換えない。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="he report close "))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        prof = self.tmp / "claude-baseline.yaml"
+        prof.write_text((EX / "profiles" / "claude-baseline.yaml").read_text(encoding="utf-8") + "\nproblem_report: true\n",
+                        encoding="utf-8")
+        self.logs: list[str] = []
+        self.r = runner.Runner(load_tasks([str(EX / "tasks" / "arithmetic-no-skill.yaml")]), [load_profile(prof)],
+                               runner.RunOptions(llm=False, use_cache=False, log=self.logs.append), self.tmp / "out")
+        self.task, self.profile = self.r.pairs[0]
+
+    def execute(self, error: BaseException | None) -> dict:
+        """偽の _execute_in（認証ファイルを一時ホームに置き、報告の経路を開き、error を出すか記録を返す）で _execute を走らせる。
+        報告先のフォルダのハンドルの close だけが EIO で失敗する。"""
+        fake, seen = CloseEIO(set()), {}
+
+        def execute_in(task, profile, trial, key, adapter, tdir, tp):
+            auth = tp.config_dir / ".credentials.json"
+            auth.write_text('{"accessToken": "x"}', encoding="utf-8")
+            runner.Runner._open_report(profile, adapter, tp, {}, [])
+            fake.fail.add(tp.report.dir_fd)
+            seen.update(home=tp.home, auth=auth, channel=tp.report)
+            if error is not None:
+                raise error
+            return self.r._record(task, profile, trial, key)
+
+        before = fd_count()
+        with mock.patch.object(problems, "os", fake), mock.patch.object(self.r, "_execute_in", execute_in):
+            try:
+                self.r._execute(self.task, self.profile, 0, "k")
+            except BaseException as e:
+                seen["raised"] = e
+        self.assertEqual(fd_count(), before)
+        self.assertEqual((seen["channel"].dir_fd, seen["channel"].root_fd), (-1, -1))
+        self.assertFalse(seen["auth"].exists())
+        self.assertFalse(seen["home"].exists())
+        return seen
+
+    def test_close_failure_still_releases_the_home_and_is_raised(self):
+        seen = self.execute(None)
+        self.assertIsInstance(seen.get("raised"), OSError)
+        self.assertEqual(seen["raised"].errno, errno.EIO)
+
+    def test_close_failure_does_not_replace_the_original_error(self):
+        for error in (RuntimeError("boom"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                self.logs.clear()
+                seen = self.execute(error)
+                self.assertIs(seen.get("raised"), error)
+                self.assertTrue(any("閉じられません" in x for x in self.logs), self.logs)
+
+
 class Sandboxed(unittest.TestCase):
     """隔離（sandbox: bwrap）の中から報告先へ書け、試行ルートには書けない。報告は合否・記録に影響しない。"""
 

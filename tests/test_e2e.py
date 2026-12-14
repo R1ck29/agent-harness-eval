@@ -39,20 +39,42 @@ def _alive(pid: int) -> bool:
         return True
 
 
+def _killpg(pgid) -> None:
+    try:
+        os.killpg(int(pgid), signal.SIGKILL)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _logged_pids(pid_log: Path) -> list:
+    """pid_log の各行の pid。読めない行（書きかけの末尾・JSON のオブジェクトでない）は飛ばす（ほかの行の後始末を止めない）。"""
+    try:
+        lines = pid_log.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row.get("pid"))
+    return out
+
+
 @contextlib.contextmanager
 def reap_on_failure(proc, pid_log: Path):
     """本体（アサーションを含む）が失敗したら、ハーネス（proc。別セッションで起動したもの）のプロセスグループと、pid_log
     （偽 CLI が 1 行 1 件の JSON で pid を残す）に記録された偽 CLI（別セッションのリーダー）のプロセスグループを止めてから失敗を
-    伝える。成功したときは止めない（止まったことを確かめた pid が再利用されていても、別のプロセスを止めないため）。"""
+    伝える。ハーネスを先に止め（ログへの書き込みも止まる）、ログは行ごとに読む（書きかけの行があっても残りを止め、元の失敗を伝える）。
+    成功したときは止めない（止まったことを確かめた pid が再利用されていても、別のプロセスを止めないため）。"""
     try:
         yield
     except BaseException:
-        for pgid in [proc.pid] + [json.loads(x).get("pid") for x in (pid_log.read_text().splitlines() if pid_log.exists() else [])
-                                  if x.strip()]:
-            try:
-                os.killpg(int(pgid), signal.SIGKILL)
-            except (OSError, TypeError, ValueError):
-                pass
+        _killpg(proc.pid)
+        for pgid in _logged_pids(pid_log):
+            _killpg(pgid)
         with contextlib.suppress(Exception):
             proc.communicate(timeout=10)
         raise
@@ -75,7 +97,9 @@ fake = subprocess.Popen(sleep, start_new_session=True)
 child = subprocess.Popen(sleep)
 open(log, "a").write(json.dumps({"pid": fake.pid}) + "\\n")
 open(child_file, "w").write(str(child.pid))
-if mode == "stay":
+if mode.startswith("tail:"):  # ログの末尾に読めない行（書きかけの行など）を残して動き続ける
+    open(log, "a").write(mode[5:])
+if mode == "stay" or mode.startswith("tail:"):
     time.sleep(60)
 """
 
@@ -93,7 +117,7 @@ class ReapOnFailure(unittest.TestCase):
         deadline = time.monotonic() + 20
         while not (log.exists() and child.exists() and child.read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)
-        pids = [json.loads(log.read_text())["pid"], int(child.read_text())]
+        pids = [json.loads(log.read_text().splitlines()[0])["pid"], int(child.read_text())]
         if mode == "exit":
             proc.wait(timeout=10)  # ハーネスは偽 CLI を止めずに先に抜けた
         return proc, log, pids
@@ -120,6 +144,23 @@ class ReapOnFailure(unittest.TestCase):
                     with reap_on_failure(proc, log):
                         self.assertEqual(proc.returncode, 130)  # 検証の失敗（communicate のあとのアサーション）
                 self.assert_gone(pids + ([proc.pid] if mode == "stay" else []))
+                self.assertIsNotNone(proc.returncode)
+
+    def test_truncated_pid_log_still_kills_everything_and_keeps_the_failure(self):
+        """pid のログの末尾に書きかけの行（または JSON のオブジェクトでない行）があっても、ハーネスと記録できた偽 CLI を止め、
+        元のアサーションの失敗を伝える（JSONDecodeError などで置き換えない）。"""
+        for tail in ('{"pid": ', '7\n'):
+            with self.subTest(tail=tail):
+                proc, log, pids = self.start("tail:" + tail)
+                deadline = time.monotonic() + 20
+                while not log.read_text().endswith(tail) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(log.read_text().endswith(tail))
+                self.assertTrue(all(map(_alive, [proc.pid, *pids])))
+                with self.assertRaises(AssertionError):
+                    with reap_on_failure(proc, log):
+                        self.assertEqual(proc.returncode, 130)
+                self.assert_gone([proc.pid, *pids])
                 self.assertIsNotNone(proc.returncode)
 
     def test_success_leaves_processes_alone(self):

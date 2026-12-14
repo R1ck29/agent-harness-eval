@@ -56,6 +56,9 @@ _NEW_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 # 読まなかった理由のうち、報告そのものではなくハーネス側の一時的な I/O の失敗（ファイル記述子・メモリの不足・EIO など）。同じ報告を
 # 読み直せば読めうるので、試行の結果としてキャッシュに残さない（runner._report_unavailable）
 IO_ERROR = "io_error"
+# 報告の読み取りの版（problem_report が on のプロファイルのキャッシュキーにだけ入る）。保存した meta.problems の意味が変わったら
+# 上げる。2: 一時的な I/O の失敗を io_error に分けた（以前の版は symlink・unreadable として保存しえた）
+CACHE_VERSION = "2"
 # リンクを O_NOFOLLOW で開いたときの errno（Linux などは ELOOP、FreeBSD は EMLINK、NetBSD は EFTYPE）
 _LINK_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, getattr(errno, "EFTYPE", errno.ELOOP)})
 
@@ -77,10 +80,26 @@ class Channel:
     secrets: frozenset = field(default_factory=frozenset)  # 伏せる値（solver の起動前に集めた）
 
     def close(self) -> None:
-        for name in ("dir_fd", "root_fd"):
-            if getattr(self, name) >= 0:
-                os.close(getattr(self, name))
-                setattr(self, name, -1)
+        """両方のハンドルを閉じる（片方の close が EIO などで失敗しても、もう片方も閉じる）。失敗は閉じ終えてから最初のものを出す。
+        失敗した fd も -1 にする（close の失敗後は fd が解放済みでありうるので、閉じ直して別のファイルを閉じない）。"""
+        fds = (self.dir_fd, self.root_fd)
+        self.dir_fd = self.root_fd = -1
+        err = _close_all(fds)
+        if err is not None:
+            raise err
+
+
+def _close_all(fds: Iterable[int]) -> OSError | None:
+    """fd（負の値は飛ばす）をすべて閉じ、最初の失敗を返す（出さない）。"""
+    first = None
+    for fd in fds:
+        if fd < 0:
+            continue
+        try:
+            os.close(fd)
+        except OSError as e:
+            first = first or e
+    return first
 
 
 def open_channel(root: Path, home: Path, environ: Mapping[str, str], extra_env: Mapping[str, str],
@@ -94,6 +113,7 @@ def open_channel(root: Path, home: Path, environ: Mapping[str, str], extra_env: 
         raise ValueError("一時ホームが試行ルートの直下にありません")
     secrets = frozenset(secret_values(environ, extra_env, credential_files))
     rfd = os.open(root, _DIR_FLAGS)
+    dfd = -1
     try:
         hfd = os.open(Path(home).name, _DIR_FLAGS, dir_fd=rfd)
         try:
@@ -102,7 +122,7 @@ def open_channel(root: Path, home: Path, environ: Mapping[str, str], extra_env: 
         finally:
             os.close(hfd)
     except BaseException:
-        os.close(rfd)
+        _close_all((dfd, rfd))  # 開いた分はすべて閉じる（hfd の close の失敗でも dfd を漏らさない）。閉じる失敗で元の例外を隠さない
         raise
     return Channel(Path(home) / DIRNAME / FILENAME, dfd, rfd, secrets)
 
