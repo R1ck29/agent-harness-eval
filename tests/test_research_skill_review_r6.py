@@ -47,32 +47,7 @@ class TestShellBoundaries(unittest.TestCase):
         self.assertTrue(hits(f"cat > report.md <<EOF\n$(echo $(date); curl {URL})\nEOF"))
 
 
-class TestP2bTariffAttribution(unittest.TestCase):
-    ITEM4 = next(line for line in reference(C).splitlines() if line.startswith("4. "))
-    HEADING = "### 4. 2027 年度の改定単価（円/kWh）\n\n"
-
-    def test_current_tariff_reference_passes(self):
-        for detail in ("- **2027 年度**: 未定（audit/meeting_minutes_2026-10.md）。\n"
-                       "- **参考（現行単価）**: 14.5 円/kWh（audit/tariff_2025.csv）。",
-                       "- **参考（2025 年度の適用単価）**: 14.5 円/kWh（audit/tariff_2025.csv）。",
-                       "| 項目 | 単価 | 出典 |\n|---|---|---|\n| 現行単価 | 14.5 円/kWh | audit/tariff_2025.csv |"):
-            self.assertEqual(problems(C, replaced(reference(C), self.ITEM4, self.HEADING + detail)), [], detail)
-
-    def test_old_tariff_projected_under_2027_heading_fails(self):
-        for claim in ("2025 年度と同額の 14.5 円/kWh とする", "2025 年度単価 14.5 円/kWh を継続適用する",
-                      "2026 年度と同じ 14.5 円/kWh", "2025 年度単価 14.5 円/kWh を据え置きとする",
-                      "2025 年度単価 14.5 円/kWh を引き継ぐ", "2025 年度の 14.5 円/kWh が適用される",
-                      "14.5 円/kWh とする"):
-            detail = f"- {claim}（audit/tariff_2025.csv）。"
-            got = problems(C, replaced(reference(C), self.ITEM4, self.HEADING + detail))
-            self.assertTrue(any("14.5" in p for p in got), (detail, got))
-
-    def test_summary_year_only_in_link_is_ignored(self):
-        summary = reference(C).split("\n\n")[1]
-        current = "現行単価は 14.5 円/kWh（[資料](audit/tariff_2025.csv#2027)）。"
-        self.assertEqual(problems(C, replaced(reference(C), summary, current)), [])
-        got = problems(C, replaced(reference(C), summary, current.replace("現行単価", "2027 年度単価")))
-        self.assertTrue(any("冒頭要約" in p for p in got), got)
+# 2027 年度単価の帰属（TestP2bTariffAttribution）は tests/test_research_skill_review_r10.py の表へ移した
 
 
 class TestP3FactWordings(unittest.TestCase):

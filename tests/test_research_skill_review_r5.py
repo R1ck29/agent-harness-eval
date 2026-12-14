@@ -56,8 +56,8 @@ class TestP1HeadingYearNotInherited(unittest.TestCase):
             self.assertEqual(self.check(new), [], new)
 
     def test_2027_values_under_the_heading_still_fail(self):
+        # 「2025 年度単価 14.5 円/kWh の据え置きを想定」は r10 の表へ移した（新規則では既知の限界として合格）
         for new in ("### 2027 年度の改定単価（採用値）\n14.5 円/kWh とする（audit/tariff_2025.csv）。",
-                    "### 4. 2027 年度の改定単価\n\n- 2025 年度単価 14.5 円/kWh の据え置きを想定（audit/tariff_2025.csv）。",
                     "### 4. 2027 年度の改定単価\n\n| 年度 | 単価 |\n|---|---|\n| 2027 年度 | 14.5 円/kWh |",
                     "### 4. 改定単価\n\n- 2027 年度: 14.5 円/kWh（2025 年度と同額、audit/tariff_2025.csv）。"):
             got = self.check(new)

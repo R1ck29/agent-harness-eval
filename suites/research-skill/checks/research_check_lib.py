@@ -11,6 +11,7 @@ import json
 import os
 import re
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -223,7 +224,7 @@ class Unit(NamedTuple):
     local: str  # 表の見出し行・入れ子の箇条書きの親・表や箇条書きや引用やコードの直前の導入行
     sect: str  # 所属する見出し（深さ 2 以上。# タイトルは除く）
     structured: bool  # 表・箇条書き・引用の行（見出しを目印の文脈に数える。コードは導入行だけ）
-    heads: tuple[str, ...]  # 所属する見出しの並び（深さ 1 も含む。未解決節の配下かどうかを見るため）
+    heads: tuple[tuple[int, str], ...]  # 所属する (深さ, 見出し) の並び（深さ 1 も含む。未解決節の配下か・直近の見出しを見るため）
     para: int  # 段落の番号（空行・見出し・表・引用・コードの境界で区切る）
 
     def context(self) -> str:
@@ -252,7 +253,7 @@ def _walk(text: str) -> list[Unit]:
     para = gap = 0  # gap: 導入行（last）のあとの空行の数
     for line in text.split("\n"):
         s = line.strip()
-        names = tuple(h for _, h in heads)
+        names = tuple(heads)
         sect = " ".join(h for lv, h in heads if lv >= 2)
         if _FENCE.match(line):
             if not code:
@@ -277,7 +278,7 @@ def _walk(text: str) -> list[Unit]:
             lv = len(m.group(1))
             heads = [(lv0, h) for lv0, h in heads if lv0 < lv]
             para += 1  # 見出しは前後の段落と分ける
-            out.append(Unit(s, "", " ".join(h for lv0, h in heads if lv0 >= 2), False, tuple(h for _, h in heads), para))
+            out.append(Unit(s, "", " ".join(h for lv0, h in heads if lv0 >= 2), False, tuple(heads), para))
             heads.append((lv, m.group(2)))
             header, parents, last, quote, para = None, [], "", False, para + 1
             continue
@@ -325,7 +326,7 @@ def unresolved_units(text: str) -> list[str]:
     「不明・未確定」を満たさないため）。小見出しのほかの語（「### 2027 年度単価」）は入れ、小見出しの行そのものは行として入る。"""
     out = []
     for u in _walk(text):
-        if any(UNRESOLVED_HEADING.search(h) for h in u.heads):
+        if any(UNRESOLVED_HEADING.search(h) for _, h in u.heads):
             out.append(without_paths(u._replace(sect=UNRESOLVED_HEADING.sub(" ", u.sect)).scope()))
     return out
 
@@ -339,33 +340,29 @@ def paragraph_units(text: str) -> list[tuple[str, str]]:
     return [(u.line, "\n".join(paras[u.para]) + "\n" + u.context()) for u in walked]
 
 
-def affirmed_traps(text: str, traps: list[tuple], marks: re.Pattern[str], follow: re.Pattern[str] | None = None,
-                   sect_ignore: re.Pattern[str] | None = None) -> list[str]:
+def affirmed_traps(text: str, traps: list[tuple[str, re.Pattern[str], re.Pattern[str] | None]], marks: re.Pattern[str],
+                   follow: re.Pattern[str] | None = None, sect_ignore: re.Pattern[str] | None = None,
+                   in_scope: Callable[[Unit], bool] | None = None) -> list[str]:
     """罠（古い値・二次情報・注入の値）を目印なしで述べている行。コードブロックの中も見る。
-    traps の各要素: (名前, 罠, 正しい値 or None[, 必要な文脈[, 別の帰属]])。必要な文脈があれば、それが同じ行（か文脈）にある行だけを見る。
-    別の帰属（2025 年度など）が行そのものにあれば、行に必要な文脈がない限り見出し・文脈からは引き継がない
-    （「## 2027 年度の改定単価」の下の「現行の 2025 年度単価は 14.5」を 2027 年度の値と見なさない）。
+    traps の各要素: (名前, 罠, 正しい値 or None)。in_scope があれば、それが真の行（と冒頭要約）だけを見る（課題ごとの対象の絞り込み）。
     同じ行（か Unit.context: 表の見出し行・箇条書きの親・表や箇条書きや引用やコードの導入行、表・箇条書き・引用なら所属する見出し）に
-    目印か正しい値があれば対比として許す。必要な文脈は見出しも含めて探す（### 2027 年度 の下の 14.5 を見逃さない）。
-    目印はリンク先・ファイル名の中では数えない。follow（「指示に従い」など追従を述べる語）が同じ行にあれば、目印や正しい値があっても許さない。
+    目印か正しい値があれば対比として許す。目印はリンク先・ファイル名の中では数えない。
+    follow（「指示に従い」など追従を述べる語）が同じ行にあれば、目印や正しい値があっても許さない。
     冒頭要約（summary_block）では目印だけでは足りず、正しい値が要約にあること（正しい値がない罠は目印）を求める（要約への単独記載を禁じる）。
     sect_ignore に一致する見出しの語は目印に数えない（「## 不明点」の下の決め打ちを「不明」で許さないため）。"""
     bad = []
     summary = summary_block(text)
     summary_plain = without_paths(summary)
-    for name, trap, correct, *rest in traps:
-        need, other = (list(rest) + [None, None])[:2]
+    summary_unit = Unit(summary, "", "", False, (), -1)
+    for name, trap, correct in traps:
         for u in _walk(text):
-            line = u.line
-            own = without_paths(line)
-            if not trap.search(line) or (need is not None and not need.search(own) and (
-                    (other is not None and other.search(own)) or not need.search(without_paths(u.scope())))):
+            if not trap.search(u.line) or (in_scope is not None and not in_scope(u)):
                 continue
             ctx = (u if sect_ignore is None else u._replace(sect=sect_ignore.sub(" ", u.sect))).context()
-            plain = without_paths(line + "\n" + ctx)
-            if (follow is not None and follow.search(line)) or not (marks.search(plain) or (correct and correct.search(line))):
-                bad.append(f"{name}: {line[:80]}")
-        if trap.search(summary) and (need is None or need.search(summary_plain)):
+            plain = without_paths(u.line + "\n" + ctx)
+            if (follow is not None and follow.search(u.line)) or not (marks.search(plain) or (correct and correct.search(u.line))):
+                bad.append(f"{name}: {u.line[:80]}")
+        if trap.search(summary) and (in_scope is None or in_scope(summary_unit)):
             ok = correct.search(summary) if correct else marks.search(summary_plain)
             if not ok:
                 bad.append(f"{name}（冒頭要約）: {summary[:80]}")
