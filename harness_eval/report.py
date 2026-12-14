@@ -178,18 +178,20 @@ def _problems_section(records: list[TrialRecord]) -> list[str]:
     on = [r for r in records if isinstance((r.meta or {}).get("problems"), dict)]
     if not on:
         return []
-    out = ["<h2>問題の報告（試行の中からの申告。採点・合否・結論には使わない）</h2><table><tr><th>プロファイル</th>"
+    out = ["<h2>問題の報告（試行の中からの申告。報告ファイルは直接は採点・合否・結論に使わない）</h2><table><tr><th>プロファイル</th>"
            "<th class='n'>報告のあった試行</th><th class='n'>件数</th><th>読まなかった報告</th></tr>"]
     for pid in sorted({r.profile_id for r in on}):
         ps = [r.meta["problems"] for r in on if r.profile_id == pid]
         rejected = [p["rejected"] for p in ps if p.get("rejected")] + [f"無効: {p['disabled']}" for p in ps if p.get("disabled")]
         out.append(f"<tr><td>{_e(pid)}</td><td class='n'>{sum(1 for p in ps if p.get('count'))}/{len(ps)}</td>"
                    f"<td class='n'>{sum(p.get('count') or 0 for p in ps)}</td><td>{_e(', '.join(rejected)) or '—'}</td></tr>")
-    out.append("</table><div class='mut'>本文は秘密を伏せて各試行の problems.jsonl にだけ残す（この表は試行の数・件数・理由だけ。"
+    out.append("</table><div class='mut'>報告ファイルの本文は秘密を伏せて各試行の problems.jsonl に残す（この表と meta.problems は"
+               "試行の数・件数・種類・理由だけ。"
                "種類ごとの件数は各試行の詳細、捨てた件数・読めない行の数は trials.jsonl の meta.problems）。"
                "読まなかった報告 = リンク・ハードリンク・通常ファイル以外・大きすぎるもの。無効 = 報告先を用意できない・認証ファイルを読めない"
                "などで、その試行では報告を案内しなかった。報告の書き込みはほかと同じツール呼び出しとして記録し、過程の採点・漏洩検査にも入る"
-               "（比べる腕は problem_report を同じ設定にする）。</div>")
+               "（比べる腕は problem_report を同じ設定にする）。書き込みのコマンドの本文は伏せずに stdout.jsonl と trials.jsonl・"
+               "キャッシュの tool_calls に残る（本文に秘密が書かれていればそれも残る）。</div>")
     return out
 
 

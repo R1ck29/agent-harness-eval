@@ -248,14 +248,25 @@ class E2E(unittest.TestCase):
         cmd = [sys.executable, "-m", "harness_eval", "run", "--tasks", str(t), "--profiles",
                str(self.ex / "profiles" / "claude-baseline.yaml"), "--trials", "3", "--no-llm",
                "--out", str(self.out), "--cache-dir", str(self.cache)]
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # バックグラウンド起動（bgjob・nohup など）では呼び出し元が SIGINT を無視しており、子もそれを引き継ぐ。
+        # 端末からの Ctrl-C と同じ条件にするため、起動する側で SIGINT を既定の動作に戻す。
+        def restore_sigint() -> None:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                preexec_fn=restore_sigint)
         deadline = time.monotonic() + 20
         while not (self.argv_log.exists() and self.argv_log.read_text().strip()) and time.monotonic() < deadline:
             time.sleep(0.1)
         time.sleep(0.5)
         t0 = time.monotonic()
         proc.send_signal(signal.SIGINT)
-        out, _ = proc.communicate(timeout=30)
+        try:
+            out, _ = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()  # 失敗したときに、無視された SIGINT で残った子プロセスを置き土産にしない
+            proc.communicate()
+            raise
         self.assertLess(time.monotonic() - t0, 15, out)
         self.assertEqual(proc.returncode, 130, out)
         self.assertEqual(len(self.argv_log.read_text().splitlines()), 1, out)  # 2・3 試行目は始まらない

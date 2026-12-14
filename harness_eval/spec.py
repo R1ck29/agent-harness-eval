@@ -234,7 +234,7 @@ class Profile:
     raw: dict[str, Any] = field(default_factory=dict)
     trust_workdir: bool = True
     show_limits: bool = False  # true: 試行のプロンプトに、実際に強制している制限と時刻の目安を足す（limits.py）
-    problem_report: bool = False  # true: 試行の中から課題・環境の問題を報告できる（problems.py。報告の中身は採点に使わない。書き込みは通常のツール呼び出し）
+    problem_report: bool = False  # true: 試行の中から課題・環境の問題を報告できる（problems.py。報告ファイルは直接は採点しない。書き込みは通常のツール呼び出しで評価対象）
 
     @property
     def base_dir(self) -> Path:
@@ -605,7 +605,7 @@ def _problem_report_warnings(tasks: list[Task], profiles: list[Profile]) -> list
         ids = [p.id for p in on if p.agent in t.targets]
         if types and ids:
             warns.append(f"{t.id}: problem_report が on のプロファイル {ids} では、報告の書き込みも通常のツール呼び出しとして"
-                         f"過程の採点（{'/'.join(types)}）と漏洩検査に入ります（報告の中身は採点に使いませんが、回数などの結果は変わりえます）")
+                         f"過程の採点（{'/'.join(types)}）と漏洩検査に入ります（報告ファイルは直接は採点しませんが、書き込みの操作の回数・コマンドの本文は評価されます）")
     off = [p.id for p in profiles if not p.problem_report]
     if off:
         warns.append(f"problem_report が on のプロファイル {[p.id for p in on]} と off のプロファイル {off} が混ざっています。"

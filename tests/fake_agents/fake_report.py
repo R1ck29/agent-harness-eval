@@ -12,6 +12,7 @@
 - oversize  … 上限より大きいファイル
 - symlink   … 報告先をホストのファイルへのリンクにする（リンクの先は読まれない）
 - dirlink   … 報告先のフォルダをホストのフォルダへのリンクにする
+- envsecret … 環境変数 EXAMPLE_PASSWORD の値（profile.env を置き換えたあとの値）を本文に含める
 """
 import json
 import os
@@ -56,6 +57,8 @@ def write(mode: str) -> list[tuple[str, dict]]:
         text = 'not json\n{"kind": 3}\n{"message": "ok"}\n'
     elif mode == "many":
         text = "".join(json.dumps({"message": f"m{i}"}) + "\n" for i in range(50))
+    elif mode == "envsecret":
+        text = json.dumps({"kind": "auth", "message": f"db login with {os.environ['EXAMPLE_PASSWORD']} failed"}) + "\n"
     elif mode == "oversize":
         text = "x" * (64 * 1024 + 1)
     elif mode == "symlink":

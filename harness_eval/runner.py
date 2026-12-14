@@ -479,7 +479,9 @@ class Runner(JudgePhase):
         tp = make_trial_paths(tdir, adapter.config_dirname)
         try:
             rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
-            if profile.problem_report:  # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む（報告の中身は採点に渡さない）
+            # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む。集めた報告ファイルは採点に渡さない（書き込みの操作は
+            # ほかと同じく tool_calls に入り、過程の採点・漏洩検査の対象で、trials.jsonl・キャッシュにも残る）
+            if profile.problem_report:
                 self._collect_problems(rec, tp)
             return rec
         finally:
@@ -494,16 +496,17 @@ class Runner(JudgePhase):
             rec.meta["problems"] = problems.summary(tp.report_off)
             return
         try:
-            rec.meta["problems"] = problems.collect(tp.report, tp.root)
+            rec.meta["problems"] = problems.collect(tp.report)  # 起動前に固定したハンドルだけを使う（tp.root を解決し直さない）
         except Exception as e:  # 報告の読み取りの失敗で試行を落とさない
             rec.meta["problems"] = {**problems.summary(), "rejected": f"error: {type(e).__name__}"}
 
     @staticmethod
     def _open_report(profile: Profile, adapter, tp, env: dict[str, str], extra: list[str]) -> None:
-        """problem_report の経路を solver の起動前に開く（報告先のフォルダのハンドル・伏せる値・CLI の書き込み許可）。
+        """problem_report の経路を solver の起動前に開く（試行ルートと報告先のフォルダのハンドル・伏せる値・CLI の書き込み許可）。
+        伏せる値は親の環境と、試行に実際に渡す環境（env。profile.env の {home} などを置き換えたあとの値）から集める。
         失敗・未対応の環境では、その試行の報告だけを無効にして理由を残す（環境変数もプロンプトの案内も渡さず、試行は続ける）。"""
         try:
-            tp.report = problems.open_channel(tp.home, os.environ, profile.env, [x.dst for x in tp.lent])
+            tp.report = problems.open_channel(tp.root, tp.home, os.environ, env, [x.dst for x in tp.lent])
             more = adapter.report_args(profile, tp.report.path.parent)
         except Exception as e:
             if tp.report is not None:
@@ -607,6 +610,7 @@ class Runner(JudgePhase):
         after = snapshot(tp.workdir)
         rec.files_created = sorted(k for k in after if k not in before)
         rec.files_modified = sorted(k for k in after if k in before and after[k] != before[k])
+        # problem_report の報告の書き込みもほかと同じくここに入る（コマンドの本文は伏せない。trials.jsonl・キャッシュに残る）
         rec.tool_calls = [vars(c) for c in parsed.tool_calls]
         rec.skill_calls, rec.subagent_calls = parsed.skill_calls, parsed.subagent_calls
         rec.hook_calls = parsed.hook_calls if task.uses_hooks else None  # 記録を取ったときだけ（取っていなければ不明）

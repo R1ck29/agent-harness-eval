@@ -1,11 +1,14 @@
 """problem_report（プロファイル、既定 off）のテスト。偽の CLI だけを使う（モデルは呼ばない）。
 - off: 環境変数もプロンプトの案内もなく、記録・成果物は以前と同じ
-- on: solver の起動前に固定したフォルダの報告を、一時ホームを消す前に集め、伏せて problems.jsonl にだけ残す
-  （壊れた行・多すぎる・大きすぎる・リンク・差し替え・FIFO を扱う）
+- on: solver の起動前に固定したフォルダの報告を、一時ホームを消す前に集め、伏せて、起動前に固定した試行ルートの problems.jsonl に
+  残す（壊れた行・多すぎる・大きすぎる・リンク・差し替え・FIFO を扱う。試行ルートを差し替えられてもその先には書かない）
+- meta.problems・HTML の「問題の報告」には件数と種類だけ。報告の書き込みのコマンドの本文（秘密を含む）は tool_calls（trials.jsonl・
+  キャッシュ）に伏せずに残る
 - 報告の書き込み（偽 CLI が本物と同じ形のツールイベントとして出す）は通常のツール呼び出し: tool_calls・過程の採点・漏洩検査に入る
   （validate・run が警告する）。報告の中身（ファイルだけの報告）は採点・除外・結論・gate を変えない
-- 伏せる値は長さにかかわらず伏せる（短い値は単語・値として丸ごと現れたときだけ。off の場合を含む）
-- 報告先を用意できないとき（install が同名のファイルを置いた・未対応の環境・認証ファイルを読めない）は、その試行の報告だけを無効にする
+- 伏せる値は長さにかかわらず伏せる（短い値は単語・値として丸ごと現れたときだけ。off の場合を含む）。profile.env の置き換えたあとの値も伏せる
+- 報告先を用意できないとき（install が同名のファイルを置いた・未対応の環境・複製した認証ファイルを読めない・消えた）は、その試行の
+  報告だけを無効にする（--add-dir も足さない）
 - Codex の workspace-write では --add-dir で報告先を足し、利用者の -c・--config（どの書き方でも）には触れない
 - 隔離（bwrap）の中から書け、試行ルートには書けない"""
 import contextlib
@@ -23,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from harness_eval import problems  # noqa: E402
+from harness_eval import credentials, problems, runner  # noqa: E402
 from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
 from harness_eval.cheatproof import leak_check  # noqa: E402
 from harness_eval.cli import main  # noqa: E402
@@ -54,6 +57,10 @@ graders:
 """
 
 
+def stat_mode(p: Path) -> int:
+    return os.stat(p).st_mode & 0o777
+
+
 def run_cli(*args: str) -> tuple[int, str]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
@@ -70,7 +77,7 @@ class Collect(unittest.TestCase):
         self.trial = self.tmp / "trial"
         self.home = self.trial / "home"
         self.home.mkdir(parents=True)
-        self.ch = problems.open_channel(self.home, {}, {}, [])
+        self.ch = problems.open_channel(self.trial, self.home, {}, {}, [])
         self.ch.secrets = frozenset({SECRET, SHORT_SECRET})
         self.path = self.ch.path
 
@@ -79,7 +86,7 @@ class Collect(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def collect(self) -> dict:
-        return problems.collect(self.ch, self.trial)
+        return problems.collect(self.ch)
 
     def put(self, data: bytes) -> dict:
         self.path.write_bytes(data)
@@ -164,15 +171,37 @@ class Collect(unittest.TestCase):
         self.assertEqual(s["count"], 0)
 
     def test_parent_swapped_for_a_symlink_after_open(self):
-        """試行のフォルダ（一時ホームの親）を差し替えても、その先は読まない。"""
+        """試行のフォルダ（一時ホームの親・problems.jsonl の置き場所）を差し替えても、その先は読まず、その先には書かない。"""
+        self.path.write_text('{"message": "before swap"}\n', encoding="utf-8")
         out = self.outside()
         (out / "home").mkdir()
         os.symlink(out / problems.DIRNAME, out / "home" / problems.DIRNAME)
+        host = out / problems.OUT_NAME
+        host.write_text("HOST-ORIGINAL\n", encoding="utf-8")
+        ino = host.stat().st_ino
         os.rename(self.trial, self.tmp / "trial.old")
         os.symlink(out, self.trial)
-        s = problems.collect(self.ch, self.tmp / "trial.old")
-        self.assertEqual(s["count"], 0)
+        s = self.collect()
+        self.assertEqual(s["count"], 1)  # 読んだのも書いたのも、起動前に開いた元のフォルダ（動かした先）
         self.assert_no_host(s, self.tmp / "trial.old")
+        self.assertIn("before swap", (self.tmp / "trial.old" / problems.OUT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((host.read_text(encoding="utf-8"), host.stat().st_ino), ("HOST-ORIGINAL\n", ino))
+
+    def test_save_replaces_a_planted_link_without_touching_its_target(self):
+        """試行ルートに solver が置いた problems.jsonl のリンク・ハードリンクは名前ごと置き換え、その先（ホストのファイル）は変えない。"""
+        host = self.tmp / "host.jsonl"
+        for plant in (os.symlink, os.link):
+            host.write_text("HOST-ORIGINAL\n", encoding="utf-8")
+            plant(host, self.trial / problems.OUT_NAME)
+            self.put(b'{"message": "mine"}\n')
+            stored = self.trial / problems.OUT_NAME
+            self.assertFalse(stored.is_symlink())
+            self.assertEqual(os.stat(stored).st_nlink, 1)
+            self.assertEqual(stat_mode(stored), 0o600)
+            self.assertIn("mine", stored.read_text(encoding="utf-8"))
+            self.assertEqual(host.read_text(encoding="utf-8"), "HOST-ORIGINAL\n", plant)
+            stored.unlink()
+        self.assertEqual([x.name for x in self.trial.iterdir() if x.name.endswith(".tmp")], [])  # 一時ファイルは残らない
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO がない")
     def test_fifo_is_not_read_and_does_not_hang(self):
@@ -186,17 +215,22 @@ class Collect(unittest.TestCase):
             home = Path(tempfile.mkdtemp(dir=self.tmp))
             make(home / problems.DIRNAME)
             with self.assertRaises(OSError):
-                problems.open_channel(home, {}, {}, [])
+                problems.open_channel(self.tmp, home, {}, {}, [])
 
-    def test_open_refuses_a_symlinked_home(self):
+    def test_open_refuses_a_symlinked_home_or_root(self):
         link = self.tmp / "homelink"
         os.symlink(self.outside(), link)
         with self.assertRaises(OSError):
-            problems.open_channel(link, {}, {}, [])
+            problems.open_channel(self.tmp, link, {}, {}, [])
+        root = self.tmp / "rootlink"
+        os.symlink(self.trial, root)
+        with self.assertRaises(OSError):
+            problems.open_channel(root, root / "home", {}, {}, [])
 
     def test_unsupported_environment_raises(self):
+        d = Path(tempfile.mkdtemp(dir=self.tmp))
         with mock.patch.object(problems, "_DIR_FD", False), self.assertRaises(problems.Unsupported):
-            problems.open_channel(Path(tempfile.mkdtemp(dir=self.tmp)), {}, {}, [])
+            problems.open_channel(d, d / "home", {}, {}, [])
 
 
 class Secrets(unittest.TestCase):
@@ -212,7 +246,7 @@ class Secrets(unittest.TestCase):
                                     "subscriptionType": "pro", "account_id": "0123456789abcdef0123"}), encoding="utf-8")
         got = problems.secret_values({"MY_API_KEY": "value-12345", "PATH": "/usr/bin:/bin:/x", "X_TOKEN": "short", "A_AUTH": "k",
                                       "DB_PASSWORD": f" {FLAG_SECRET} ", "EMPTY_TOKEN": "  "},
-                                     {"SOME_SECRET": "profile-secret-1"}, [cred, self.tmp / "missing.json"])
+                                     {"SOME_SECRET": "profile-secret-1"}, [cred])
         # 名前が秘密らしい変数・認証の値は短くても（off でも）伏せる値に入れる。名前が秘密らしくない短い値（subscriptionType）は入れない
         self.assertEqual(got, {"value-12345", "short", "k", FLAG_SECRET, "profile-secret-1", "rt-0123456789abcdef", "ab1", "q7",
                                "0123456789abcdef0123"})
@@ -226,6 +260,13 @@ class Secrets(unittest.TestCase):
                 (f"{SHORT_SECRET}/{SHORT_SECRET}.x a{SHORT_SECRET} {SHORT_SECRET}_1", "***/***.x ak9Z k9Z_1"),
                 (f"x{SECRET}y {SECRET}", "x***y ***")):
             self.assertEqual(problems.redact(text, secrets), want)
+
+    def test_missing_credential_copy_raises(self):
+        """複製した認証ファイル（tp.lent）が消えていれば、伏せる値が欠けるので読めないときと同じく例外（報告を無効にする）。"""
+        with self.assertRaises(problems.CredentialUnreadable) as cm:
+            problems.secret_values({}, {}, [self.tmp / "missing.json"])
+        self.assertIn("missing.json: missing", str(cm.exception))
+        self.assertNotIn(str(self.tmp), str(cm.exception))
 
     @unittest.skipUnless(hasattr(os, "mkfifo") and os.name != "nt", "FIFO・リンクがない")
     def test_unreadable_or_malformed_credentials_raise_without_hanging(self):
@@ -250,9 +291,10 @@ class Secrets(unittest.TestCase):
         home.mkdir()
         bad = self.tmp / "bad.json"
         bad.write_text("{", encoding="utf-8")
-        with self.assertRaises(problems.CredentialUnreadable):
-            problems.open_channel(home, {}, {}, [bad])
-        self.assertFalse((home / problems.DIRNAME).exists())
+        for f in (bad, self.tmp / "gone.json"):
+            with self.assertRaises(problems.CredentialUnreadable):
+                problems.open_channel(self.tmp, home, {}, {}, [f])
+            self.assertFalse((home / problems.DIRNAME).exists())
 
 
 class Options(unittest.TestCase):
@@ -429,8 +471,9 @@ class RunE2E(unittest.TestCase):
         self.assertIn("問題の報告", (run / "report.html").read_text(encoding="utf-8"))
 
     def test_report_body_is_redacted_and_records_hold_only_counts(self):
-        """problems.jsonl の本文は伏せる（長い秘密・短い秘密・値が off の秘密。office は残す）。記録・キャッシュの meta.problems・
-        HTML の「問題の報告」には本文を入れない（生ログ・tool_calls の扱いはほかのツール呼び出しと同じ）。"""
+        """problems.jsonl の本文は伏せる（長い秘密・短い秘密・値が off の秘密。office は残す）。trials.jsonl・キャッシュの
+        meta.problems と HTML の「問題の報告」には本文を入れない。一方、報告の書き込みのコマンドの本文はほかのツール呼び出しと
+        同じく伏せずに tool_calls（trials.jsonl・キャッシュ）に残る（Claude Code・Codex とも。ドキュメントのとおり）。"""
         for mode in ("ok", "write"):
             run, recs, _ = self.run_eval(mode, cache=True)
             for r in recs:
@@ -443,8 +486,14 @@ class RunE2E(unittest.TestCase):
                 self.assertNotIn("が使えません", json.dumps(p, ensure_ascii=False))
                 if mode == "ok":
                     self.assertIn("pin *** / pw *** (office)", stored)
+                self.assertIn(SECRET, json.dumps(r["tool_calls"], ensure_ascii=False), (mode, r["profile_id"]))  # 伏せずに残る
+            self.assertEqual({r["agent"] for r in recs}, {"claude_code", "codex"})
             cached = [json.loads(f.read_text(encoding="utf-8")) for f in (self.tmp / "cache").rglob("*.json")]
             self.assertTrue(cached, "キャッシュが書かれている")
+            self.assertEqual(len(cached), len(recs))
+            for c in cached:  # キャッシュも同じ: tool_calls には残り、meta.problems には入らない
+                self.assertIn(SECRET, json.dumps(c["tool_calls"], ensure_ascii=False), (mode, c["profile_id"]))
+                self.assertNotIn(SECRET, json.dumps(c["meta"]["problems"], ensure_ascii=False))
             html = (run / "report.html").read_text(encoding="utf-8")
             section = html[html.index("問題の報告"):html.index("実行環境の記録")]
             for body in ("login failed", "が使えません", "data.csv がありません", SECRET):
@@ -536,8 +585,8 @@ class RunE2E(unittest.TestCase):
         bad.write_text("not json {{{", encoding="utf-8")
         real = problems.open_channel
 
-        def with_bad(home, environ, extra_env, files):
-            return real(home, environ, extra_env, list(files) + [bad])
+        def with_bad(root, home, environ, extra_env, files):
+            return real(root, home, environ, extra_env, list(files) + [bad])
         with mock.patch.object(problems, "open_channel", with_bad):
             _, recs, _ = self.run_eval("ok")
         for r in recs:
@@ -546,6 +595,68 @@ class RunE2E(unittest.TestCase):
             self.assertFalse(any(problems.ENV in json.dumps(c) for c in r["tool_calls"]))
         for row in self.prompts():
             self.assertIsNone(row["report_env"])
+
+    def test_lent_credential_removed_after_copy_disables_the_report_and_add_dir(self):
+        """複製した認証ファイル（tp.lent）を install が消したら、報告を無効にし（CredentialUnreadable）、Codex に --add-dir も足さない。
+        本物の認証には触れない（複製は偽の関数で、試行の設定ディレクトリに置く）。"""
+        def fake_copy(agent, tp):
+            dst = tp.config_dir / "auth.json"
+            dst.write_text(json.dumps({"tokens": {"access_token": "lent-token-0123456789"}}), encoding="utf-8")
+            tp.lent.append(credentials.Lent(agent, dst, dst, "x"))
+        argv_log = self.tmp / "argv.jsonl"
+        install = "copy_credentials: true\ninstall: [{run: 'rm {config_dir}/auth.json'}]\n"
+        with mock.patch.object(runner, "copy_credentials", fake_copy), mock.patch.object(credentials, "preflight", lambda *a, **k: None), \
+                mock.patch.dict(os.environ, {"FAKE_ARGV_LOG": str(argv_log)}):
+            _, recs, _ = self.run_eval("ok", extra=install)
+        self.assertEqual({r["agent"] for r in recs}, {"claude_code", "codex"})
+        for r in recs:
+            self.assertIn("CredentialUnreadable", r["meta"]["problems"]["disabled"], r["meta"])
+            self.assertIn("auth.json: missing", r["meta"]["problems"]["disabled"])
+            self.assertTrue(r["valid"], r["error"])
+        for row in self.prompts():
+            self.assertIsNone(row["report_env"])
+        argvs = [json.loads(x)["argv"] for x in argv_log.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(any("exec" in a for a in argvs), "Codex の試行が動いた")
+        self.assertFalse([a for a in argvs if "--add-dir" in a])
+
+    def test_substituted_profile_env_values_are_redacted(self):
+        """profile.env の {home} などを置き換えたあとの値（試行に実際に渡す値）も伏せる値に入れる。"""
+        extra = "env: {EXAMPLE_PASSWORD: 'test-{home}-value'}\n"
+        _, recs, _ = self.run_eval("envsecret", extra=extra)
+        for r in recs:
+            value = f"test-{Path(r['trial_dir']) / 'home'}-value"
+            stored = (Path(r["trial_dir"]) / problems.OUT_NAME).read_text(encoding="utf-8")
+            self.assertNotIn(value, stored, r["profile_id"])
+            self.assertNotIn("-value", stored)
+            self.assertIn("db login with *** failed", stored)
+
+    def test_trial_root_swapped_after_the_solver_does_not_touch_the_host_file(self):
+        """solver が終わったあと（隔離なし）、試行のフォルダを、既存の problems.jsonl があるホストのフォルダへのリンクに差し替えても、
+        runner の保存経路はリンクの先を消さず・書き換えない（起動前に固定した元のフォルダに書く）。"""
+        host = self.tmp / "host-side"
+        host.mkdir()
+        (host / problems.OUT_NAME).write_text("HOST-ORIGINAL\n", encoding="utf-8")
+        ino = (host / problems.OUT_NAME).stat().st_ino
+        moved: list[Path] = []
+        real = runner.run_process
+
+        def run_then_swap(cmd, cwd, *a, **k):
+            pr = real(cmd, cwd, *a, **k)
+            root = Path(cwd).parent  # 試行ルート（作業ディレクトリの親）
+            os.rename(root, root.with_name(root.name + ".moved"))
+            os.symlink(host, root)
+            moved.append(root.with_name(root.name + ".moved"))
+            return pr
+        self.profiles(True)
+        prof = self.ex / "profiles" / "claude-baseline.yaml"
+        with mock.patch.object(runner, "run_process", run_then_swap), mock.patch.dict(os.environ, {"FAKE_PROBLEM_REPORT": "ok"}):
+            run_cli("run", "--tasks", str(self.ex / "tasks" / "arithmetic-no-skill.yaml"), "--profiles", str(prof),
+                    "--out", str(self.tmp / "out-swap"), "--no-cache", "--no-llm", "--keep", "all")
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(((host / problems.OUT_NAME).read_text(encoding="utf-8"), (host / problems.OUT_NAME).stat().st_ino),
+                         ("HOST-ORIGINAL\n", ino))
+        self.assertIn("data.csv", (moved[0] / problems.OUT_NAME).read_text(encoding="utf-8"))
+        self.assertFalse((moved[0] / problems.OUT_NAME).is_symlink())
 
     def test_unsupported_environment_disables_only_the_report(self):
         with mock.patch.object(problems, "_DIR_FD", False):

@@ -3,11 +3,16 @@
 - 報告先は試行ごとの一時ホームの中のファイル（環境変数 HARNESS_PROBLEM_REPORT）。隔離（bwrap）でも一時ホームは書ける
 - 報告の書き込みは、ほかと同じ通常の操作として扱う（生ログ・tool_calls・過程の採点・漏洩検査から外さない）。そのため on にすると
   ツールの回数・tool_used などの過程の採点と漏洩検査の結果が変わりうる（spec.lint が警告する。比べる腕は同じ設定にする）
-- 報告先のフォルダは solver を起動する前に新しく作り、ハンドル（dir_fd）を持つ。読むときはそのハンドルからリンクをたどらずに開き、
-  開いたものを fstat で確かめる（通常ファイル・リンク数・大きさ）。一時ホームや途中のフォルダを差し替えられても、その先は読まない。
-  ハンドルを持てない環境（dir_fd がない Windows など）・複製した認証ファイルを読めないときは、その試行の報告を無効にして理由を残す
-- 報告の本文は伏せて（redact）、試行ルートの problems.jsonl にだけ残す（記録 trials.jsonl の meta.problems・キャッシュ・
-  レポートには件数と種類だけ）。報告の中身は採点・除外・結論に使わない（runner は採点と LLM 判定の入力をそろえたあとに読む）
+- solver を起動する前に、報告先のフォルダを新しく作ってハンドル（dir_fd）を持ち、試行ルートのハンドルも持つ。読むときは報告先の
+  ハンドルからリンクをたどらずに開き、開いたものを fstat で確かめる（通常ファイル・リンク数・大きさ）。problems.jsonl は試行ルートの
+  ハンドルの中に、新しい一時ファイル（排他作成・リンクをたどらない・0600）として書いてから同じフォルダの中で置き換える。試行ルート・
+  一時ホーム・途中のフォルダを差し替えられても、その先は読まず、その先には書かない。ハンドルを持てない環境（dir_fd がない Windows
+  など）・複製した認証ファイルを読めない（消えた場合も）ときは、その試行の報告を無効にして理由を残す（problems.jsonl も書かない）
+- 報告ファイルの本文は伏せて（redact）、試行ルートの problems.jsonl に残す。trials.jsonl の meta.problems（キャッシュの同じ項目も）と
+  レポートの「問題の報告」には件数と種類だけを入れる。ただし報告の書き込み（コマンド・Write の本文）は通常の操作なので、生ログ
+  stdout.jsonl と tool_calls（trials.jsonl・キャッシュ）に伏せずに残る（本文に書かれた秘密も残りうる。案内で書かないよう求めるだけ）
+- 集めた報告ファイルは直接は採点・除外・結論に使わない（runner は採点と LLM 判定の入力をそろえたあとに読む）。書き込みの操作は
+  評価対象のツール呼び出しで、tool_used の input_match などは書き込みコマンドの本文にも一致しうる
 """
 from __future__ import annotations
 
@@ -20,7 +25,6 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .effective import _SECRET_ARG
-from .isolation import replace_text
 
 ENV = "HARNESS_PROBLEM_REPORT"
 DIRNAME = ".problem-report"  # 一時ホームの下。Codex の workspace-write では --add-dir で書ける場所に足す
@@ -39,10 +43,11 @@ LONG_CREDENTIAL = 16
 _WORD = "A-Za-z0-9_"
 MAX_CREDENTIAL_BYTES = 1024 * 1024
 _DIR_FD = (all(hasattr(os, f) for f in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
-           and {os.open, os.stat, os.mkdir} <= os.supports_dir_fd)
+           and {os.open, os.stat, os.mkdir, os.rename, os.unlink} <= os.supports_dir_fd)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | _CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | _CLOEXEC | getattr(os, "O_BINARY", 0)
+_NEW_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _CLOEXEC | getattr(os, "O_BINARY", 0)
 
 
 class Unsupported(OSError):
@@ -50,7 +55,7 @@ class Unsupported(OSError):
 
 
 class CredentialUnreadable(ValueError):
-    """複製した認証ファイルを読めない・JSON でない（伏せる値を集められないので、報告を無効にする）。"""
+    """複製した認証ファイルが消えた・読めない・JSON でない（伏せる値を集められないので、報告を無効にする）。"""
 
 
 @dataclass
@@ -58,33 +63,43 @@ class Channel:
     """1 試行の報告の経路。solver を起動する前に open_channel で作り、試行のあと close する。"""
     path: Path  # solver に渡す報告先（環境変数とプロンプト）
     dir_fd: int  # 報告先のフォルダのハンドル（solver の起動前に開いた）
+    root_fd: int = -1  # 試行ルートのハンドル（solver の起動前に開いた。problems.jsonl はこの中に書く）
     secrets: frozenset = field(default_factory=frozenset)  # 伏せる値（solver の起動前に集めた）
 
     def close(self) -> None:
-        if self.dir_fd >= 0:
-            os.close(self.dir_fd)
-            self.dir_fd = -1
+        for name in ("dir_fd", "root_fd"):
+            if getattr(self, name) >= 0:
+                os.close(getattr(self, name))
+                setattr(self, name, -1)
 
 
-def open_channel(home: Path, environ: Mapping[str, str], extra_env: Mapping[str, str], credential_files: Iterable[Path]) -> Channel:
-    """報告先のフォルダを一時ホームに新しく作ってハンドルを開き、伏せる値を集める（ファイルは作らない）。すでに何かあれば
-    （install が置いたファイル・フォルダ・リンク）失敗する。失敗・未対応・認証ファイルを読めないときは例外
-    （runner はその試行の報告だけを無効にする）。"""
+def open_channel(root: Path, home: Path, environ: Mapping[str, str], extra_env: Mapping[str, str],
+                 credential_files: Iterable[Path]) -> Channel:
+    """試行ルート（root）と、その直下の一時ホーム（home）の報告先のフォルダのハンドルを開き、伏せる値を集める（ファイルは作らない）。
+    報告先のフォルダは新しく作り、すでに何かあれば（install が置いたファイル・フォルダ・リンク）失敗する。root・home がリンクでも失敗する。
+    失敗・未対応・認証ファイルを読めないときは例外（runner はその試行の報告だけを無効にする）。"""
     if not _DIR_FD:
         raise Unsupported("dir_fd でフォルダを固定できない環境")
+    if Path(home).parent != Path(root):
+        raise ValueError("一時ホームが試行ルートの直下にありません")
     secrets = frozenset(secret_values(environ, extra_env, credential_files))
-    hfd = os.open(home, _DIR_FLAGS)
+    rfd = os.open(root, _DIR_FLAGS)
     try:
-        os.mkdir(DIRNAME, 0o700, dir_fd=hfd)
-        dfd = os.open(DIRNAME, _DIR_FLAGS, dir_fd=hfd)
-    finally:
-        os.close(hfd)
-    return Channel(Path(home) / DIRNAME / FILENAME, dfd, secrets)
+        hfd = os.open(Path(home).name, _DIR_FLAGS, dir_fd=rfd)
+        try:
+            os.mkdir(DIRNAME, 0o700, dir_fd=hfd)
+            dfd = os.open(DIRNAME, _DIR_FLAGS, dir_fd=hfd)
+        finally:
+            os.close(hfd)
+    except BaseException:
+        os.close(rfd)
+        raise
+    return Channel(Path(home) / DIRNAME / FILENAME, dfd, rfd, secrets)
 
 
 def prompt_note(path: Path) -> str:
     return "\n".join([
-        "", "", "---", "[問題の報告（報告の中身は採点・合否には使いません）]",
+        "", "", "---", "[問題の報告（集めた報告ファイルは直接は採点しません。書き込む操作はほかの操作と同じく評価の対象です）]",
         f"課題や環境に問題があれば（必要なファイルがない・認証に失敗する・ツールが黙って失敗する・指示どおりにはできない など）、"
         f"環境変数 {ENV} が指すファイル（{path}）に 1 件 1 行の JSON で追記してください。"
         f"例: echo '{{\"kind\": \"missing_file\", \"message\": \"data.csv がありません\"}}' >> \"${ENV}\"",
@@ -97,8 +112,8 @@ def prompt_note(path: Path) -> str:
 def secret_values(environ: Mapping[str, str], extra_env: Mapping[str, str], credential_files: Iterable[Path]) -> set[str]:
     """伏せる値: 名前が秘密らしい環境変数の値と、複製した認証ファイル（JSON）の文字列の値（名前が秘密らしいものは長さにかかわらず、
     ほかは 16 文字以上）。前後の空白は除く。runner は solver を起動する前に呼ぶ。認証ファイルを読めない（リンク・FIFO・大きすぎる・
-    権限がない）・JSON でないときは CredentialUnreadable（伏せる値が欠けたまま報告を受けないよう、runner はその試行の報告を無効に
-    する）。ない認証ファイルは飛ばす。"""
+    権限がない）・消えた・JSON でないときは CredentialUnreadable（伏せる値が欠けたまま報告を受けないよう、runner はその試行の
+    報告を無効にする）。credential_files は複製した認証ファイルだけを渡す（あるはずのファイル）。"""
     def keep(v: Any) -> str | None:
         return (v.strip() or None) if isinstance(v, str) else None
 
@@ -116,10 +131,8 @@ def secret_values(environ: Mapping[str, str], extra_env: Mapping[str, str], cred
 
     for f in credential_files:
         data, why = _read_file(str(f), MAX_CREDENTIAL_BYTES)
-        if why:
-            raise CredentialUnreadable(f"{Path(f).name}: {why}")
-        if data is None:
-            continue
+        if why or data is None:  # 複製したあとに消えた（install が動かした など）も、伏せる値が欠けるので読めないと同じに扱う
+            raise CredentialUnreadable(f"{Path(f).name}: {why or 'missing'}")
         try:
             out.update(leaves(json.loads(data), False))
         except ValueError as e:  # UnicodeDecodeError も含む
@@ -193,9 +206,26 @@ def summary(disabled: str | None = None) -> dict[str, Any]:
     return out
 
 
-def collect(channel: Channel, trial_root: Path) -> dict[str, Any]:
-    """固定したフォルダの報告を読み、伏せて試行ルートの problems.jsonl に書き、記録に入れる要約（件数と種類。本文は入れない）を
-    返す（報告がなければ count 0）。"""
+def _save(root_fd: int, text: str) -> None:
+    """試行ルートのハンドルの中に problems.jsonl を置く。新しい一時ファイルを排他作成（O_EXCL・O_NOFOLLOW・0600）で書き、
+    同じフォルダの中で置き換える（rename）。既にある同名のもの（リンク・ハードリンク）は名前ごと置き換わり、その先は書き換えない。"""
+    tmp = f".{OUT_NAME}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    fd = os.open(tmp, _NEW_FLAGS, 0o600, dir_fd=root_fd)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+        os.rename(tmp, OUT_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=root_fd)
+        except OSError:
+            pass
+        raise
+
+
+def collect(channel: Channel) -> dict[str, Any]:
+    """固定したフォルダの報告を読み、伏せて固定した試行ルートの problems.jsonl に書き、記録に入れる要約（件数と種類。本文は
+    入れない）を返す（報告がなければ count 0。ファイルも書かない）。パスは解決し直さない。"""
     data, rejected = _read_file(FILENAME, MAX_BYTES, channel.dir_fd)
     entries: list[dict[str, str]] = []
     malformed = dropped = 0
@@ -210,11 +240,12 @@ def collect(channel: Channel, trial_root: Path) -> dict[str, Any]:
         malformed += bad
         entries.append({"kind": e["kind"], "message": redact(e["message"], channel.secrets)[:MAX_ENTRY_CHARS]})
     if entries:
-        replace_text(Path(trial_root) / OUT_NAME, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+        _save(channel.root_fd, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
     out = summary()
     kinds: dict[str, int] = {}
     for e in entries:
         kinds[e["kind"]] = kinds.get(e["kind"], 0) + 1
-    # 記録（trials.jsonl・キャッシュ・レポート）には件数と種類だけを入れる。本文は伏せたあと problems.jsonl にだけ残す
+    # meta.problems（trials.jsonl・キャッシュ）とレポートの表には件数と種類だけを入れる。報告ファイルの本文は伏せて problems.jsonl に
+    # 残す（書き込みの操作そのものは tool_calls・生ログに伏せずに残る。problems.py の冒頭を参照）
     out.update({"count": len(entries), "dropped": dropped, "malformed": malformed, "rejected": rejected, "kinds": kinds})
     return out
