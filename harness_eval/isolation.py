@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from . import credentials
+from .problems import ENV as PROBLEM_REPORT_ENV
 from .spec import ROUTE_VARS, Profile
 
 log = logging.getLogger(__name__)
@@ -224,6 +225,8 @@ def build_env(profile: Profile, tp: TrialPaths, config_env: str) -> dict[str, st
     ph = placeholders(tp, profile)
     for k, v in profile.env.items():
         env[k] = fill(v, ph)
+    # problem_report の報告先はハーネスだけが試行ごとに渡す（runner._open_report。開けたときだけ）。inherit_env・env の値は渡さない
+    env.pop(PROBLEM_REPORT_ENV, None)
     bedrock = env.get("CLAUDE_CODE_USE_BEDROCK", "").strip().lower() not in ("", "0", "false")
     if profile.isolate_home and profile.agent == "claude_code" and bedrock:
         # 実行環境で Bedrock が有効なときだけ AWS の設定ファイルを補う。

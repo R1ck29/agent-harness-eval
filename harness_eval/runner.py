@@ -212,6 +212,14 @@ def _progress_mark(rec: TrialRecord, *, show_cache: bool = True) -> str:
     return "PASS" if rec.passed else "FAIL"
 
 
+def _report_unavailable(rec: TrialRecord) -> bool:
+    """problem_report が on なのに、その試行では報告を無効にした（準備の失敗・未対応の環境。案内も環境変数も渡していない）か、
+    報告の読み取りがハーネス側の例外で失敗した（rejected: "error: …"）。キャッシュに保存せず、再利用もしない。
+    リンク・大きすぎるなど solver が置いたものを読まなかった理由（rejected）は試行の結果なので対象にしない。"""
+    p = (rec.meta or {}).get("problems")
+    return isinstance(p, dict) and (bool(p.get("disabled")) or str(p.get("rejected") or "").startswith("error:"))
+
+
 def cache_key(task: Task, profile: Profile, version: str | None, trial: int, opt: RunOptions, route: str = "", *,
               routes: str | None = None) -> str:
     """route: 試行に渡る経路の変数の要約（route_signature: 名前と、秘密でないものは値のハッシュ）。経路を変えれば再実行する。"""
@@ -460,13 +468,15 @@ class Runner(JudgePhase):
         if not f.is_file():
             return None
         try:
-            return TrialRecord.from_dict(json.loads(f.read_text(encoding="utf-8")))
+            hit = TrialRecord.from_dict(json.loads(f.read_text(encoding="utf-8")))
         except (OSError, json.JSONDecodeError, TypeError):
             return None
+        return None if _report_unavailable(hit) else hit  # 以前の版が保存したものも使わない
 
     def _cache_put(self, rec: TrialRecord) -> None:
-        # 再利用してよいのは有効な結果だけ。タイムアウトはネットワーク断などの一時的な原因でも起きるため保存しない
-        if not self.opt.use_cache or not rec.valid or (rec.error or {}).get("type") == "timeout":
+        # 再利用してよいのは有効な結果だけ。タイムアウトはネットワーク断などの一時的な原因でも起きるため保存しない。
+        # problem_report を無効にした試行も保存しない（案内・環境変数を渡しておらず、同じキーの試行と条件が違う）
+        if not self.opt.use_cache or not rec.valid or (rec.error or {}).get("type") == "timeout" or _report_unavailable(rec):
             return
         self.opt.cache_dir.mkdir(parents=True, exist_ok=True)
         (self.opt.cache_dir / f"{rec.cache_key}.json").write_text(
@@ -480,7 +490,7 @@ class Runner(JudgePhase):
         try:
             rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
             # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む。集めた報告ファイルは採点に渡さない（書き込みの操作は
-            # ほかと同じく tool_calls に入り、過程の採点・漏洩検査の対象で、trials.jsonl・キャッシュにも残る）
+            # ほかと同じく tool_calls に入り、過程の採点・漏洩検査の対象で、trials.jsonl と、保存したときのキャッシュにも残る）
             if profile.problem_report:
                 self._collect_problems(rec, tp)
             return rec
@@ -610,7 +620,7 @@ class Runner(JudgePhase):
         after = snapshot(tp.workdir)
         rec.files_created = sorted(k for k in after if k not in before)
         rec.files_modified = sorted(k for k in after if k in before and after[k] != before[k])
-        # problem_report の報告の書き込みもほかと同じくここに入る（コマンドの本文は伏せない。trials.jsonl・キャッシュに残る）
+        # problem_report の報告の書き込みもほかと同じくここに入る（コマンドの本文は伏せない。trials.jsonl と、保存したときのキャッシュに残る）
         rec.tool_calls = [vars(c) for c in parsed.tool_calls]
         rec.skill_calls, rec.subagent_calls = parsed.skill_calls, parsed.subagent_calls
         rec.hook_calls = parsed.hook_calls if task.uses_hooks else None  # 記録を取ったときだけ（取っていなければ不明）

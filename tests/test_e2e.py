@@ -236,42 +236,76 @@ class E2E(unittest.TestCase):
         self.assertEqual(rec["error"]["type"], "not_graded")
         self.assertFalse(rec["valid"])
 
-    @unittest.skipIf(os.name == "nt", "SIGINT の送り方が異なるため POSIX のみ")
-    def test_ctrl_c_stops_quickly_and_cleans_up(self):
-        """Ctrl-C で未開始の試行は始めず、実行中のエージェントは止め、一時ホームを残さない。"""
+    # SIGINT の扱いを指定してから python を exec し直す小さなラッパー（preexec_fn は親にスレッドがあると止まりうるので使わない）。
+    # 使い方: python -c SIGINT_WRAPPER SIG_DFL|SIG_IGN <python の引数...>。入れ子にすれば「無視した親から起動」も作れる
+    SIGINT_WRAPPER = ("import os, signal, sys; signal.signal(signal.SIGINT, getattr(signal, sys.argv[1])); "
+                      "os.execv(sys.executable, [sys.executable, *sys.argv[2:]])")
+
+    def _ctrl_c_run(self, launch: list[str]) -> None:
+        """Ctrl-C で未開始の試行は始めず、実行中のエージェントは止め、一時ホームを残さない。launch は harness_eval の前に付ける起動のしかた。"""
         import signal
         import subprocess
         import time
         t = self.ex / "tasks" / "slow.yaml"
         t.write_text("id: slow\ntargets: [claude_code]\nprompt: FAKE_TIMEOUT\nlimits: {timeout_s: 120}\nallow_tools: [Read]\n"
                      "graders: [{type: regex, pattern: ok}, {type: tool_used, tool: Bash, max: 0}]\n", encoding="utf-8")
-        cmd = [sys.executable, "-m", "harness_eval", "run", "--tasks", str(t), "--profiles",
+        # 偽 CLI の sleep は、止めずに自然に終わると下の 15 秒の条件を満たせない長さ（止めたことを確かめられる）で、かつ失敗時に
+        # 待つ 30 秒より短くする（別セッションの偽 CLI がテストのあとまで残らない）
+        os.environ["FAKE_TIMEOUT_SECONDS"] = "20"
+        self.addCleanup(os.environ.pop, "FAKE_TIMEOUT_SECONDS", None)
+        cmd = [*launch, "-m", "harness_eval", "run", "--tasks", str(t), "--profiles",
                str(self.ex / "profiles" / "claude-baseline.yaml"), "--trials", "3", "--no-llm",
                "--out", str(self.out), "--cache-dir", str(self.cache)]
-        # バックグラウンド起動（bgjob・nohup など）では呼び出し元が SIGINT を無視しており、子もそれを引き継ぐ。
-        # 端末からの Ctrl-C と同じ条件にするため、起動する側で SIGINT を既定の動作に戻す。
-        def restore_sigint() -> None:
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        fake_pid = None
 
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                preexec_fn=restore_sigint)
-        deadline = time.monotonic() + 20
-        while not (self.argv_log.exists() and self.argv_log.read_text().strip()) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        time.sleep(0.5)
-        t0 = time.monotonic()
-        proc.send_signal(signal.SIGINT)
+        def kill_fakes() -> None:  # 記録に残った偽 CLI（別セッションのリーダー）をすべて止める（後の試行で起動したものも）
+            for line in (self.argv_log.read_text().splitlines() if self.argv_log.exists() else []):
+                try:
+                    os.killpg(json.loads(line)["pid"], signal.SIGKILL)
+                except (OSError, ValueError, KeyError):
+                    pass
+
         try:
+            deadline = time.monotonic() + 20
+            while not (self.argv_log.exists() and self.argv_log.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(0.5)
+            fake_pid = json.loads(self.argv_log.read_text().splitlines()[0])["pid"]  # 偽 CLI（別セッションのリーダー）
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGINT)
             out, _ = proc.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()  # 失敗したときに、無視された SIGINT で残った子プロセスを置き土産にしない
+        except BaseException:
+            proc.kill()  # 失敗したときに、子と別セッションの偽 CLI を置き土産にしない
             proc.communicate()
+            kill_fakes()
             raise
         self.assertLess(time.monotonic() - t0, 15, out)
         self.assertEqual(proc.returncode, 130, out)
         self.assertEqual(len(self.argv_log.read_text().splitlines()), 1, out)  # 2・3 試行目は始まらない
         self.assertEqual(list(self.out.rglob("home")), [])
         self.assertEqual(list(self.cache.glob("*.json")) if self.cache.exists() else [], [])  # 中断した試行はキャッシュしない
+        deadline = time.monotonic() + 5  # 実行中だった偽 CLI も止まっている（親が抜けたあと init が回収するまで少し待つ）
+        while time.monotonic() < deadline:
+            try:
+                os.kill(fake_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"偽 CLI（pid {fake_pid}）が残っている\n{out}")
+
+    @unittest.skipIf(os.name == "nt", "SIGINT の送り方が異なるため POSIX のみ")
+    def test_ctrl_c_stops_quickly_and_cleans_up(self):
+        # バックグラウンド起動（bgjob・nohup など）では呼び出し元が SIGINT を無視しており、子もそれを引き継ぐ。
+        # 端末からの Ctrl-C と同じ条件にするため、ラッパーで SIGINT を既定の動作に戻してから起動する
+        self._ctrl_c_run([sys.executable, "-c", self.SIGINT_WRAPPER, "SIG_DFL"])
+
+    @unittest.skipIf(os.name == "nt", "SIGINT の送り方が異なるため POSIX のみ")
+    def test_ctrl_c_from_sigint_ignoring_parent(self):
+        """SIGINT を無視した親（バックグラウンド起動）から起動しても、既定に戻すラッパーを通せば同じく止まる。"""
+        self._ctrl_c_run([sys.executable, "-c", self.SIGINT_WRAPPER, "SIG_IGN",
+                          "-c", self.SIGINT_WRAPPER, "SIG_DFL"])
 
     def test_hook_used_end_to_end(self):
         (self.ex / "harnesses" / "hooked").mkdir()

@@ -190,8 +190,9 @@ def _problems_section(records: list[TrialRecord]) -> list[str]:
                "種類ごとの件数は各試行の詳細、捨てた件数・読めない行の数は trials.jsonl の meta.problems）。"
                "読まなかった報告 = リンク・ハードリンク・通常ファイル以外・大きすぎるもの。無効 = 報告先を用意できない・認証ファイルを読めない"
                "などで、その試行では報告を案内しなかった。報告の書き込みはほかと同じツール呼び出しとして記録し、過程の採点・漏洩検査にも入る"
-               "（比べる腕は problem_report を同じ設定にする）。書き込みのコマンドの本文は伏せずに stdout.jsonl と trials.jsonl・"
-               "キャッシュの tool_calls に残る（本文に秘密が書かれていればそれも残る）。</div>")
+               "（比べる腕は problem_report を同じ設定にする）。書き込みのコマンドの本文は伏せずに、stdout.jsonl（--keep none では消す）・"
+               "trials.jsonl の tool_calls・キャッシュの tool_calls（保存した試行だけ。--no-cache・holdout・無効にした試行は保存しない）"
+               "に残る（本文に秘密が書かれていればそれも残る）。</div>")
     return out
 
 

@@ -556,12 +556,12 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><td><code>trials/…/&lt;n&gt;/home/</code></td><td>一時ホーム（認証ファイルの複製を含みうる）</td><td>試行の終わりに必ず削除（中断時も）</td></tr>
 <tr><td><code>trials/…/&lt;n&gt;/effective_config.json</code></td><td>置いた部品と読み込まれた部品・信頼したパス。試行の起動まで進んだときだけ書く。キャッシュ命中や準備の失敗では、今回の試行フォルダに無いことがある。準備の失敗は試行の <code>error</code> に残る。観測できた分の集計は <code>summary.json</code> の <code>profiles[ID].harness_load</code>。古いキャッシュでは <code>trials.jsonl</code> の <code>effective</code> も空になり得る</td><td>条件付きで残る</td></tr>
 <tr><td><code>&lt;--out&gt;/_doctor/&lt;実行ID&gt;/</code></td><td><code>doctor --live</code> の記録。成功するとこの実行 ID のフォルダは削除される</td><td>NG のとき残る</td></tr>
-<tr><td><code>.harness-eval-cache/</code></td><td>キャッシュ（試行の記録と同じ内容）。<code>judge/</code> は判定キャッシュ（1 票ごとの結果と理由・トークン・費用。判定入力は残さない）</td><td>残る</td></tr>
+<tr><td><code>.harness-eval-cache/</code></td><td>キャッシュ（試行の記録と同じ内容）。<code>judge/</code> は判定キャッシュ（1 票ごとの結果と理由・トークン・費用。判定入力は残さない）</td><td>残る（<code>--no-cache</code>・holdout のタスクを含む実行では作らない。保存しない試行は 6 章の表と <code>problem_report</code> を無効にした試行）</td></tr>
 <tr><td><code>&lt;--out&gt;/spend.jsonl</code></td><td>費用台帳（1 行 <code>{at, usd, run_id, agent, billing}</code>）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/holdout_uses.jsonl</code></td><td>holdout 利用台帳（holdout のタスクを含む実行ごとに 1 行。id とハッシュだけで、プロンプト・応答は書かない。11 章）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/promote.json</code></td><td><code>promote</code> の判定と根拠（11 章）</td><td>残る</td></tr>
 </table>
-<p><code>--keep none</code> でも、trials.jsonl・キャッシュ・report.html には最終応答とツール呼び出しの入力（書き込んだ内容やコマンド）が残ります。評価には合成データだけを使い、結果フォルダとキャッシュを社外に出さないでください。</p>
+<p><code>--keep none</code> でも、trials.jsonl とキャッシュ（保存した試行）には最終応答とツール呼び出しの入力（書き込んだ内容やコマンド）が、report.html には最終応答（先頭 4000 文字）とツールの名前が残ります。評価には合成データだけを使い、結果フォルダとキャッシュを社外に出さないでください。</p>
 <p><b>中断（Ctrl-C）</b>：未開始の試行は取り消し、実行中のエージェントは子プロセスごと止めます（トークンを使い続けません）。その実行の集計とレポートは作られませんが、<code>trials.jsonl</code> には完了済みの試行が残ります。キャッシュに保存された試行（除外・タイムアウト・中断は保存しない）は、同じコマンドを再実行すると再利用します。中断で止めた試行は <code>interrupted</code> としてやり直し、holdout の実行と <code>--no-cache</code> では最初からです。</p>
 
 <h2 id="loop">11. 自己改善ループでの使い方</h2>

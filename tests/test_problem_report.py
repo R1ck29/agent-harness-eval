@@ -32,7 +32,7 @@ from harness_eval.cheatproof import leak_check  # noqa: E402
 from harness_eval.cli import main  # noqa: E402
 from harness_eval.isolation import bwrap_problem  # noqa: E402
 from harness_eval.spec import PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks  # noqa: E402
-from fake_env import SUFFIX  # noqa: E402
+from fake_env import FAKE_VARS, SUFFIX  # noqa: E402
 from fake_agents.fake_report import FLAG_SECRET, SECRET, SHORT_SECRET  # noqa: E402
 
 FAKE = ROOT / "tests" / "fake_agents"
@@ -207,6 +207,24 @@ class Collect(unittest.TestCase):
     def test_fifo_is_not_read_and_does_not_hang(self):
         os.mkfifo(self.path)  # 読むと止まるもの（O_NONBLOCK で開き、fstat で通常ファイルでなければ読まない）
         self.assertEqual(self.collect()["rejected"], "not_regular")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "開いている FD を数えられない")
+    def test_report_swapped_for_a_directory_after_stat_does_not_leak_fds(self):
+        """調べた（stat）あと開く前に、報告ファイルがフォルダへ差し替えられても、開いた FD を閉じて読まない（何度失敗しても FD は増えない）。
+        差し替えは、開く前の stat だけを通常ファイルの結果にして再現する（実際に開くのはフォルダ）。"""
+        self.path.mkdir()
+        regular = self.tmp / "regular"
+        regular.write_bytes(b"x")
+        real_stat, reg = os.stat, os.stat(regular)
+
+        def stat_before_swap(name, *a, **k):
+            return reg if name == problems.FILENAME and k.get("dir_fd") == self.ch.dir_fd else real_stat(name, *a, **k)
+        before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(problems.os, "stat", stat_before_swap):
+            for _ in range(3):
+                self.assertEqual(self.collect()["rejected"], "not_regular")
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assertFalse((self.trial / problems.OUT_NAME).exists())
 
     def test_open_refuses_anything_already_at_the_report_dir(self):
         """install などが先に置いたもの（通常ファイル・フォルダ・リンク）は使わない（失敗 → runner はその試行の報告を無効にする）。"""
@@ -657,6 +675,64 @@ class RunE2E(unittest.TestCase):
                          ("HOST-ORIGINAL\n", ino))
         self.assertIn("data.csv", (moved[0] / problems.OUT_NAME).read_text(encoding="utf-8"))
         self.assertFalse((moved[0] / problems.OUT_NAME).is_symlink())
+
+    def cached(self) -> list[dict]:
+        return [json.loads(f.read_text(encoding="utf-8")) for f in sorted((self.tmp / "cache").glob("*.json"))]
+
+    def test_disabled_trials_are_never_cached_or_reused(self):
+        """報告を無効にした試行（案内・環境変数なし）は、problem_report: true のキーで保存しない。報告の読み取りがハーネス側で
+        失敗した試行も保存しない。あとで正常に動いた同じキーの試行に、無効だった結果を渡さない（以前の版が保存したものも）。"""
+        with mock.patch.object(problems, "_DIR_FD", False):
+            _, recs, _ = self.run_eval("ok", cache=True, name="-disabled")
+        self.assertTrue(recs and all(r["meta"]["problems"].get("disabled") and r["valid"] for r in recs), recs)
+        self.assertEqual(self.cached(), [])
+        with mock.patch.object(problems, "collect", side_effect=RuntimeError("boom")):
+            _, recs, _ = self.run_eval("ok", cache=True, name="-error")
+        self.assertTrue(all(r["meta"]["problems"]["rejected"] == "error: RuntimeError" for r in recs), recs)
+        self.assertEqual(self.cached(), [])
+        _, recs, _ = self.run_eval("ok", cache=True, name="-ok")
+        self.assertTrue(recs and not any(r["from_cache"] for r in recs))
+        self.assertEqual({r["meta"]["problems"]["count"] for r in recs}, {2})
+        stored = self.cached()
+        self.assertEqual(len(stored), len(recs))
+        self.prompts()
+        # 以前の版が保存した、無効の試行の結果（同じキー）があっても使わずに実行し直す
+        for f in (self.tmp / "cache").glob("*.json"):
+            d = json.loads(f.read_text(encoding="utf-8"))
+            d["meta"]["problems"] = problems.summary("Unsupported: old")
+            f.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        _, recs, _ = self.run_eval("ok", cache=True, name="-stale")
+        self.assertTrue(recs and not any(r["from_cache"] for r in recs))
+        self.assertTrue(all(r["meta"]["problems"]["count"] == 2 and "disabled" not in r["meta"]["problems"] for r in recs))
+        self.assertTrue(all(row["report_env"] for row in self.prompts()))
+        _, recs, _ = self.run_eval("ok", cache=True, name="-hit")  # 正常な結果は従来どおり再利用する
+        self.assertTrue(recs and all(r["from_cache"] for r in recs))
+
+    def test_preset_report_variable_never_reaches_the_solver(self):
+        """inherit_env・env で HARNESS_PROBLEM_REPORT を渡しても、off と報告を無効にした試行では solver に届かず、on では
+        試行ごとの報告先で置き換わる。"""
+        planted = str(self.tmp / "planted.jsonl")
+        inherit = "inherit_env: [" + ", ".join([*FAKE_VARS, problems.ENV]) + "]\n"
+        env = f"env: {{{problems.ENV}: '{{home}}/planted.jsonl'}}\n"
+        with mock.patch.dict(os.environ, {problems.ENV: planted}):
+            for extra in (inherit, env):
+                with self.subTest(extra=extra):
+                    self.run_eval("ok", on=False, extra=extra, name=f"-off{len(extra)}")
+                    rows = self.prompts()
+                    self.assertTrue(rows and all(row["report_env"] is None for row in rows), rows)
+                    with mock.patch.object(problems, "_DIR_FD", False):
+                        _, recs, _ = self.run_eval("ok", extra=extra, name=f"-disabled{len(extra)}")
+                    self.assertTrue(all(r["meta"]["problems"].get("disabled") for r in recs))
+                    rows = self.prompts()
+                    self.assertTrue(rows and all(row["report_env"] is None for row in rows), rows)
+                    _, recs, _ = self.run_eval("ok", extra=extra, name=f"-on{len(extra)}")
+                    rows = self.prompts()
+                    self.assertTrue(rows)
+                    for row in rows:
+                        self.assertTrue(row["report_env"].endswith(f"{problems.DIRNAME}{os.sep}{problems.FILENAME}"), row)
+                        self.assertIn(row["report_env"], row["prompt"])
+                    self.assertEqual({r["meta"]["problems"]["count"] for r in recs}, {2})
+        self.assertFalse(Path(planted).exists())
 
     def test_unsupported_environment_disables_only_the_report(self):
         with mock.patch.object(problems, "_DIR_FD", False):

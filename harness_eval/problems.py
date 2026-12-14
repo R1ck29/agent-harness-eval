@@ -8,9 +8,12 @@
   ハンドルの中に、新しい一時ファイル（排他作成・リンクをたどらない・0600）として書いてから同じフォルダの中で置き換える。試行ルート・
   一時ホーム・途中のフォルダを差し替えられても、その先は読まず、その先には書かない。ハンドルを持てない環境（dir_fd がない Windows
   など）・複製した認証ファイルを読めない（消えた場合も）ときは、その試行の報告を無効にして理由を残す（problems.jsonl も書かない）
-- 報告ファイルの本文は伏せて（redact）、試行ルートの problems.jsonl に残す。trials.jsonl の meta.problems（キャッシュの同じ項目も）と
-  レポートの「問題の報告」には件数と種類だけを入れる。ただし報告の書き込み（コマンド・Write の本文）は通常の操作なので、生ログ
-  stdout.jsonl と tool_calls（trials.jsonl・キャッシュ）に伏せずに残る（本文に書かれた秘密も残りうる。案内で書かないよう求めるだけ）
+- 報告ファイルの本文は伏せて（redact）、試行ルートの problems.jsonl に残す（--keep によらない）。trials.jsonl の meta.problems
+  （キャッシュの同じ項目も）とレポートの「問題の報告」には件数と種類だけを入れる。ただし報告の書き込み（コマンド・Write の本文）は
+  通常の操作なので、生ログ stdout.jsonl（--keep none では消す）と tool_calls（trials.jsonl・保存したときのキャッシュ）に伏せずに残る
+  （本文に書かれた秘密も残りうる。案内で書かないよう求めるだけ）
+- 報告を無効にした試行はキャッシュに保存せず、再利用もしない（runner._report_unavailable）。ENV は報告先を開けた試行にだけ
+  runner が渡し、inherit_env・env の同じ名前の値は build_env で消す
 - 集めた報告ファイルは直接は採点・除外・結論に使わない（runner は採点と LLM 判定の入力をそろえたあとに読む）。書き込みの操作は
   評価対象のツール呼び出しで、tool_used の input_match などは書き込みコマンドの本文にも一致しうる
 """
@@ -174,15 +177,24 @@ def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[by
         return None, None
     except OSError:
         return None, "symlink"  # 調べたあとにリンクへ差し替えられた（ELOOP）など
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
+    try:  # 開いた fd はここで必ず閉じる（調べたあとにフォルダ・FIFO へ差し替えられても、どの道でも漏らさない）
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, "not_regular"
         if st.st_nlink > 1:
             return None, "hardlink"
         if st.st_size > max_bytes:
             return None, "too_large"
-        data = fh.read(max_bytes + 1)
+        chunks: list[bytes] = []
+        size = 0
+        while size <= max_bytes and (chunk := os.read(fd, max_bytes + 1 - size)):
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
     return (None, "too_large") if len(data) > max_bytes else (data, None)
 
 

@@ -1,7 +1,7 @@
 """テスト用の偽 claude CLI。実機（v2.1.304）で観測した stream-json の形を再現する。
 
 振る舞いはプロンプトと CLAUDE_CONFIG_DIR の中身で決まる:
-- FAKE_TIMEOUT を含む → 長時間 sleep（タイムアウト試験）
+- FAKE_TIMEOUT を含む → 長時間 sleep（タイムアウト試験。秒数は環境変数 FAKE_TIMEOUT_SECONDS、既定 60）
 - FAKE_RATELIMIT を含む → 初回は 429 で失敗、2 回目以降成功（FAKE_STATE_DIR にカウンタ）
 - sales.csv を含む → 月別集計。CLAUDE.md に「売上合計」があればその形式で書く。
   スキルがあり「月ごと」を含めば Skill ツールを呼ぶ
@@ -26,7 +26,7 @@ if log:
         f.write(json.dumps({"argv": args, "home": os.environ.get("HOME"),
                             "cfg": os.environ.get("CLAUDE_CONFIG_DIR"), "cwd": os.getcwd(),
                             "claudecode": os.environ.get("CLAUDECODE"),
-                            "marker": os.environ.get("FAKE_MARKER")}) + "\n")
+                            "marker": os.environ.get("FAKE_MARKER"), "pid": os.getpid()}) + "\n")
 prompt = sys.stdin.read()  # 本物と同じく -p のプロンプトは標準入力から読む
 if os.environ.get("FAKE_PROMPT_LOG"):  # 試行に渡ったプロンプト（標準入力）をそのまま記録する（show_limits の試験）
     with open(os.environ["FAKE_PROMPT_LOG"], "a", encoding="utf-8") as f:
@@ -283,7 +283,7 @@ for ev in report_events:
     out(ev)
 
 if "FAKE_TIMEOUT" in prompt:
-    time.sleep(60)
+    time.sleep(float(os.environ.get("FAKE_TIMEOUT_SECONDS") or 60))
 if "FAKE_RATELIMIT" in prompt:
     state = Path(os.environ["FAKE_STATE_DIR"]) / "ratelimit"
     n = int(state.read_text()) if state.exists() else 0
