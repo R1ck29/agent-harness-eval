@@ -293,6 +293,13 @@ class LegacyEntriesEndToEnd(unittest.TestCase):
 
                 r, recs = run()
                 self.assertTrue(recs and not recs[0].from_cache and recs[0].valid, recs)
+                if p.problem_report and not problems._DIR_FD:
+                    # 報告を無効にした試行は保存されない。対応環境で報告が 0 件だった場合の項目を用意する。
+                    self.assertFalse(any((tmp / "cache").glob("*.json")))
+                    rec = TrialRecord.from_dict(recs[0].to_dict())
+                    reason = rec.meta["problems"].pop("disabled")
+                    self.assertTrue(reason.startswith("Unsupported: dir_fd"), reason)
+                    r._cache_put(rec, p)
                 (f,) = (tmp / "cache").glob("*.json")
                 current = json.loads(f.read_text(encoding="utf-8"))
                 t = r.pairs[0][0]

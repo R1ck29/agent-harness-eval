@@ -32,6 +32,7 @@ from harness_eval import credentials, problems, report, runner  # noqa: E402
 from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
 from harness_eval.cheatproof import leak_check  # noqa: E402
 from harness_eval.cli import main  # noqa: E402
+from harness_eval.isolation import bwrap_problem  # noqa: E402
 from harness_eval.record import TrialRecord  # noqa: E402
 from harness_eval.spec import OPT_IN_KEYS, PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks  # noqa: E402
 from fake_env import FAKE_VARS, SUFFIX  # noqa: E402
@@ -977,6 +978,8 @@ class RunE2E(unittest.TestCase):
             self.assertTrue(r["passed"], r["grader_results"])
 
 
+@unittest.skipUnless(sys.platform.startswith("linux") and bwrap_problem() is None, "bwrap が使えない")
+@unittest.skipUnless(POSIX_FD, "dir_fd でフォルダを固定できない環境")
 class Sandboxed(unittest.TestCase):
     """隔離（sandbox: bwrap）の中から報告先へ書け、試行ルートには書けない。報告は合否・記録に影響しない。"""
 
