@@ -43,7 +43,18 @@ EXTRA_TERMS = ("ecc:deep-research", "deep-research", "deep research", "SKILL.md"
                "research subagent", "browser subagent", "subagent_type", "subagents", "subagent", "サブエージェント", "Skill tool")
 MASK = "[MASKED]"
 HIRAGANA = re.compile(r"[ぁ-ゟ]")
-FAMILY = re.compile(r"^[A-Za-z0-9._-]+$")  # judgments-<系統>.jsonl のファイル名に使う
+FAMILY = re.compile(r"^[A-Za-z0-9._-]+$")  # judgments-<系統>.jsonl のファイル名に使う（小文字にそろえる）
+
+
+def family_names(names: list[str]) -> list[str]:
+    """系統名を小文字にそろえる。大文字・小文字だけが違う系統（Codex と codex）は同じ系統なので重複として拒む
+    （1 系統を 2 系統と数えて complete・系統間一致を満たさないため。大文字・小文字を区別しない Windows では
+    judgments-<系統>.jsonl も衝突する）。"""
+    out = [n.lower() for n in names]
+    dup = sorted({n for n in out if out.count(n) > 1})
+    if dup:
+        raise ValueError(f"大文字・小文字だけが違う同じ系統があります: {dup}")
+    return out
 WINDOWS = os.name == "nt"
 MANIFEST = "judge_manifest.json"
 WINNER = re.compile(r"^\s*WINNER:\s*(A|B|TIE)\s*$", re.I)
@@ -193,6 +204,7 @@ def fake_judge(mode: str, key: dict[str, Any]) -> Callable[[dict[str, Any]], str
 
 def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]]) -> dict[str, int]:
     """1 回の呼び出しで全系統を判定する。今回の系統だけを judge_manifest.json に書く（前の回の別系統の判定を集計に混ぜない）。"""
+    judges = dict(zip(family_names(list(judges)), judges.values(), strict=True))
     sha = _sha256(blind_dir / "blind_items.jsonl")
     items = [json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
     (blind_dir / MANIFEST).unlink(missing_ok=True)  # 途中で失敗したら集計できないようにする
@@ -260,7 +272,10 @@ def _check_hashes(blind_dir: Path, key: dict[str, Any]) -> list[str]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not (key.get("items_sha256") == manifest.get("items_sha256") == sha):
         raise ValueError("blind_items.jsonl・key_secret.json・judge_manifest.json の items_sha256 が一致しません")
-    return sorted(manifest["families"])
+    families = sorted(manifest["families"])
+    if family_names(families) != families:  # 手で書き換えた manifest（Codex と codex など）は集計しない
+        raise ValueError(f"{MANIFEST} の系統名が小文字にそろっていません: {families}")
+    return families
 
 
 def aggregate(blind_dir: Path) -> dict[str, Any]:
@@ -314,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--baseline", required=True)
     p.add_argument("--candidate", required=True)
     p.add_argument("--tasks", nargs="+", default=list(POS))
+    p.add_argument("--tasks-dir", default=str(SUITE / "tasks"),
+                   help="課題 YAML（<課題 id>.yaml の prompt を判定役に渡す）のフォルダ。ライブ手動枠の L1・L2 などに使う")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", required=True)
     j = sub.add_parser("judge")
@@ -326,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     if a.cmd == "prepare":
-        res = prepare(Path(a.run), a.baseline, a.candidate, Path(a.out), a.seed, tuple(a.tasks))
+        res = prepare(Path(a.run), a.baseline, a.candidate, Path(a.out), a.seed, tuple(a.tasks), Path(a.tasks_dir))
     elif a.cmd == "judge":
         bd = Path(a.blind_dir)
         judges: dict[str, Callable[[dict[str, Any]], str]] = {}
@@ -334,6 +351,9 @@ def main(argv: list[str] | None = None) -> int:
             fam, _, cmd = spec.partition("=")
             if not FAMILY.match(fam) or not cmd.strip():
                 ap.error(f"--judge は 系統=コマンド（系統は英数字と . _ - だけ・コマンドは空でない）: {spec}")
+            fam = fam.lower()
+            if fam in judges:
+                ap.error(f"--judge の系統が重複しています（大文字・小文字は区別しません）: {spec}")
             try:
                 judges[fam] = command_judge(cmd, a.timeout_s)
             except ValueError as e:  # 閉じていない引用符など

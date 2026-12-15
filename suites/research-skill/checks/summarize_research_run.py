@@ -212,7 +212,8 @@ def blind_view(blind: dict[str, Any] | None, m: dict[str, Any] | None = None) ->
     win = _frac(blind.get("blind_win_rate_exact", blind.get("blind_win_rate")))
     cons = _frac(blind.get("pos_consistency_exact", blind.get("pos_consistency")))
     agree = _frac(blind.get("inter_family_agreement_exact", blind.get("inter_family_agreement")))
-    families = [f for f in blind.get("families") or [] if "gemini" not in str(f).lower()]
+    # 異なる系統の数（大文字・小文字だけが違う名前は同じ系統）。Gemini は数えない
+    families = {f for f in (str(x).lower() for x in blind.get("families") or []) if "gemini" not in f}
     complete = blind.get("complete") is True and win is not None
     covers = _covers_run(blind, m)
     reliable = (complete and covers and len(families) >= T["min_families"] and cons is not None

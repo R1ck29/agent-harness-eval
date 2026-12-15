@@ -37,6 +37,45 @@ TASKS = load_tasks([str(SUITE / "tasks")])
 BY_ID = {t.id: t for t in TASKS}
 
 
+_GRADER_SANDBOX: dict[str, str | None] = {}
+
+
+def grader_sandbox_problem() -> str | None:
+    """採点の隔離（AHE の grader_sandbox_cmd そのもの。--unshare-net を含む）が、この環境で動かない理由。
+    AHE の事前確認（bwrap_problem）は --unshare-pid だけを試すので、netlink を塞ぐサンドボックス（Codex の workspace-write など）
+    の中では grader_isolation() が "bwrap" を返したまま、採点コマンドだけが「NETLINK_ROUTE」の権限エラーで動かない。
+    その環境では採点を通す手段がない（隔離を外すと採点の意味が変わる）ので、該当するテストを理由つきで skip する。"""
+    from harness_eval.isolation import grader_isolation, grader_sandbox_cmd
+    if "r" not in _GRADER_SANDBOX:
+        _GRADER_SANDBOX["r"] = None
+        if grader_isolation() == "bwrap":
+            tmp = Path(tempfile.mkdtemp(prefix="rs-probe-"))
+            try:
+                p = subprocess.run(grader_sandbox_cmd("true", tmp, tmp), capture_output=True, text=True, timeout=60,
+                                   stdin=subprocess.DEVNULL)
+                if p.returncode != 0:
+                    _GRADER_SANDBOX["r"] = f"採点の bwrap が動きません（外側のサンドボックスの制限）: {p.stderr.strip()[:200]}"
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+    return _GRADER_SANDBOX["r"]
+
+
+def clean_tmpdir(prefix: str) -> Path | None:
+    """祖先に試行へ読み込まれる指示・スキル（.codex・.agents・CLAUDE.md など）がない一時フォルダ。harness_eval run は
+    --out の祖先にそれがあると意図どおり止まる（isolation.ancestor_instructions）ので、TMPDIR の祖先が汚れている環境
+    （/tmp/.codex を作るサンドボックスなど）では別の置き場を試す。どこも汚れていれば None。"""
+    from harness_eval.isolation import ancestor_instructions
+    bases = [tempfile.gettempdir()] + (["/var/tmp"] if os.name != "nt" else [])
+    for base in dict.fromkeys(bases):
+        if not Path(base).is_dir() or ancestor_instructions(Path(base)):
+            continue
+        try:
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+        except OSError:
+            continue
+    return None
+
+
 def load_check(name: str):
     spec = importlib.util.spec_from_file_location(name, CHECKS / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
@@ -137,6 +176,8 @@ class TestSuiteShape(unittest.TestCase):
         self.assertTrue(all("Codex のスキル検出は推定" in w for w in warns), warns)
 
     def test_selftest_passes_with_references_and_alternatives(self):
+        if problem := grader_sandbox_problem():
+            self.skipTest(problem)
         for t in TASKS:
             self.assertEqual(selftest(t), "", t.id)
         alts = {p.name for p in (SUITE / "references-alt").iterdir()}
@@ -649,7 +690,12 @@ class TestSyntheticRun(unittest.TestCase):
     def test_stage0_good_adopts_and_bad_rejects(self):
         from harness_eval.isolation import grader_isolation
         isolated = grader_isolation() == "bwrap"
-        tmp = Path(tempfile.mkdtemp(prefix="rs-stage0-"))
+        if problem := grader_sandbox_problem():
+            self.skipTest(problem)
+        tmp = clean_tmpdir("rs-stage0-")
+        if tmp is None:
+            self.skipTest("一時フォルダの祖先に、試行に読み込まれる指示・スキルがあります（harness_eval run が意図どおり止める）: "
+                          f"{tempfile.gettempdir()}")
         try:
             args = [str(tmp / "profiles")] + ([] if isolated else ["--sandbox", "off"])
             self.assertEqual(subprocess.run([sys.executable, str(CHECKS / "make_fake_profiles.py"), *args],

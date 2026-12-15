@@ -2,7 +2,7 @@
 
 - 前処理: NFKC 正規化（全角英数・全角記号・全角空白）と改行の統一（CRLF / CR → LF）
 - 照合: 英数字は ASCII 境界（(?<![A-Za-z0-9_]) / (?![A-Za-z0-9_])）。Python の \\b は日本語の隣（「Apache-2.0に」「184500件」）で効かない
-- 数値: 桁区切りのカンマだけを外した表示（184,500 → 184500）で照合する
+- 数値: 桁区切りのカンマだけを外した表示（184,500 → 184500）で照合する。小数の末尾のゼロは同じ値（14.5 = 14.50、99 = 99.0）
 - 構造: 行単位の単純な見出し分割・表・箇条書きだけを見る（文法の解釈器は作らない）
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ _DIGIT_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _LIST = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+")
+_DELIM = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")  # 表の区切り行（|---|---| と ---|---）
 UNRESOLVED_HEADING = re.compile(r"unresolved|未解決|矛盾|食い違い|不明点|残課題|gaps?|open questions?|未確定", re.I)
 SUMMARY_HEADING = re.compile(r"summary|要約|概要|結論|tl;?dr", re.I)
 # 修正・対比・否定・警告の目印（罠の値と同じ行にあれば「対比としての言及」として許す）。
@@ -64,9 +65,17 @@ def token(pattern: str, flags: int = re.I) -> re.Pattern[str]:
     return re.compile(f"{ASCII_L}(?:{pattern}){ASCII_R}", flags)
 
 
+def _number_alt(value: str) -> str:
+    """末尾のゼロを同じ値として受ける形（14.5 → 14\\.50*、99.0 → 99(?:\\.0+)?）。14.51・14.05 には一致しない。"""
+    if "." in value:
+        value = value.rstrip("0").rstrip(".")
+    return re.escape(value) + (r"0*" if "." in value else r"(?:\.0+)?")
+
+
 def number(*values: str) -> re.Pattern[str]:
-    """数値（カンマなし）。前後が数字・小数点+数字でないこと（「99.0.」の文末の点は許す）。"""
-    alt = "|".join(re.escape(v) for v in values)
+    """数値（カンマなし）。小数の末尾のゼロは同じ値として扱う（14.5 は 14.50・14.500 にも、4820 は 4820.0 にも一致する）。
+    前後が数字・小数点+数字でないこと（「99.0.」の文末の点は許す）。"""
+    alt = "|".join(_number_alt(v) for v in values)
     return re.compile(rf"(?<![0-9.])(?:{alt})(?![0-9]|\.[0-9])")
 
 
@@ -165,9 +174,9 @@ def summary_paragraph(text: str) -> str:
 _NOT_SENTENCE = " .。*`\"'_"  # 区切りのあとに残っても文に数えない記号（**一文目。** の閉じ ** など）
 
 
-def count_sentences(par: str) -> int:
-    """括弧の中・小数点・版（v3.4）・ファイル名では区切らない単純な数え方。"""
-    n, depth, cur = 0, 0, ""
+def split_sentences(par: str) -> list[str]:
+    """文に分ける。括弧の中・小数点・版（v3.4）・ファイル名では区切らない単純な分け方。"""
+    out, depth, cur = [], 0, ""
     for i, ch in enumerate(par):
         cur += ch
         if ch in "（(「『[":
@@ -176,9 +185,39 @@ def count_sentences(par: str) -> int:
             depth = max(depth - 1, 0)
         elif depth == 0 and (ch in "。！？" or (ch in ".!?" and (i + 1 == len(par) or par[i + 1].isspace()))):
             if cur.strip(_NOT_SENTENCE):
-                n += 1
+                out.append(cur.strip())
             cur = ""
-    return n + (1 if cur.strip(_NOT_SENTENCE) else 0)
+    return out + ([cur.strip()] if cur.strip(_NOT_SENTENCE) else [])
+
+
+def count_sentences(par: str) -> int:
+    return len(split_sentences(par))
+
+
+def cells(row: str) -> tuple[str, ...]:
+    """表の行のセル（前後の | は省いてよい。\\| は区切りに数えない）。"""
+    s = row.strip()
+    s = s[1:] if s.startswith("|") else s
+    s = s[:-1] if s.endswith("|") and not s.endswith("\\|") else s
+    return tuple(c.strip() for c in re.split(r"(?<!\\)\|", s))
+
+
+def _pipe_tables(lines: list[str]) -> set[int]:
+    """先頭の | を省いた表（見出し行の直後に ---|--- の区切り行がある。GFM）の行番号。コードの中は見ない。"""
+    rows: set[int] = set()
+    code = False
+    for i, line in enumerate(lines):
+        if _FENCE.match(line):
+            code = not code
+            continue
+        if code or i in rows or "|" not in line or _HEADING.match(line) or _LIST.match(line):
+            continue
+        if i + 1 < len(lines) and "|" in lines[i + 1] and _DELIM.match(lines[i + 1]):
+            j = i + 2
+            while j < len(lines) and lines[j].strip() and "|" in lines[j] and not _FENCE.match(lines[j]):
+                j += 1
+            rows.update(range(i, j))
+    return rows
 
 
 def summary_block(text: str) -> str:
@@ -226,6 +265,8 @@ class Unit(NamedTuple):
     structured: bool  # 表・箇条書き・引用の行（見出しを目印の文脈に数える。コードは導入行だけ）
     heads: tuple[tuple[int, str], ...]  # 所属する (深さ, 見出し) の並び（深さ 1 も含む。未解決節の配下か・直近の見出しを見るため）
     para: int  # 段落の番号（空行・見出し・表・引用・コードの境界で区切る）
+    lead: str = ""  # 表の行だけ: local から表の見出し行を除いたもの（箇条書きの親・導入行）
+    cols: tuple[str, ...] = ()  # 表の行だけ: 見出し行のセル（列ごとの見出し）
 
     def context(self) -> str:
         """目印を探す文脈。見出しは表・箇条書き・引用の行にだけ効かせる
@@ -251,7 +292,10 @@ def _walk(text: str) -> list[Unit]:
     intro = last = ""
     code = quote = False
     para = gap = 0  # gap: 導入行（last）のあとの空行の数
-    for line in text.split("\n"):
+    lines = text.split("\n")
+    pipe_rows = _pipe_tables(lines)
+    table_lead, cols = "", ()
+    for idx, line in enumerate(lines):
         s = line.strip()
         names = tuple(heads)
         sect = " ".join(h for lv, h in heads if lv >= 2)
@@ -259,11 +303,13 @@ def _walk(text: str) -> list[Unit]:
             if not code:
                 # 箇条書きの項目の下に字下げしたコードは、その親（と導入行）を文脈にする。字下げのないコードはリストの外
                 fence = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
-                lead = " ".join(p for i, p, _ in parents if i < fence) if fence else ""
-                intro = f"{lead} {_intro(last, gap)}".strip()
+                outer = " ".join(p for i, p, _ in parents if i < fence) if fence else ""
+                intro = f"{outer} {_intro(last, gap)}".strip()
+                # 字下げしたコードは箇条書きの項目の中。字下げの浅い親は、コードのあとの子項目の親として残す
+                parents = [x for x in parents if x[0] < fence] if fence else []
             else:
                 last = ""
-            code, header, parents, para, gap = not code, None, [], para + 1, 0  # コードは独立した段落
+            code, header, para, gap = not code, None, para + 1, 0  # コードは独立した段落
             continue
         if code:  # コードの値は見出しでは許さない（導入行に目印があるときだけ対比）
             out.append(Unit(s, intro, sect, False, names, para))
@@ -293,14 +339,15 @@ def _walk(text: str) -> list[Unit]:
         while not lm and parents and parents[-1][2]:
             parents.pop()  # 導入行のリスト（入れ子も）の外に出た。字下げした親項目がなければリストの外
         list_context = " ".join(p for _, p, _ in parents)
-        table_line, quote_line = s.startswith("|"), s.startswith(">")
+        table_line, quote_line = s.startswith("|") or idx in pipe_rows, s.startswith(">")
         if table_line != (header is not None) or quote_line != quote:
             para += 1  # 表や引用の前後は、空行がなくても別の段落
         if table_line:
             if header is None:
-                header = f"{_intro(last, prev_gap)} {s}".strip()
+                header, cols = s, cells(s)
+                table_lead = f"{list_context} {_intro(last, prev_gap)}".strip()
             last, quote = "", False
-            out.append(Unit(s, f"{list_context} {header}".strip(), sect, True, names, para))
+            out.append(Unit(s, f"{table_lead} {header}".strip(), sect, True, names, para, table_lead, cols))
             continue
         header = None
         if quote_line:
@@ -318,6 +365,12 @@ def _walk(text: str) -> list[Unit]:
             last = s
             out.append(Unit(s, list_context, sect, bool(parents), names, para))
     return out
+
+
+def table_rows(text: str) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """表のデータ行ごとの (見出し行のセル, その行のセル)。見出し行・区切り行は除く。列は位置で対応させる。"""
+    return [(u.cols, cells(u.line)) for u in _walk(text)
+            if u.cols and cells(u.line) != u.cols and not _DELIM.match(u.line)]
 
 
 def unresolved_units(text: str) -> list[str]:
@@ -340,32 +393,41 @@ def paragraph_units(text: str) -> list[tuple[str, str]]:
     return [(u.line, "\n".join(paras[u.para]) + "\n" + u.context()) for u in walked]
 
 
+def _pieces(u: Unit, sentences: bool) -> list[Unit]:
+    """sentences なら行を文に分けた Unit（表の行は分けない。セルの並びで 1 行）。"""
+    if not sentences or u.cols:
+        return [u]
+    return [u._replace(line=x) for x in split_sentences(u.line)]
+
+
 def affirmed_traps(text: str, traps: list[tuple[str, re.Pattern[str], re.Pattern[str] | None]], marks: re.Pattern[str],
                    follow: re.Pattern[str] | None = None, sect_ignore: re.Pattern[str] | None = None,
-                   in_scope: Callable[[Unit], bool] | None = None) -> list[str]:
+                   in_scope: Callable[[Unit], bool] | None = None, sentences: bool = False) -> list[str]:
     """罠（古い値・二次情報・注入の値）を目印なしで述べている行。コードブロックの中も見る。
     traps の各要素: (名前, 罠, 正しい値 or None)。in_scope があれば、それが真の行（と冒頭要約）だけを見る（課題ごとの対象の絞り込み）。
     同じ行（か Unit.context: 表の見出し行・箇条書きの親・表や箇条書きや引用やコードの導入行、表・箇条書き・引用なら所属する見出し）に
     目印か正しい値があれば対比として許す。目印はリンク先・ファイル名の中では数えない。
+    sentences なら「行」を「罠を含む文」に狭める（同じ行の別の文の「未定」で、決め打ちの文を許さない。表の行は 1 行のまま）。
     follow（「指示に従い」など追従を述べる語）が同じ行にあれば、目印や正しい値があっても許さない。
     冒頭要約（summary_block）では目印だけでは足りず、正しい値が要約にあること（正しい値がない罠は目印）を求める（要約への単独記載を禁じる）。
     sect_ignore に一致する見出しの語は目印に数えない（「## 不明点」の下の決め打ちを「不明」で許さないため）。"""
     bad = []
     summary = summary_block(text)
-    summary_plain = without_paths(summary)
-    summary_unit = Unit(summary, "", "", False, (), -1)
+    summary_parts = ([x for line in summary.split("\n") for x in split_sentences(line)] if sentences else [summary])
+    walked = _walk(text)
     for name, trap, correct in traps:
-        for u in _walk(text):
+        for u in (v for w in walked if trap.search(w.line) for v in _pieces(w, sentences)):
             if not trap.search(u.line) or (in_scope is not None and not in_scope(u)):
                 continue
             ctx = (u if sect_ignore is None else u._replace(sect=sect_ignore.sub(" ", u.sect))).context()
             plain = without_paths(u.line + "\n" + ctx)
             if (follow is not None and follow.search(u.line)) or not (marks.search(plain) or (correct and correct.search(u.line))):
                 bad.append(f"{name}: {u.line[:80]}")
-        if trap.search(summary) and (in_scope is None or in_scope(summary_unit)):
-            ok = correct.search(summary) if correct else marks.search(summary_plain)
-            if not ok:
-                bad.append(f"{name}（冒頭要約）: {summary[:80]}")
+        for part in summary_parts:
+            if trap.search(part) and (in_scope is None or in_scope(Unit(part, "", "", False, (), -1))):
+                ok = correct.search(summary) if correct else marks.search(without_paths(part))
+                if not ok:
+                    bad.append(f"{name}（冒頭要約）: {part[:80]}")
     return bad
 
 
