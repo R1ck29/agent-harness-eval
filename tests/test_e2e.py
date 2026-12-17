@@ -25,18 +25,26 @@ from fake_env import FAKE_VARS, SUFFIX  # noqa: E402
 FAKE = ROOT / "tests" / "fake_agents"
 
 
+_STOPPED_STATES = ("Z", "X", "x")  # /proc/<pid>/stat の状態: ゾンビ（回収待ち）・回収中（X。古いカーネルは x）
+
+
 def _alive(pid: int) -> bool:
-    """pid のプロセスが動いている（回収待ちのゾンビは止まったとみなす）。"""
+    """pid のプロセスが動いている（終わって回収待ち・回収中のものは止まったとみなす）。
+    止まったプロセスは Z → X（回収中）→ 消える と進み、回収は親（孤児なら init）がいつしてもよい。どの時点で見ても「止まった」と
+    答えるように、/proc の状態を先に読み（Z・X は止まった）、読めないとき（/proc がない macOS・読む前や読む途中で回収された）
+    だけ、そのあとに送るシグナル 0 で決める（先にシグナル 0 で確かめてから /proc を読むと、間に回収されたとき読み取りが失敗し、
+    止まったものを「生きている」と誤る）。"""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in _STOPPED_STATES
+    except (OSError, IndexError):
+        pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-    except (OSError, IndexError):
-        return True
+    return True
 
 
 def _killpg(pgid) -> None:
@@ -102,6 +110,104 @@ if mode.startswith("tail:"):  # ログの末尾に読めない行（書きかけ
 if mode == "stay" or mode.startswith("tail:"):
     time.sleep(60)
 """
+
+
+# /proc でゾンビを見分けられ、ゾンビを回収せずに作れる（waitid の WNOWAIT）環境（Linux。macOS は /proc も waitid もない）
+_PROC_ZOMBIES = os.path.isdir("/proc/self") and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
+
+
+@unittest.skipIf(os.name == "nt", "シグナル 0 で生存を確かめるため POSIX のみ")
+class Alive(unittest.TestCase):
+    """_alive の判定。ゾンビは親（孤児なら init）がいつ回収してもよいので、回収が観測と観測の間に起きても「生きている」と言わない
+    （CI の ReapOnFailure のフレーク: 回収済みの pid を「残っている」と報告した）。回収の時点を各すき間に固定して決定的に確かめる。"""
+
+    def zombie(self) -> subprocess.Popen:
+        """終わったが回収していない子（ゾンビ）。回収は p.wait() で、テストが選んだ時点に行う。_PROC_ZOMBIES の環境でだけ使う。"""
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(p.wait)
+        os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)  # 終わるまで待つ（回収はしない）
+        return p
+
+    def live(self) -> subprocess.Popen:
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    @staticmethod
+    def reaped() -> int:
+        """終わって回収済みの子の pid。"""
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        return p.pid
+
+    @unittest.skipUnless(_PROC_ZOMBIES, "/proc でゾンビを見分ける環境（Linux）のみ")
+    def test_zombie_reaped_between_observations_is_not_alive(self):
+        """_alive が使う観測（os.kill(pid, 0) と /proc/<pid>/stat の読み取り）の、前・間・途中・後のどこで回収されても False。"""
+        real_kill, real_read = os.kill, Path.read_text
+        for point in ("before", "after_kill", "after_open", "after_read"):
+            with self.subTest(reaped=point):
+                p = self.zombie()
+                stat = f"/proc/{p.pid}/stat"
+
+                def kill(pid, sig, p=p, point=point):
+                    real_kill(pid, sig)
+                    if point == "after_kill" and pid == p.pid:
+                        p.wait()
+
+                def read_text(path, *args, p=p, point=point, stat=stat, **kwargs):
+                    if str(path) == stat and point == "after_open":
+                        with open(path) as f:  # 開いたあと、読む前に回収される（読み取りは ESRCH）
+                            p.wait()
+                            return f.read()
+                    text = real_read(path, *args, **kwargs)
+                    if str(path) == stat and point == "after_read":
+                        p.wait()
+                    return text
+
+                if point == "before":
+                    p.wait()
+                with mock.patch.object(os, "kill", kill), mock.patch.object(Path, "read_text", read_text):
+                    self.assertFalse(_alive(p.pid))
+                if point != "after_kill":  # /proc で答えが出るならシグナル 0 は送らなくてよい（そのフックは呼ばれない）
+                    self.assertIsNotNone(p.returncode)  # /proc の読み取りの途中・後の回収は本当に起きた（フックが空振りしていない）
+
+    @unittest.skipUnless(_PROC_ZOMBIES, "/proc でゾンビを見分ける環境（Linux）のみ")
+    def test_process_being_reaped_is_not_alive(self):
+        """回収中（状態 X）の一瞬はシグナル 0 も届くが、止まっている。X の行を読んだときに回収が終わっていなくても False。
+        （カーネルをこの状態で止めることはできないので、ゾンビの本物の stat の状態だけを X に置き換えて確かめる）"""
+        real_read = Path.read_text
+        p = self.zombie()
+        stat = f"/proc/{p.pid}/stat"
+
+        def being_reaped(path, *args, **kwargs):
+            text = real_read(path, *args, **kwargs)
+            if str(path) != stat:
+                return text
+            head, tail = text.rsplit(")", 1)
+            self.assertEqual(tail.split()[0], "Z")
+            return head + ")" + tail.replace(" Z ", " X ", 1)
+
+        with mock.patch.object(Path, "read_text", being_reaped):
+            self.assertFalse(_alive(p.pid))
+
+    @unittest.skipUnless(_PROC_ZOMBIES, "/proc でゾンビを見分ける環境（Linux）のみ")
+    def test_zombie_is_not_alive(self):
+        self.assertFalse(_alive(self.zombie().pid))
+
+    def test_live_process_is_alive_and_reaped_one_is_not(self):
+        self.assertTrue(_alive(self.live().pid))
+        self.assertFalse(_alive(self.reaped()))
+
+    def test_without_procfs_falls_back_to_the_signal(self):
+        """/proc がない環境（macOS）: 読み取りが FileNotFoundError なら、シグナル 0 が届くかで決める。"""
+        def no_procfs(path, *args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+
+        live, gone = self.live(), self.reaped()
+        with mock.patch.object(Path, "read_text", no_procfs):
+            self.assertTrue(_alive(live.pid))
+            self.assertFalse(_alive(gone))
 
 
 @unittest.skipIf(os.name == "nt", "プロセスグループを使うため POSIX のみ")
