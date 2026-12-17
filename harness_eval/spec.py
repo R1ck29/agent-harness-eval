@@ -76,7 +76,9 @@ PROFILE_KEYS = {"id", "description", "agent", "model", "executable", "isolate_ho
                 "install", "env", "env_unset", "extra_args", "permission_mode",
                 "codex_sandbox", "pricing", "hash_paths", "copy_credentials", "credentials",
                 "isolation_settings", "billing", "inherit_env", "sandbox", "sandbox_ro",
-                "preflight", "components", "trust_workdir"}
+                "preflight", "components", "trust_workdir", "show_limits", "problem_report"}
+# 既定 off の追加機能。off（書かない・false）のときはプロファイルのハッシュに入れない（既存の結果・キャッシュと同じ値のまま）
+OPT_IN_KEYS = ("show_limits", "problem_report")
 CREDENTIAL_MODES = ("in_place",)  # 判定役（--judge-profile）専用。解く側のプロファイルに書くと Runner が止める
 SANDBOXES = ("bwrap", "off")  # bwrap: Linux で試行を隔離する（既定）／ off: 隔離しない（結果に記録し、verdict が警告する）
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -231,15 +233,21 @@ class Profile:
     components: list[str] = field(default_factory=list)  # このプロファイルが入れるハーネス部品（タスクの coverage と対応）
     raw: dict[str, Any] = field(default_factory=dict)
     trust_workdir: bool = True
+    show_limits: bool = False  # true: 試行のプロンプトに、実際に強制している制限と時刻の目安を足す（limits.py）
+    problem_report: bool = False  # true: 試行の中から課題・環境の問題を報告できる（problems.py。報告ファイルは直接は採点しない。書き込みは通常のツール呼び出しで評価対象）
 
     @property
     def base_dir(self) -> Path:
         return self.path.parent
 
     def content_hash(self) -> str:
-        """プロファイル定義 + コピー元ファイル + hash_paths の中身から計算するハッシュ（1 実行内では 1 回だけ計算）。
+        """プロファイル定義 + コピー元ファイル + hash_paths の中身から計算するハッシュ（1 実行内では 1 回だけ計算。trust_workdir・既定 off の項目を書き換えたら計算し直す）。
         billing（課金の数え方）と説明・components・preflight は結果に影響しないので含めない。id は含める（キャッシュをプロファイルごとに分ける）。"""
         return self._hash_of("_hash", ("billing", "description", "components", "preflight"))
+
+    def run_flags(self) -> dict[str, bool]:
+        """既定 off の項目の実際の値（キャッシュの項目に記録し、読み込み時に要求と照合する）。"""
+        return {k: bool(getattr(self, k)) for k in OPT_IN_KEYS}
 
     def harness_hash(self) -> str:
         """配布物としての同一性（content_hash から id も除く）。同じ配布物を別の id で評価しても同じ値になり、
@@ -247,10 +255,17 @@ class Profile:
         return self._hash_of("_harness_hash", ("billing", "description", "id", "components", "preflight"))
 
     def _hash_of(self, slot: str, excluded: tuple[str, ...]) -> str:
-        if slot in self.__dict__:
-            return self.__dict__[slot]
-        raw = {k: v for k, v in self.raw.items() if k not in excluded}
+        # raw ではなく属性の実際の値から入れる項目（trust_workdir・既定 off の項目）は、メモを使う判定にも含める（計算したあとに
+        # p.show_limits = True などと書き換えても、古いハッシュ・キャッシュキーを返さない）
+        live = (self.trust_workdir, *(bool(getattr(self, k)) for k in OPT_IN_KEYS))
+        memo = self.__dict__.get(slot)
+        if memo is not None and memo[0] == live:
+            return memo[1]
+        raw = {k: v for k, v in self.raw.items() if k not in excluded and k not in OPT_IN_KEYS}
         raw["trust_workdir"] = self.trust_workdir
+        # 既定 off の項目は raw ではなく実際の値から、有効なときだけ入れる（YAML で省略・false のハッシュは従来どおり。Python で
+        # dataclasses.replace したプロファイルも、有効にすればキーが分かれる）
+        raw.update({k: True for k in OPT_IN_KEYS if getattr(self, k)})
         h = hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False).encode())
         srcs = [step["copy"] for step in self.install if "copy" in step] + list(self.hash_paths)
         for s in srcs:
@@ -261,8 +276,8 @@ class Profile:
                 _hash_tree(h, p)
             else:
                 h.update(f"missing:{s}".encode())
-        self.__dict__[slot] = h.hexdigest()[:16]
-        return self.__dict__[slot]
+        self.__dict__[slot] = (live, h.hexdigest()[:16])
+        return self.__dict__[slot][1]
 
 
 def _hash_tree(h: Any, p: Path) -> None:
@@ -474,6 +489,9 @@ def load_profile(path: Path) -> Profile:
             raise SpecError(f"{path}: credentials: in_place と copy_credentials: true は同時に使えません")
         if not d.get("isolate_home", True):
             raise SpecError(f"{path}: credentials: in_place には isolate_home: true（既定）が要ります（本物の HOME を判定に見せないため）")
+    for key in OPT_IN_KEYS:
+        if not isinstance(d.get(key, False), bool):
+            raise SpecError(f"{path}: {key} は true / false のどちらか")
     sandbox = d.get("codex_sandbox", "workspace-write")
     if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
         raise SpecError(f"{path}: codex_sandbox は read-only / workspace-write / danger-full-access")
@@ -490,7 +508,8 @@ def load_profile(path: Path) -> Profile:
         sandbox=sbx, sandbox_ro=_str_list(path, "sandbox_ro", d.get("sandbox_ro")),
         preflight=_preflight(path, d.get("preflight")),
         components=_str_list(path, "components", d.get("components")), raw=d,
-        trust_workdir=bool(d.get("trust_workdir", True)),
+        trust_workdir=bool(d.get("trust_workdir", True)), show_limits=d.get("show_limits", False),
+        problem_report=d.get("problem_report", False),
     )
 
 
@@ -567,6 +586,7 @@ def lint(tasks: list[Task], profiles: list[Profile]) -> list[str]:
         if "claude_code" in t.targets and "claude_code" in agents and not t.allow_tools:
             warns.append(f"{t.id}: allow_tools が空です。-p モードでは承認が必要なツール（Write/Edit/Bash 等）は拒否されます")
     warns += _coverage_warnings(tasks, profiles)
+    warns += _problem_report_warnings(tasks, profiles)
     for p in profiles:
         if p.preflight:
             warns.append(f"{p.id}: preflight はホストで隔離なしに実行されます。自分たちで確認したコマンドだけを書いてください")
@@ -581,6 +601,26 @@ def lint(tasks: list[Task], profiles: list[Profile]) -> list[str]:
         if parts:
             warns.append(f"{p.id}: 実行される部品 {parts} を含みます。利用者の権限で動き、sandbox はないため、"
                          "自分たちでレビュー済みの配布物だけを評価してください")
+    return warns
+
+
+def _problem_report_warnings(tasks: list[Task], profiles: list[Profile]) -> list[str]:
+    """problem_report の報告の書き込みは通常のツール呼び出し（記録・過程の採点・漏洩検査から外さない）。on にすると
+    過程の採点（tool_used の回数など）と漏洩検査の結果が変わりうるので、その組み合わせと、on・off の混在を警告する。"""
+    on = [p for p in profiles if p.problem_report]
+    if not on:
+        return []
+    warns = []
+    for t in tasks:
+        types = sorted({g.type for g in t.graders if g.kind == "process"})
+        ids = [p.id for p in on if p.agent in t.targets]
+        if types and ids:
+            warns.append(f"{t.id}: problem_report が on のプロファイル {ids} では、報告の書き込みも通常のツール呼び出しとして"
+                         f"過程の採点（{'/'.join(types)}）と漏洩検査に入ります（報告ファイルは直接は採点しませんが、書き込みの操作の回数・コマンドの本文は評価されます）")
+    off = [p.id for p in profiles if not p.problem_report]
+    if off:
+        warns.append(f"problem_report が on のプロファイル {[p.id for p in on]} と off のプロファイル {off} が混ざっています。"
+                     "報告の書き込みは過程の採点・漏洩検査に入るため、比べる腕は problem_report を同じ設定にしてください")
     return warns
 
 
