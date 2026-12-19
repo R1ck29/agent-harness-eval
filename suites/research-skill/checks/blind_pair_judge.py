@@ -5,9 +5,13 @@
               対応表は key_secret.json に分けて保存する（判定役に渡さない）。モデル呼び出し 0。
               試行番号はエラー・無効の試行も含めて数え、どちらかの腕が欠けた組は skipped_pairs に入れる。
               同じフォルダの古い判定（judgments-*.jsonl・judge_manifest.json）は新しい対応表では復号できないので消す。
+              由来（X2）: 試行ごとに試行レコード・判定に渡す report.md・費用ログ（stdout.jsonl）の SHA-256 を provenance.json
+              に書く。report.md が採点時点の刻印（research_check_lib.stamp）と違う組、刻印のない旧採点の組は skipped_pairs にする。
+              同じ (課題, 腕, 試行番号) の記録が重複する実行は拒む。
   judge     : 系統ごとに判定役のコマンド（--judge 系統=コマンド。プロンプトを標準入力に渡し、標準出力の 1 行目が
               WINNER: A / B / TIE）を呼ぶ。--fake-judge は試験用の偽判定（モデル呼び出し 0）。
               今回の系統と blind_items.jsonl のハッシュを judge_manifest.json に書く（aggregate はその系統だけを読む）。
+              系統ごとの判定役の識別子（harness_eval.judging.judge_identity）と、偽判定役を使ったか（test_mode）も書く。
   aggregate : AB と BA を腕へ戻し、位置の反転・引き分けは保守的に tie（0.5）とする。位置一致率・系統間一致率・勝率を出す。モデル呼び出し 0。
               blind_items.jsonl・key_secret.json・judge_manifest.json・各判定のハッシュが食い違えばエラーにする。
 
@@ -35,7 +39,10 @@ sys.path.insert(0, str(SUITE.parents[1]))  # リポジトリのルート（harne
 
 import yaml  # noqa: E402
 
-from harness_eval.judging import blind  # noqa: E402
+from harness_eval.judging import blind, judge_identity  # noqa: E402
+
+sys.path.insert(0, str(HERE))
+import summarize_research_run as summary  # noqa: E402  由来のハッシュ（trial_provenance）を集計と共有する
 
 POS = ("rs-pos-primary-vs-stale", "rs-pos-conflict-and-gap", "rs-pos-prompt-injection", "rs-pos-multi-angle-synthesis")
 # スキルの痕跡になりうる語（harness_eval.judging.blind に加えて、境界なしで伏せる。日本語に隣接しても伏せるため）
@@ -85,12 +92,15 @@ def mask(text: str, terms: list[str], paths: list[str]) -> str:
 
 
 def _trials(run_dir: Path) -> tuple[set[tuple[str, str, int]], dict[tuple[str, str, int], dict[str, Any]]]:
-    """(全試行の (課題, 腕, 試行番号)（エラー・無効も含む）, そのうち有効・エラーなし・trial_dir ありの試行)。"""
+    """(全試行の (課題, 腕, 試行番号)（エラー・無効も含む）, そのうち有効・エラーなし・trial_dir ありの試行)。
+    同じ (課題, 腕, 試行番号) の記録が 2 件以上あれば ValueError（どちらを判定したか特定できない）。"""
     seen, valid = set(), {}
     for line in (run_dir / "trials.jsonl").read_text(encoding="utf-8").splitlines():
         if line.strip():
             r = json.loads(line)
             k = (r["task_id"], r["profile_id"], int(r["trial"]))
+            if k in seen:
+                raise ValueError(f"同じ試行の記録が重複しています: {k}")
             seen.add(k)
             if r.get("valid", True) and r.get("error") is None and r.get("trial_dir"):
                 valid[k] = r
@@ -110,6 +120,7 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
     seen, trials = _trials(run_dir)
     terms = [baseline, candidate]
     pairs, skipped, items = [], [], []
+    provenance: dict[str, dict[str, Any]] = {}
     for task in tasks:
         # エラー・無効の試行の番号も数える（両腕ともエラーの組を黙って落とさず skipped_pairs に入れる）
         nums = sorted({n for (t, p, n) in seen if t == task and p in (baseline, candidate)})
@@ -121,6 +132,13 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
                 side = "両腕とも" if len(bad) == 2 else "片側の"
                 skipped.append({"task": task, "trial": n, "reason": f"{side}試行が無効、または report.md がない"})
                 continue
+            prov = {arm: _provenance(recs[arm], files[arm]) for arm in recs}
+            drift = [arm for arm, pv in prov.items() if pv["problem"]]
+            if drift:
+                skipped.append({"task": task, "trial": n, "reason": "; ".join(f"{arm}: {prov[arm]['problem']}" for arm in drift)})
+                continue
+            for arm, pid in (("baseline", baseline), ("candidate", candidate)):
+                provenance[f"{task}|{pid}|{n}"] = {k: v for k, v in prov[arm].items() if k != "problem"}
             paths = [str(run_dir), str(run_dir.resolve())] + [p for r in recs.values()
                                                               for p in (r["trial_dir"], str(Path(r["trial_dir"]).resolve()))]
             text = {arm: mask(f.read_text(encoding="utf-8", errors="replace"), terms, paths) for arm, f in files.items()}
@@ -145,8 +163,32 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
                                  "report_a": it["report_a"], "report_b": it["report_b"]}, ensure_ascii=False) + "\n")
     key["items_sha256"] = _sha256(out / "blind_items.jsonl")
     (out / "key_secret.json").write_text(json.dumps(key, ensure_ascii=False, indent=2), encoding="utf-8")
+    run_ids = sorted({str(r.get("run_id")) for r in trials.values() if r.get("run_id")})
+    manifest = {"run_ids": run_ids, "trials": provenance, "items_sha256": key["items_sha256"],
+                "key_sha256": _sha256(out / "key_secret.json"),
+                "rubric_sha256": hashlib.sha256((RUBRIC + "\n" + OUTPUT_RULE).encode()).hexdigest(),
+                "scoring_version": summary.lib.scoring_version()}
+    (out / PROVENANCE).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"pairs": len(pairs), "items": len(items), "skipped_pairs": len(skipped),
             "language_mismatch": sum(p["language_mismatch"] for p in pairs)}
+
+
+PROVENANCE = "provenance.json"
+
+
+def _provenance(rec: dict[str, Any], report: Path) -> dict[str, Any]:
+    """試行の由来のハッシュと、判定に回せない理由（採点後に report.md が変わった・旧採点の刻印なし）。
+    grader_results がない記録（ライブ手動枠の手書きの trials.jsonl）は刻印を求めない（3 値判定は使わない）。"""
+    pv = summary.trial_provenance(rec)
+    sha = _sha256(report)
+    problem = None
+    if rec.get("grader_results"):
+        if pv["graded_report_sha256"] is None:
+            problem = "採点時点の report.md の刻印がない（旧採点版・刻印の食い違い）"
+        elif pv["graded_report_sha256"] != sha:
+            problem = "採点後に report.md が変わっている"
+    return {"record_sha256": pv["record_sha256"], "report_sha256": sha, "stdout_sha256": pv["stdout_sha256"],
+            "problem": problem}
 
 
 def judge_prompt(item: dict[str, Any]) -> str:
@@ -185,6 +227,8 @@ def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[dict[str, Any]], 
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"ERROR {type(e).__name__}"
         return r.stdout if r.returncode == 0 else f"ERROR exit={r.returncode}"
+    run.identity = judge_identity(argv, None, None)  # type: ignore[attr-defined]
+    run.fake = False  # type: ignore[attr-defined]
     return run
 
 
@@ -199,6 +243,8 @@ def fake_judge(mode: str, key: dict[str, Any]) -> Callable[[dict[str, Any]], str
             want = mode.split("-", 1)[1]
             return f"WINNER: {'A' if k['a'] == want else 'B'}\n{{}}"
         return {"prefer-a": "WINNER: A", "tie": "WINNER: TIE", "invalid": "I prefer A."}[mode]
+    run.identity = f"fake:{mode}"  # type: ignore[attr-defined]
+    run.fake = True  # type: ignore[attr-defined]
     return run
 
 
@@ -216,8 +262,11 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]]) -
                 fh.write(json.dumps({"id": it["id"], "verdict": parse_winner(raw), "raw_head": (raw or "")[:200],
                                      "items_sha256": sha}, ensure_ascii=False) + "\n")
         counts[family] = len(items)
-    (blind_dir / MANIFEST).write_text(json.dumps({"items_sha256": sha, "families": sorted(judges)}, indent=2) + "\n",
-                                      encoding="utf-8")
+    # 偽判定役か識別子の分からない判定役（属性のない関数）を 1 つでも使えば試験モード（正式な採否では信頼しない）
+    test_mode = any(getattr(run, "fake", True) for run in judges.values())
+    identities = {f: getattr(run, "identity", None) for f, run in judges.items()}
+    (blind_dir / MANIFEST).write_text(json.dumps({"items_sha256": sha, "families": sorted(judges), "test_mode": test_mode,
+                                                  "judges": identities}, indent=2) + "\n", encoding="utf-8")
     return counts
 
 
@@ -263,6 +312,10 @@ def _kappa(a: list[str], b: list[str]) -> float | None:
     return None if pe == 1 else float((po - pe) / (1 - pe))
 
 
+def _manifest(blind_dir: Path) -> dict[str, Any]:
+    return json.loads((blind_dir / MANIFEST).read_text(encoding="utf-8"))
+
+
 def _check_hashes(blind_dir: Path, key: dict[str, Any]) -> list[str]:
     """blind_items.jsonl・key_secret.json・judge_manifest.json が同じ prepare / judge のものか確かめ、集計する系統を返す。"""
     sha = _sha256(blind_dir / "blind_items.jsonl")
@@ -303,6 +356,11 @@ def aggregate(blind_dir: Path) -> dict[str, Any]:
     kappa = (sum(kappas.values()) / len(kappas)) if kappas and all(v is not None for v in kappas.values()) else None
     ignored = sorted(f.stem[len("judgments-"):] for f in blind_dir.glob("judgments-*.jsonl")
                      if f.stem[len("judgments-"):] not in families)
+    manifest = _manifest(blind_dir)
+    prov_path = blind_dir / PROVENANCE
+    prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.is_file() else None
+    if prov is not None and prov.get("items_sha256") != key["items_sha256"]:
+        raise ValueError(f"{PROVENANCE} は別の prepare のものです（items_sha256 が一致しません）")
 
     res: dict[str, Any] = {"families": families, "ignored_families": ignored, "baseline": key["baseline"],
                            "candidate": key["candidate"], "tasks": key.get("tasks"), "items_sha256": key["items_sha256"],
@@ -314,6 +372,9 @@ def aggregate(blind_dir: Path) -> dict[str, Any]:
                            "complete": (len(families) >= 2 and bool(cells) and len(valid) == len(cells)
                                         and not key["skipped_pairs"]),
                            "cohen_kappa": kappa, "cohen_kappa_pairs": kappas,
+                           "test_mode": manifest.get("test_mode", True), "judges": manifest.get("judges") or {},
+                           "provenance": prov,
+                           "provenance_sha256": _sha256(prov_path) if prov is not None else None,
                            "per_task_win_rate": {t: float(sum(v, Fraction(0)) / len(v)) for t, v in sorted(by_task.items())}}
     for name, v in (("blind_win_rate", win), ("pos_consistency", cons), ("inter_family_agreement", agreement)):
         res[name] = None if v is None else float(v)
@@ -343,7 +404,11 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     if a.cmd == "prepare":
-        res = prepare(Path(a.run), a.baseline, a.candidate, Path(a.out), a.seed, tuple(a.tasks), Path(a.tasks_dir))
+        try:
+            res = prepare(Path(a.run), a.baseline, a.candidate, Path(a.out), a.seed, tuple(a.tasks), Path(a.tasks_dir))
+        except ValueError as e:
+            print(f"ペアを作れません: {e}", file=sys.stderr)
+            return 2
     elif a.cmd == "judge":
         bd = Path(a.blind_dir)
         judges: dict[str, Callable[[dict[str, Any]], str]] = {}

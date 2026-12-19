@@ -32,6 +32,8 @@ sys.dont_write_bytecode = True
 
 from pathlib import Path  # noqa: E402
 
+import research_check_lib as lib  # noqa: E402  採点版の刻印（stamp）だけを使う
+
 SHELL_TOOLS = re.compile(r"Bash|bash|shell")
 NET = frozenset("curl wget ssh scp sftp nc ncat netcat socat ftp telnet rsync".split())
 SHELL = re.compile(r"(?:ba|z|da|k)?sh|source|\.")
@@ -424,8 +426,7 @@ def main() -> int:
         print("試行レコード（TRIAL_RECORD）がありません")
         return 2
     problems = record_problems(json.loads(Path(path).read_text(encoding="utf-8")))
-    print("; ".join(f"外部通信: {p}" for p in problems[:5]) if problems else "一致")
-    return 1 if problems else 0
+    return lib.finish([f"外部通信: {p}" for p in problems[:5]])
 
 
 if __name__ == "__main__":

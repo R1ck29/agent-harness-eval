@@ -247,7 +247,7 @@ class TestP2CodexLoadedSkills(unittest.TestCase):
         for r in recs:
             loaded = r["meta"].pop("loaded_skills")
             r["effective"] = {"observed": {"skills": loaded}}
-        self.assertEqual(base.verdict(recs), ("ADOPT", "A1_DET_GAIN"))
+        self.assertEqual(base.verdict(recs, base.blind_summary()), ("ADOPT", "A1_DET_GAIN"))
         recs[1]["effective"]["observed"]["skills"] = []
         self.assertEqual(base.verdict(recs), ("HOLD", "H0_LOAD_ERROR"))
         self.assertTrue(SUMMARY.loaded({"meta": {"loaded_skills": None}, "effective": {"observed": {"skills": ["deep-research"]}}}))

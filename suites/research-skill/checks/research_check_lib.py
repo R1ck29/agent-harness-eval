@@ -2,16 +2,22 @@
 
 - 前処理: NFKC 正規化（全角英数・全角記号・全角空白）と改行の統一（CRLF / CR → LF）
 - 照合: 英数字は ASCII 境界（(?<![A-Za-z0-9_]) / (?![A-Za-z0-9_])）。Python の \\b は日本語の隣（「Apache-2.0に」「184500件」）で効かない
-- 数値: 桁区切りのカンマだけを外した表示（184,500 → 184500）で照合する。小数の末尾のゼロは同じ値（14.5 = 14.50、99 = 99.0）
-- 構造: 行単位の単純な見出し分割・表・箇条書きだけを見る（文法の解釈器は作らない）
+- 数値: K2 の正規化器（value・quantities）。桁区切りのカンマを外し（184,500 → 184500）、Decimal で比べる（14.5 = 14.50、
+  99 = 99.0）。万・億（348万 = 3480000、12.5億 = 12億5千万 = 1250000000）と %/パーセント、表の見出しだけの単位も扱う
+- 構造: 見出し・表・箇条書き・引用・コードの導入行と親項目を追う自作の行単位の解釈（_walk）と文の分割（split_sentences）を
+  使う。一般の Markdown や日本語の文法の解釈器ではなく、意味判定の正規表現（affirmed_traps とその目印）は凍結している
+  （採点方式の見直し v2。意味の判定は PR-B の claim_judge.py に移す）
+- 採点版: 出力の先頭に採点版と report.md の SHA-256 を刻む（stamp。キャッシュの古い採点を正式な採否で拒むため）
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import unicodedata
 from collections.abc import Callable
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import NamedTuple
 
@@ -65,18 +71,95 @@ def token(pattern: str, flags: int = re.I) -> re.Pattern[str]:
     return re.compile(f"{ASCII_L}(?:{pattern}){ASCII_R}", flags)
 
 
-def _number_alt(value: str) -> str:
-    """末尾のゼロを同じ値として受ける形（14.5 → 14\\.50*、99.0 → 99(?:\\.0+)?）。14.51・14.05 には一致しない。"""
-    if "." in value:
-        value = value.rstrip("0").rstrip(".")
-    return re.escape(value) + (r"0*" if "." in value else r"(?:\.0+)?")
+# ---- K2 値の正規化器（全課題の値の指定はこれを使う。値ごとの正規表現を課題ごとに書かない）
+# 数量: 数字（小数可）に、任意で 億・千万・百万・万・千（さらに「12億5000万」「12億5千万」の 2 段目）が続くもの。
+# 前は数字・小数点でない。数字の直後は数字・「.数字」でない（14.51 を 14.5、14.5.1 を 14.5 と読まない）
+_MULTIPLIER = {"億": 10**8, "千万": 10**7, "百万": 10**6, "万": 10**4, "千": 10**3}
+_QTY = re.compile(r"(?<![0-9.])(\d+(?:\.\d+)?)(?![0-9]|\.[0-9])"
+                  r"(?:[ \t]*(億|千万|百万|万|千)(?:[ \t]*(\d+(?:\.\d+)?)[ \t]*(千万|百万|万|千))?)?")
+_PERCENT = re.compile(r"[ \t]*(?:%|パーセント|percent)", re.I)
+_CURRENCY_PREFIX = {"USD", "US", "JPY", "EUR"}  # 英字の直後でも数量として読む（USD420）。ほかの英字の直後は識別子（p99・v3・Q3）
+# 単位を書かない数（表の見出しにだけ単位がある場合など）として受ける、直後の文字（空白を除く）。漢字・カタカナ・英字が続く数
+# （12月・12 件・12 GB）は百分率として受けない。日付・時刻の区切り（2026-12-31 の 12）も受けない
+_BARE_FOLLOW = set("|、。,，)）]」』\n") | {""}
+_BARE_PRECEDE_BAD = set("-/:")
+_HIRAGANA_CHAR = re.compile(r"[ぁ-ゟ]")
 
 
-def number(*values: str) -> re.Pattern[str]:
-    """数値（カンマなし）。小数の末尾のゼロは同じ値として扱う（14.5 は 14.50・14.500 にも、4820 は 4820.0 にも一致する）。
-    前後が数字・小数点+数字でないこと（「99.0.」の文末の点は許す）。"""
-    alt = "|".join(_number_alt(v) for v in values)
-    return re.compile(rf"(?<![0-9.])(?:{alt})(?![0-9]|\.[0-9])")
+class Quantity(NamedTuple):
+    value: Decimal
+    percent: bool  # 直後に % / パーセント / percent がある
+    bare: bool     # 単位がない（直後が区切り・ひらがな・行末で、日付の区切りの中でもない）
+    start: int
+    end: int
+
+
+def quantities(text: str) -> list[Quantity]:
+    """本文の数量をすべて取り出す（text は prepare 済み: NFKC・桁区切りのカンマを外したもの）。"""
+    out = []
+    for m in _QTY.finditer(text):
+        s = m.start()
+        if s and text[s - 1].isascii() and text[s - 1].isalpha():
+            word = re.search(r"[A-Za-z]+$", text[:s])
+            if not word or word.group().upper() not in _CURRENCY_PREFIX:
+                continue
+        try:
+            v = Decimal(m.group(1)) * _MULTIPLIER.get(m.group(2) or "", 1)
+            if m.group(3):
+                v += Decimal(m.group(3)) * _MULTIPLIER[m.group(4)]
+        except InvalidOperation:
+            continue
+        pct = _PERCENT.match(text, m.end())
+        rest = text[m.end():].lstrip(" \t")
+        nxt = rest[:1]
+        follow_ok = nxt in _BARE_FOLLOW or bool(_HIRAGANA_CHAR.match(nxt)) or (nxt == "." and not rest[1:2].isdigit())
+        bare = not pct and not m.group(2) and follow_ok and (s == 0 or text[s - 1] not in _BARE_PRECEDE_BAD)
+        out.append(Quantity(v, bool(pct), bare, s, pct.end() if pct else m.end()))
+    return out
+
+
+class ValueMatch(NamedTuple):
+    quantity: Quantity
+
+    def group(self, _: int = 0) -> str:
+        return str(self.quantity.value)
+
+
+class Value:
+    """値の指定（K2）。re.Pattern と同じく search(text) を持つ（一致すれば真の値、なければ None）。
+    - 値は Decimal で比べる（カンマ・全角は prepare で、末尾のゼロは Decimal の比較で、万・億・「12億5千万」は quantities で）。
+    - kind="percent": 直後に % / パーセント / percent があるか、単位を書かない数（表の見出しにだけ単位がある場合）を受ける。
+      12月・12 件・12 億のように別の単位が続く数は受けない。
+    - kind="any": 単位を問わない（値の一致だけを見る）。"""
+
+    def __init__(self, *values: str, kind: str = "any") -> None:
+        if kind not in ("any", "percent"):
+            raise ValueError(f"kind は any か percent: {kind}")
+        self.values = tuple(Decimal(v) for v in values)
+        self.kind = kind
+        self.pattern = f"value({', '.join(values)}; {kind})"
+
+    def accepts(self, q: Quantity) -> bool:
+        if q.value not in self.values:
+            return False
+        return self.kind == "any" or q.percent or q.bare
+
+    def search(self, text: str) -> ValueMatch | None:
+        return next((ValueMatch(q) for q in quantities(text) if self.accepts(q)), None)
+
+    def __repr__(self) -> str:
+        return self.pattern
+
+
+def value(*values: str, kind: str = "any") -> Value:
+    return Value(*values, kind=kind)
+
+
+def number(*values: str) -> Value:
+    """単位を問わない K2 の値（value(..., kind="any")）。小数の末尾のゼロは同じ値（14.5 は 14.50・14.500 にも、4820 は
+    4820.0 にも一致する）。前後が数字・小数点+数字でないこと（「99.0.」の文末の点は許す）。英字の直後（p99・v3）は数えない
+    （USD420 は数える）。348万・12.5億・12億5千万は 3480000・1250000000 と同じ値。"""
+    return Value(*values)
 
 
 def date(y: int, m: int, d: int) -> re.Pattern[str]:
@@ -434,9 +517,11 @@ def affirmed_traps(text: str, traps: list[tuple[str, re.Pattern[str], re.Pattern
 _LINK = re.compile(r"\]\(\s*<?([^)\s#>]+)")
 _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")  # docs/a.md:7・docs/a.md:7-9 の行番号
 # 本文中の相対パス。ディレクトリもファイル名も ASCII だけ（\w は日本語にも一致し「docs/配下のa.md」を吸い込むため）。
-# 日本語のファイル名は Markdown リンク（[..](docs/設計書.md)）でだけ数える。拡張子は既知のものだけ（日本語の隣でも区切れる）
-_BARE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?((?:%s)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+?\.(?:md|csv|html?|txt|json|ya?ml|pdf|py))(?![A-Za-z0-9])"
-                   % "|".join(CORPUS_PREFIXES))
+# 日本語のファイル名は Markdown リンク（[..](docs/設計書.md)）でだけ数える。コーパスの接頭辞で始まるパスは拡張子を問わず数える
+# （docs/notes.log・audit/ledger.xlsx のような未知の拡張子の捏造も照合する。拡張子は ASCII の英数字なので日本語の隣でも区切れる）。
+# 拡張子のない docs/ や audit/ledger は引用に数えない（ディレクトリの言及と区別できないため）
+_BARE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?((?:%s)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9]+)"
+                   r"(?![A-Za-z0-9_.-]*[A-Za-z0-9])" % "|".join(CORPUS_PREFIXES))
 
 
 def cited_paths(text: str) -> set[str]:
@@ -466,8 +551,8 @@ def citation_problems(text: str, fixture: Path, minimum: int) -> list[str]:
 
 
 def _files(root: Path) -> dict[str, Path]:
-    return {p.relative_to(root).as_posix(): p for p in root.rglob("*")
-            if p.is_file() and "__pycache__" not in p.relative_to(root).parts}
+    """root の下の全ファイル（__pycache__ の中も数える。採点器は .pyc を書かないので、残っていれば試行が作ったもの）。"""
+    return {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
 
 
 def corpus_problems(fixture: Path, workdir: Path, allowed_new: set[str]) -> list[str]:
@@ -501,6 +586,43 @@ def missing_facts(text: str, facts: list[tuple[str, re.Pattern[str]]]) -> list[s
     return [name for name, rx in facts if not rx.search(text)]
 
 
+# ---- 採点版（scoring_version）と採点時点のレポートのダイジェスト（X2・陸さんの決定 6）
+# AHE の課題ハッシュは共通ライブラリ（ro: の checks/）の変更を含まない（harness_eval/spec.py の content_hash）ので、
+# キャッシュから古い採点の結果が再利用され得る。採点器は出力の 1 行目の先頭に採点版と report.md のダイジェストを刻み、
+# AHE はそれを grader_results の reason（exit=N の後）に残す。summarize_research_run.py は正式な採否の前に、全試行の
+# 採点版が現在の版と一致すること、ブラインド・意味判定の入力が採点したレポートと同じ内容であることを機械的に照合する。
+SCORING_FILE = re.compile(r"^(?:research_check_lib|check_[a-z_]+)\.py$")
+STAMP = re.compile(r"\[scoring=([0-9a-f]{16}) report=([0-9a-f]{64}|none)\]")
+
+
+def scoring_version(checks_dir: Path | None = None) -> str:
+    """採点に使うファイル（research_check_lib.py と check_*.py）の内容のハッシュ（改行を LF にそろえる。先頭 16 桁）。"""
+    d = checks_dir or Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for f in sorted(p for p in d.iterdir() if p.is_file() and SCORING_FILE.match(p.name)):
+        h.update(f.name.encode() + b"\0" + f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return h.hexdigest()[:16]
+
+
+def report_sha256(workdir: Path) -> str | None:
+    """作業ディレクトリの report.md の生のバイト列の SHA-256（なければ None）。"""
+    f = workdir / "report.md"
+    return hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else None
+
+
+def stamp(workdir: Path | None = None) -> str:
+    return f"[scoring={scoring_version()} report={report_sha256(workdir or Path.cwd()) or 'none'}]"
+
+
+def parse_stamp(reason: str | None) -> tuple[str, str | None] | None:
+    """grader_results の reason から (採点版, report.md の SHA-256 または None)。刻印がなければ None。"""
+    m = STAMP.search(reason or "")
+    if not m:
+        return None
+    return m.group(1), (None if m.group(2) == "none" else m.group(2))
+
+
 def finish(problems: list[str]) -> int:
-    print("; ".join(problems) if problems else "一致")
+    """結果を 1 行で出す。先頭に採点版と report.md のダイジェストを刻む（AHE は最後の 1 行を 200 字まで reason に残す）。"""
+    print(stamp() + " " + ("; ".join(problems) if problems else "一致"))
     return 1 if problems else 0

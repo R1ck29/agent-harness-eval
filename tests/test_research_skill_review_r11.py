@@ -234,8 +234,10 @@ class TestP2FamilyCase(unittest.TestCase):
     def test_summary_counts_distinct_families(self) -> None:
         blind = {"blind_win_rate": 1.0, "pos_consistency": 1.0, "inter_family_agreement": 1.0, "complete": True,
                  "baseline": "b", "candidate": "c", "skipped_pairs": 0, "base_pairs": 4,
-                 "per_task_win_rate": {t: 1.0 for t in SUMMARY.POS}}
-        m = {"arms": {"baseline": "b", "candidate": "c"}, "trials": {t: {"b": 1, "c": 1} for t in SUMMARY.POS}}
+                 "per_task_win_rate": {t: 1.0 for t in SUMMARY.POS},
+                 "test_mode": False, "judges": {"codex": "id-1", "claude": "id-2"}, "provenance": {"trials": {}}}
+        m = {"arms": {"baseline": "b", "candidate": "c"}, "trials": {t: {"b": 1, "c": 1} for t in SUMMARY.POS},
+             "_provenance": {}}
         self.assertFalse(SUMMARY.blind_view(dict(blind, families=["Codex", "codex"]), m)["reliable"])
         self.assertFalse(SUMMARY.blind_view(dict(blind, families=["codex", "Gemini", "gemini-2"]), m)["reliable"])
         self.assertTrue(SUMMARY.blind_view(dict(blind, families=["Codex", "claude"]), m)["reliable"])
@@ -324,6 +326,12 @@ class TestSandboxOnlyFailures(unittest.TestCase):
         with mock.patch("harness_eval.isolation.grader_isolation", return_value="bwrap"), \
                 mock.patch.object(base.subprocess, "run", return_value=failed):
             self.assertIn("NETLINK_ROUTE", base.grader_sandbox_problem())
+        base._GRADER_SANDBOX.clear()
+        unknown = mock.Mock(returncode=1, stderr="bwrap: execvp true: No such file or directory")
+        with mock.patch("harness_eval.isolation.grader_isolation", return_value="bwrap"), \
+                mock.patch.object(base.subprocess, "run", return_value=unknown):
+            with self.assertRaises(AssertionError):  # PR-A: NETLINK_ROUTE 以外の失敗は skip しない
+                base.grader_sandbox_problem()
         base._GRADER_SANDBOX.clear()
         with mock.patch("harness_eval.isolation.grader_isolation", return_value="none"):
             self.assertIsNone(base.grader_sandbox_problem())  # 隔離なしの環境は従来どおり（H0 を期待する経路）

@@ -217,9 +217,14 @@ class TestP1BlindCompleteness(unittest.TestCase):
 
     def test_real_aggregate_output_is_accepted(self):
         with TempDir() as tmp:
-            agg = blind_of(tmp, write_run(tmp, tuple(base.POS_LIST), 3))
+            recs = base.scenario(cand_pass=SAME)
+            agg = blind_of(tmp, base.materialize_run(tmp, recs))
             self.assertEqual((agg["baseline"], agg["candidate"], agg["base_pairs"], agg["complete"]), ("base", "cand", 12, True))
-            self.assertEqual(base.verdict(base.scenario(cand_pass=SAME), agg), ("ADOPT", "A2_BLIND_WIN_NONINF"))
+            # 偽判定役の結果は試験モードでだけ信頼する（PR-A）。正式な採否では H3
+            self.assertEqual(base.verdict(recs, agg, test_mode=True), ("ADOPT", "A2_BLIND_WIN_NONINF"))
+            self.assertEqual(base.verdict(recs, agg), ("HOLD", "H3_BLIND_UNRELIABLE"))
+            # 別の実行（同じ形の試行で内容が違う）のブラインド結果は覆わない（r11 P1 の手順）
+            self.assertEqual(base.verdict(base.scenario(cand_pass=SAME), agg, test_mode=True), ("HOLD", "H3_BLIND_UNRELIABLE"))
 
 
 # ---------------------------------------------------------------- P2

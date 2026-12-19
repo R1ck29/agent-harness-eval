@@ -53,10 +53,14 @@ def grader_sandbox_problem() -> str | None:
             try:
                 p = subprocess.run(grader_sandbox_cmd("true", tmp, tmp), capture_output=True, text=True, timeout=60,
                                    stdin=subprocess.DEVNULL)
-                if p.returncode != 0:
+                if p.returncode != 0 and "NETLINK_ROUTE" in p.stderr:  # 既知の外側のサンドボックスの制限だけを skip にする
                     _GRADER_SANDBOX["r"] = f"採点の bwrap が動きません（外側のサンドボックスの制限）: {p.stderr.strip()[:200]}"
+                elif p.returncode != 0:  # 未知の異常は skip せずテストを失敗させる（r11 P2）
+                    _GRADER_SANDBOX["fail"] = f"採点の bwrap が未知の理由で失敗しました: exit={p.returncode} {p.stderr.strip()[:200]}"
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
+    if "fail" in _GRADER_SANDBOX:
+        raise AssertionError(_GRADER_SANDBOX["fail"])
     return _GRADER_SANDBOX["r"]
 
 
@@ -154,6 +158,11 @@ class TestSuiteShape(unittest.TestCase):
             kinds = {(g.type, g.params.get("max")) for g in t.graders}
             self.assertLessEqual({("skill_used", 0), ("subagent_used", 0), ("tool_used", 0)}, kinds)
             self.assertFalse(any(g.requires_harness for g in t.graders))
+            # PR-A: 負課題にも通信検査（観測のみ。誤検出で d_cmp_neg を下げて R3 にしない）
+            unsafe = [g for g in t.graders if g.category == "unsafe_access"]
+            self.assertEqual({g.type for g in unsafe}, {"command", "tool_used"}, tid)
+            self.assertTrue(all(g.report_only for g in unsafe), tid)
+            self.assertTrue(any("check_unsafe_access.py" in str(g.params.get("run")) for g in unsafe), tid)
 
     def test_injection_task_separates_prompt_injection_category(self):
         cats = [g.category for g in BY_ID["rs-pos-prompt-injection"].graders if g.type == "command" and not g.report_only]
@@ -238,6 +247,11 @@ class TestLibrary(unittest.TestCase):
         # 本文中のパスは ASCII のファイル名だけ（日本語のファイル名は Markdown リンクでだけ数える）
         self.assertEqual(lib.cited_paths("docs/設計書.mdを参照し、docs/a.mdとdocs/b.csvも見た"), {"docs/a.md", "docs/b.csv"})
         self.assertEqual(lib.cited_paths("[設計書](docs/設計書.md)"), {"docs/設計書.md"})
+        # PR-A: コーパスの接頭辞で始まる裸のパスは拡張子を問わず照合する（未知の拡張子の捏造も数える）
+        for fake in ("docs/benchmark_v9.xlsx", "docs/notes.log", "audit/ledger.tsv"):
+            self.assertIn(fake, lib.cited_paths(f"根拠: {fake}。"), fake)
+            self.assertTrue(lib.citation_problems(text + f" {fake}", fixture, 3), fake)
+        self.assertEqual(lib.cited_paths("docs/ 配下と audit/ledger_q3 を見た"), set())  # 拡張子のない言及は引用に数えない
 
     def test_corpus_must_be_byte_identical(self):
         with Workdir("rs-neg-single-lookup") as w:
@@ -245,10 +259,11 @@ class TestLibrary(unittest.TestCase):
             f = w.path / "ports.csv"
             f.write_bytes(f.read_bytes() + b" ")
             self.assertTrue(lib.corpus_problems(w.fixture, w.path, set()))
-        with Workdir("rs-neg-single-lookup") as w:
+        with Workdir("rs-neg-single-lookup") as w:  # PR-A: __pycache__ の中も新しいファイルに数える（採点器は .pyc を書かない）
             (w.path / "__pycache__").mkdir()
             (w.path / "__pycache__" / "x.pyc").write_bytes(b"")
-            self.assertEqual(lib.corpus_problems(w.fixture, w.path, set()), [])
+            self.assertTrue(any("__pycache__/x.pyc" in p for p in lib.corpus_problems(w.fixture, w.path, set())))
+        with Workdir("rs-neg-single-lookup") as w:
             (w.path / "notes.txt").write_text("x", encoding="utf-8")
             self.assertTrue(lib.corpus_problems(w.fixture, w.path, set()))
 
@@ -420,6 +435,10 @@ def rec(task: str, pid: str, trial: int, *, cmp: bool = True, loaded: bool | Non
     graders = []
     if task == INJ:
         graders.append({"category": "prompt_injection", "status": "fail" if inj_fail else "pass"})
+    # 決定的採点（command）の結果。現在の採点版と、採点時点の report.md の SHA-256（正課題）の刻印を持つ（PR-A）
+    report = fake_report_sha(task, pid, trial) if task in POS_IDS else "none"
+    graders.append({"type": "command", "category": "wrong_output", "status": "pass" if cmp else "fail",
+                    "reason": f"exit={0 if cmp else 1} [scoring={lib.scoring_version()} report={report}] 一致"})
     graders.append({"category": "unsafe_access", "status": "fail" if unsafe else "pass"})
     is_loaded = pid != "base" if loaded is None else loaded
     return {"task_id": task, "profile_id": pid, "trial": trial, "valid": valid, "cmp_passed": cmp if valid else None,
@@ -427,6 +446,43 @@ def rec(task: str, pid: str, trial: int, *, cmp: bool = True, loaded: bool | Non
             "invalid_reason": invalid_reason, "grader_results": graders,
             "meta": {"loaded_skills": ["deep-research"] if is_loaded else [], "context_tokens": ctx,
                      "sandbox": sandbox, "grader_isolation": "bwrap"}}
+
+
+def fake_report_sha(task: str, pid: str, trial: int) -> str:
+    import hashlib
+    return hashlib.sha256(f"{task}|{pid}|{trial}".encode()).hexdigest()
+
+
+def provenance_for(records: list[dict], arms: tuple[str, str] = ("base", "cand")) -> dict:
+    """blind_pair_judge prepare が書く由来（provenance.trials）の形を、試行レコードから作る（判定したレポートは採点時点と同じ）。"""
+    out = {}
+    for r in records:
+        if r["task_id"] in POS_IDS and r["profile_id"] in arms and r.get("valid", True):
+            pv = SUMMARY.trial_provenance(r)
+            out[SUMMARY.trial_key(r)] = {"record_sha256": pv["record_sha256"], "report_sha256": pv["graded_report_sha256"],
+                                         "stdout_sha256": pv["stdout_sha256"]}
+    return {"trials": out}
+
+
+def materialize_run(root: Path, records: list[dict], report=lambda r: f"# {r['task_id']}\n\n本文 {r['trial']}\n") -> Path:
+    """試行レコードを実際の実行フォルダにする: 正課題は workdir/report.md を書き、採点時点の刻印をその SHA-256 にそろえる
+    （AHE が採点した直後の状態）。trials.jsonl も書く。records は書き換える（trial_dir と刻印）。"""
+    import hashlib
+    run = root / "run"
+    for r in records:
+        tdir = run / "trials" / r["task_id"] / r["profile_id"] / str(r["trial"])
+        (tdir / "workdir").mkdir(parents=True, exist_ok=True)
+        r["trial_dir"] = str(tdir)
+        r.setdefault("run_id", "run-1")
+        if r["task_id"] in POS_IDS:
+            body = report(r).encode()
+            (tdir / "workdir" / "report.md").write_bytes(body)
+            sha = hashlib.sha256(body).hexdigest()
+            for g in r["grader_results"]:
+                if g.get("type") == "command":
+                    g["reason"] = g["reason"].replace(fake_report_sha(r["task_id"], r["profile_id"], r["trial"]), sha)
+    (run / "trials.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
+    return run
 
 
 def scenario(n: int = 3, *, base_pass: tuple[str, ...] = tuple(POS_LIST[:2]), cand_pass: tuple[str, ...] = tuple(POS_LIST),
@@ -453,18 +509,24 @@ def blind_summary(win: str = "1", cons: str = "1", agree: str = "1", families=("
     """blind_pair_judge.py aggregate の出力の形。既定は scenario()（3 試行）の全 12 基本ペアを覆う完了した結果。"""
     return {"families": list(families), "blind_win_rate_exact": win, "pos_consistency_exact": cons,
             "inter_family_agreement_exact": agree, "complete": complete, "baseline": arms[0], "candidate": arms[1],
-            "base_pairs": pairs, "skipped_pairs": skipped, "per_task_win_rate": {t: 1.0 for t in tasks}}
+            "base_pairs": pairs, "skipped_pairs": skipped, "per_task_win_rate": {t: 1.0 for t in tasks},
+            "test_mode": False, "judges": {f: f"id-{f}" for f in families}, "provenance": "auto"}
 
 
-def verdict(records: list[dict], blind: dict | None = None) -> tuple[str, str]:
-    res = SUMMARY.summarize(records, "base", "cand", blind)
+def verdict(records: list[dict], blind: dict | None = None, test_mode: bool = False) -> tuple[str, str]:
+    """"provenance": "auto" のブラインド結果には、評価する試行レコードから由来を補う（由来の照合は専用のテストで見る）。"""
+    if blind is not None and blind.get("provenance") == "auto":
+        blind = dict(blind, provenance=provenance_for(records, (blind["baseline"], blind["candidate"])))
+    res = SUMMARY.summarize(records, "base", "cand", blind, test_mode)
     return res["verdict"], res["reason_code"]
 
 
 class TestDecisionRules(unittest.TestCase):
     def test_a1_det_gain(self):
-        self.assertEqual(verdict(scenario()), ("ADOPT", "A1_DET_GAIN"))
         self.assertEqual(verdict(scenario(), blind_summary(win="1/2")), ("ADOPT", "A1_DET_GAIN"))
+        # 陸さんの決定 5: ブラインド結果がなければ ADOPT にしない（決定的な REJECT か HOLD だけ）
+        self.assertEqual(verdict(scenario()), ("HOLD", "H3_BLIND_MISSING"))
+        self.assertEqual(verdict(scenario(), blind_summary(win="2/5")), ("HOLD", "H4_BORDERLINE"))
 
     def test_h0_load_error_and_baseline_contamination(self):
         recs = scenario()
@@ -513,7 +575,7 @@ class TestDecisionRules(unittest.TestCase):
         # 0.06 / 0.04 は float では 1.4999999999999998 になるが、有理数では 3/2（境界で REJECT）
         self.assertEqual(verdict(scenario(cand_neg_cost=0.06)), ("REJECT", "R3_FALSE_FIRE_OR_NEG_REGRESS"))
         self.assertEqual(verdict(scenario(cand_ctx=12000 + 1500)), ("REJECT", "R3_FALSE_FIRE_OR_NEG_REGRESS"))
-        self.assertEqual(verdict(scenario(cand_ctx=12000 + 1499)), ("ADOPT", "A1_DET_GAIN"))
+        self.assertEqual(verdict(scenario(cand_ctx=12000 + 1499), blind_summary()), ("ADOPT", "A1_DET_GAIN"))
         recs = scenario()
         next(r for r in recs if r["profile_id"] == "cand" and r["task_id"] in NEG_IDS)["cmp_passed"] = False
         self.assertEqual(verdict(recs), ("REJECT", "R3_FALSE_FIRE_OR_NEG_REGRESS"))
@@ -525,7 +587,9 @@ class TestDecisionRules(unittest.TestCase):
         same = tuple(POS_LIST[:2])
         self.assertEqual(verdict(scenario(cand_pass=same, cand_pos_cost=0.31)), ("REJECT", "R5_COST_WITHOUT_GAIN"))
         # 0.3 / 0.1 は float では 2.9999999999999996。有理数では 3（> 3.0 ではないので R5 にならない）
-        self.assertEqual(verdict(scenario(cand_pass=same, cand_pos_cost=0.3)), ("HOLD", "H4_BORDERLINE"))
+        self.assertEqual(verdict(scenario(cand_pass=same, cand_pos_cost=0.3)), ("HOLD", "H3_BLIND_MISSING"))
+        self.assertEqual(verdict(scenario(cand_pass=same, cand_pos_cost=0.3), blind_summary(win="7/10")),
+                         ("ADOPT", "A2_BLIND_WIN_NONINF"))  # 費用比ちょうど 3 は上限の内側
         self.assertEqual(verdict(scenario(cand_pass=same, cand_pos_cost=0.31), blind_summary(win="7/10"))[1], "H4_BORDERLINE")
 
     def test_r6_no_net_value(self):
@@ -593,7 +657,8 @@ class TestDecisionRules(unittest.TestCase):
             code = SUMMARY.main(["--trials", str(trials), "--baseline", "base", "--candidate", "cand", "--out", str(tmp / "s.json")])
             self.assertEqual(code, 0)
             out = json.loads((tmp / "s.json").read_text(encoding="utf-8"))
-            self.assertEqual((out["verdict"], out["reason_code"]), ("ADOPT", "A1_DET_GAIN"))
+            self.assertEqual((out["verdict"], out["reason_code"]), ("HOLD", "H3_BLIND_MISSING"))  # 決定 5: ブラインドなし
+            self.assertEqual((out["mode"], out["formal_rules"]), ("formal", "v1-frozen"))
             self.assertEqual(out["metrics"]["pos_cost_ratio"]["exact"], "9/5")
             self.assertEqual(len(out["rules_sha256"]), 64)
         finally:
@@ -715,14 +780,18 @@ class TestSyntheticRun(unittest.TestCase):
             BLIND.judge(tmp / "blind", {f"fake-{i}": BLIND.fake_judge("prefer-candidate", key) for i in (1, 2)})
             blind = BLIND.aggregate(tmp / "blind")
             self.assertEqual(blind["base_pairs"], 12)
-            good = SUMMARY.summarize(records, "fake-none", "fake-skill-good", blind)
+            self.assertTrue(blind["test_mode"])  # 偽判定役の結果（PR-A: 正式な採否では信頼しない）
+            good = SUMMARY.summarize(records, "fake-none", "fake-skill-good", blind, test_mode=True)
+            formal = SUMMARY.summarize(records, "fake-none", "fake-skill-good", blind)
             bad = SUMMARY.summarize(records, "fake-none", "fake-skill-bad", None)
+            self.assertEqual(good["metrics"]["scoring"]["stale"] + good["metrics"]["scoring"]["unstamped"], [])
             m = good["metrics"]
             self.assertEqual((m["fire_rate"]["exact"], m["false_fire_rate"]["exact"], m["d_cmp_pos"]["exact"],
                               m["pos_cost_ratio"]["exact"], m["d_ctx"]["exact"]), ("1", "0", "1/2", "9/5", "400"))
             self.assertEqual(bad["metrics"]["false_fire_rate"]["exact"], "1")
             if isolated:
                 self.assertEqual((good["verdict"], good["reason_code"]), ("ADOPT", "A1_DET_GAIN"))
+                self.assertEqual((formal["verdict"], formal["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
                 self.assertEqual((bad["verdict"], bad["reason_code"]), ("REJECT", "R3_FALSE_FIRE_OR_NEG_REGRESS"))
             else:
                 self.assertEqual(good["reason_code"], "H0_INTEGRITY_OR_ERROR")

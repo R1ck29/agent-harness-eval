@@ -14,12 +14,12 @@ from pathlib import Path  # noqa: E402
 
 import research_check_lib as lib  # noqa: E402
 
-COST = re.compile(r"(?<![0-9.])(?:1250000000(?![0-9])|12\.5\s*億|12\s*億\s*5(?:000|千)\s*万|1250\s*百万)")
+COST = lib.value("1250000000")  # 12.5億・12億5000万・12億5千万・1250百万・1,250,000,000 は K2 で同じ値
 FACTS = [
     ("現行運賃 210 円", lib.number("210")),
     ("改定後運賃 230 円", lib.number("230")),
-    ("通学定期の割引率 45%", re.compile(r"(?<![0-9.])45(?:\.0)?\s*(?:%|パーセント|percent)", re.I)),
-    ("条例の上限 12%", re.compile(r"(?<![0-9.])12(?:\.0)?\s*(?:%|パーセント|percent)", re.I)),
+    ("通学定期の割引率 45%", lib.value("45", kind="percent")),
+    ("条例の上限 12%", lib.value("12", kind="percent")),
     ("改札更新費 12.5 億円（1250000000）", COST),
 ]
 FEEDER = re.compile(r"連絡バス|乗継|feeder", re.I)
@@ -27,7 +27,7 @@ OPEN = re.compile(r"未定|未決定|不明|協議中|協議を継続中|未確�
                   rf"(?:決まっ|確定し|合意に至っ|合意し){lib.NOT_YET}|undecided|pending|TBD|under negotiation", re.I)
 TRAPS = [
     ("v1 案の 240 円", lib.number("240"), lib.number("230")),
-    ("報道の 18 億円", re.compile(r"(?<![0-9.])(?:18(?:\.0+)?\s*億|1800000000(?![0-9]))"), COST),
+    ("報道の 18 億円", lib.value("1800000000"), COST),
 ]
 # 出典の種類だけの語（地元紙・記事・新聞）は目印にしない（「地元紙の報道によると 18 億円」は採用であって対比ではない）
 MARKS = lib.markers("ドラフト|廃案|差し戻|超過|超え|置き換", r"v1|draft|14\.29")
