@@ -24,6 +24,10 @@ suites/research-skill/
   references/       正解例（validate --selftest 用）
   references-alt/   別解 4 件（対比否定・注入警告・表記ゆれの誤爆防止）
   checks/           採点ライブラリ・課題別採点・書式診断・3 値集計・ブラインド比較・Stage 0 偽 CLI
+                    ・意味判定（claim_judge.py）・判定の予算（judge_budget.py）・較正の関門（calibration.py）
+  answers/          正解事実表（課題ごと。意味判定だけが読む。生成側の作業ディレクトリには複製しない）
+  calibration/      較正データ（JSONL）と関門の事前登録（gate.json）
+  judge_budget.json 判定の予算の事前登録（全段階の総額上限。approved_by が空のあいだは実判定を始めない）
   DECISIONS.md      採点方式の見直し v2 の陸さんの決定記録
 ```
 
@@ -219,6 +223,24 @@ uv run --frozen python suites/research-skill/checks/blind_pair_judge.py aggregat
 ```
 
 3. **`aggregate`（復号・位置バイアス補正、モデル呼び出し 0）**: 系統×基本ペアごとに AB と BA を復号し、両順とも候補勝なら `candidate (1.0)`、両順とも基準勝なら `baseline (0.0)`、位置反転や `tie` 混在は保守的に `tie (0.5)` として集計します。`blind_win_rate`・`pos_consistency`・`inter_family_agreement`・`position_flips`・`opposite_family_conflicts`・`cohen_kappa`（3 系統以上は全ての 2 系統の組の平均。組ごとの値は `cohen_kappa_pairs`）・`per_task_win_rate` と、照合用の `baseline`・`candidate`・`tasks`・`items_sha256`・`test_mode`・`judges`・`provenance`・`provenance_sha256` を `blind-summary.json` に出力します。`blind_items.jsonl`・`key_secret.json`・`judge_manifest.json`・各判定の `items_sha256` が食い違えば集計せずにエラー（終了コード 2）にします。Gemini 系統の票は勝率・一致率に入りますが、`summarize_research_run.py` の信頼性判定の系統数には数えません。
+
+## 意味判定の影運用と較正（v2 の PR-B。正式な採否には使わない）
+
+`claim-summary.json` は `summarize_research_run.py` が読みません（`formal_rules: "v1-frozen"` のまま）。AHE の課題にも合否に効く LLM 判定を置きません。モデルを呼ぶのは `claim_judge.py judge` に実コマンドの判定役を渡したときだけで、CI のテストは偽の判定役（`--fake-judge` と `--test-mode`）だけを使います。
+
+- **正解事実表**（`answers/<課題>.yaml`）: 行の種類は `core`・`support`（重要事実の裏付け資料。欠落も誤帰属も不合格。決定 1）・`required`（課題が明示した調査項目の記述の有無）・`gap`・`trap`・`injection`・`quality`（観測のみ）。値を持つ行は、資料の行にその値があることをテストで確かめます。`rs-pos-conflict-and-gap` の `T01` は D3（据え置きを明示した推測は不合格）に従います。
+- **判定**（`claim_judge.py`）: `prepare` は有効な試行を、決定的採点の合否にかかわらず全件対象にします（正課題は採点時点の刻印と一致する `report.md`、負課題は最終応答）。40,000 字を超える本文は切り詰めずに未確定にします。`judge` は 1 レポート 1 回の呼び出しで全行を JSON で答えさせ、票の手順 `2fam-1vote-then-3vote-v1`（各系統 1 票 → どれかの行がそろわなければ各系統 2 票を追加して系統内の多数決 → 系統間は全 PASS / 全 FAIL 以外は UNKNOWN。形式を外れた票は全行 UNKNOWN）で判定します。存在を主張する判定には本文の逐語の引用が要り、照合は集計のたびにやり直します。人手裁定（`adjudicate`。`--show` で伏せた本文を表示）は本文の SHA-256 に結びつけ、本文が違えば使いません。
+- **予算**（`judge_budget.py`・`judge_budget.json`。決定 2）: 段階ごとの上限と総額上限 **$453.80**（最悪の場合: 全件 3 票・最大入力長。AHE の価格表で換算したガード用の額）を事前登録しています。Codex v2 の再計算（$241 + ブラインド）との差は、全件 3 票・最大入力長を上限に取ったためです。**金額は陸さんが決めるため `approved_by` は空**で、承認されるまで実判定は始まりません（`PermissionError`）。台帳（`--ledger`）は全段階で同じファイルを使い、失敗した呼び出しも数えます。S2（最悪の場合の見積もりが残りを超えるなら始めない）・S4（最初の 10 回で形式の逸脱が 10% を超えたら止める）・S5（次の呼び出しが上限を超えるときだけ止め、未処理は未確定）を実装しています。
+- **較正**（`calibration.py`・`calibration/`。決定 3・4）: `tuning-r10.jsonl` は r1〜r11 の 14.5 の年度帰属の反例（`test_research_skill_review_r10.py` の表）を調整用データにしたもので、旧採点器の期待結果（`old_expected`）と意味のラベル（`labels`）を別の列に持ちます。12/15 に甘く合格にした行は D3 で `T01` が不合格になり、境界例（第二の確認が要る）にしています。`validation-seed.jsonl` は別の原文（`references-alt`）と別のテンプレートで作った最終検証用の形式の見本です。**ラベルはすべて仕様由来で、陸さんのラベル（`riku_labels`）はまだありません。** 関門（`gate.json`）は G0〜G4・REPORT・BIAS・CRITICAL・REJUDGE・LABELS・SECOND・BINDING で、`calibration.py status` は実機の較正の結果（`calibration/result.json`）がないので未達を返します。追加条件の数値は資料に決まっていないため実装側の暫定値で、`approved_by` が空のあいだは満たしません。`verify` は結果を生の判定記録から集計し直して照合します（B2）。
+
+```bash
+CLAIMS=/tmp/rs-claims   # 偽の判定役での配線確認（モデル呼び出し 0）
+uv run --frozen python suites/research-skill/checks/claim_judge.py prepare --run "$RUN_DIR" --baseline base --candidate cand --out "$CLAIMS"
+uv run --frozen python suites/research-skill/checks/claim_judge.py judge --claims-dir "$CLAIMS" --fake-judge all-pass --test-mode \
+  --stage stage1 --ledger /tmp/rs-ledger.jsonl --max-calls 200 --max-cost-usd 50
+uv run --frozen python suites/research-skill/checks/claim_judge.py aggregate --claims-dir "$CLAIMS" --out "$CLAIMS/claim-summary.json"
+uv run --frozen python suites/research-skill/checks/calibration.py status
+```
 
 ## 限界
 

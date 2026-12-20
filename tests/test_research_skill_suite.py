@@ -197,7 +197,8 @@ class TestSuiteShape(unittest.TestCase):
             if f.is_file():
                 self.assertNotEqual(f.name, "SKILL.md", f)
                 if f.suffix in (".yaml", ".yml"):
-                    self.assertTrue(f.parent.name == "tasks" or f.name == "rules.yaml", f)
+                    # 正解事実表（answers/。PR-B の事後の意味判定が読む。AHE のプロファイルではない）
+                    self.assertTrue(f.parent.name in ("tasks", "answers") or f.name == "rules.yaml", f)
 
 
 class TestLibrary(unittest.TestCase):

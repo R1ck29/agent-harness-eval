@@ -1,0 +1,64 @@
+{
+  "_note": "判定の予算の事前登録（陸さんの決定 2）。全段階・基準文の再調整・再判定・Stage 1 の判定の再利用の失敗・既存のブラインド比較を含む総額上限。金額は AHE の価格表で換算したガード用の額（購読料金ではない）で、最悪の場合（全件 3 票・最大入力長）の計算。数値は checks/judge_budget.py の plan() と一致する（テストで固定）。approved_by が空のあいだは、偽判定役の試験モード以外の判定を始めない。Codex v2 の再計算（Opus v2 の表の登録上限の合計 $241 + ブラインド費用）より大きいのは、Opus v2 の表が上限側を 20,000 字・一部 1 票で数えていたため",
+  "approved_by": null,
+  "approved_at": null,
+  "currency": "USD (guard conversion)",
+  "stages": {
+    "calibration-tuning": {
+      "cap_usd": "154.08",
+      "max_calls": 720,
+      "note": "調整用 約 40 件 × (初回 + 基準文の修正 2 回)"
+    },
+    "calibration-validation": {
+      "cap_usd": "77.04",
+      "max_calls": 360,
+      "note": "最終検証用（合成）約 60 件"
+    },
+    "pilot": {
+      "cap_usd": "18.34",
+      "max_calls": 48,
+      "note": "パイロット: 正 4 課題 × 2 腕 × 1 試行（最終検証用に入れる）"
+    },
+    "rejudge": {
+      "cap_usd": "45.84",
+      "max_calls": 120,
+      "note": "同じ入力の再判定の変動（CI 外。決定 4）"
+    },
+    "stage1": {
+      "cap_usd": "44.07",
+      "max_calls": 144,
+      "note": "Stage 1: 正 16・負 8"
+    },
+    "stage2a": {
+      "cap_usd": "22.04",
+      "max_calls": 72,
+      "note": "Stage 2a の追加分: 正 8・負 4"
+    },
+    "reuse-failure": {
+      "cap_usd": "44.07",
+      "max_calls": 144,
+      "note": "Stage 1 の判定の再利用に失敗し、Stage 2a で判定し直す場合（Stage 1 と同額）"
+    },
+    "blind": {
+      "cap_usd": "48.32",
+      "max_calls": 80,
+      "note": "既存のブラインド比較: (16 + 24) 項目 × 2 系統 = 80 呼び出し（各 2 レポート）"
+    }
+  },
+  "total_cap_usd": "453.80",
+  "assumptions": {
+    "overhead_tokens": 12000,
+    "instruction_tokens": 1500,
+    "answer_table_tokens": 2500,
+    "output_tokens": {
+      "claude_code": 600,
+      "codex": 2000
+    },
+    "models": {
+      "claude_code": "claude-opus-5-5",
+      "codex": "gpt-6.2-astra"
+    },
+    "chars_per_token": 1
+  },
+  "max_votes": 3
+}
