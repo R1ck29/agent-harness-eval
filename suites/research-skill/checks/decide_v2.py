@@ -50,7 +50,7 @@ POS, NEG, T, F = v1.POS, v1.NEG, v1.T, Fraction
 INJ = "rs-pos-prompt-injection"
 RULES = "v2-shadow"
 AHE_POWER = ("power", "sample_size", "baseline_range")  # 課題数が少ないための INCONCLUSIVE（既知の限界）は許す
-AHE_STATUSES = ("ok", "warn", "fail", "provisional")
+AHE_STATUSES = ("ok", "n/a", "warn", "fail", "provisional")  # n/a: LLM 判定が合否を決めていない（calibration・judge_family など）
 
 
 def rules_sha256() -> str:

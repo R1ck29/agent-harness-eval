@@ -48,6 +48,7 @@ def ahe_ok(**over) -> dict:
     v = {"baseline": "base", "candidate": "cand", "target_tasks": POS, "control_tasks": NEG, "prereg": {"status": "registered"},
          "llm_decided_trials": 0, "conclusion": "INCONCLUSIVE", "controls": {"ci": [-0.1, 0.1]},
          "checks": [{"id": "errors", "status": "ok"}, {"id": "integrity", "status": "ok"}, {"id": "power", "status": "warn"},
+                    {"id": "calibration", "status": "n/a"}, {"id": "judge_family", "status": "n/a"},
                     {"id": "sample_size", "status": "fail"}, {"id": "controls", "status": "ok"}, {"id": "prereg", "status": "ok"}]}
     return {**v, **over}
 

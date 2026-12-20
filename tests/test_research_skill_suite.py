@@ -790,15 +790,36 @@ class TestSyntheticRun(unittest.TestCase):
             self.assertEqual((m["fire_rate"]["exact"], m["false_fire_rate"]["exact"], m["d_cmp_pos"]["exact"],
                               m["pos_cost_ratio"]["exact"], m["d_ctx"]["exact"]), ("1", "0", "1/2", "9/5", "400"))
             self.assertEqual(bad["metrics"]["false_fire_rate"]["exact"], "1")
+            v2 = self._stage0_v2(tmp, run_dir, records, blind)
             if isolated:
                 self.assertEqual((good["verdict"], good["reason_code"]), ("ADOPT", "A1_DET_GAIN"))
                 self.assertEqual((formal["verdict"], formal["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
                 self.assertEqual((bad["verdict"], bad["reason_code"]), ("REJECT", "R3_FALSE_FIRE_OR_NEG_REGRESS"))
+                self.assertEqual(v2["ahe"]["problems"], [])  # 本物の verdict.json（n/a を含む）と整合する
+                self.assertEqual((v2["verdict"], v2["reason_code"]), ("ADOPT", "A1_DET_GAIN"))
             else:
                 self.assertEqual(good["reason_code"], "H0_INTEGRITY_OR_ERROR")
                 self.assertEqual(bad["reason_code"], "H0_INTEGRITY_OR_ERROR")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def _stage0_v2(self, tmp: Path, run_dir: Path, records: list[dict], blind: dict) -> dict:
+        """PR-C の影運用: AHE の verdict.json → claim_judge（偽の判定役）→ decide_v2（試験モード）。モデル呼び出し 0。"""
+        from decimal import Decimal
+        cj, budget, v2 = load_check("claim_judge"), load_check("judge_budget"), load_check("decide_v2")
+        r = subprocess.run([sys.executable, "-m", "harness_eval", "verdict", str(run_dir), "--baseline", "fake-none",
+                            "--candidate", "fake-skill-good", "--json"], cwd=ROOT, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        self.assertIn(r.returncode, (0, 3, 4), r.stdout[-2000:] + r.stderr[-2000:])
+        ahe = json.loads((run_dir / "verdict.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(c["status"] == "n/a" for c in ahe["checks"]))
+        cj.prepare(run_dir, "fake-none", "fake-skill-good", tmp / "claims")
+        test_budget = {"stages": {"stage1": {"cap_usd": "1000", "max_calls": 1000}}, "total_cap_usd": "1000", "approved_by": None}
+        led = budget.Ledger(tmp / "ledger.jsonl", test_budget, "stage1", 1000, Decimal("1000"), test_mode=True)
+        cj.judge(tmp / "claims", {f"fake-{i}": cj.fake_judge("all-pass", str(i)) for i in (1, 2)}, led)
+        claims = cj.aggregate(tmp / "claims")
+        self.assertEqual({t["state"] for t in claims["trials"].values()}, {"judged"})
+        return v2.decide(records, "fake-none", "fake-skill-good", blind, claims, ahe, None, test_mode=True)
 
 
 if __name__ == "__main__":
