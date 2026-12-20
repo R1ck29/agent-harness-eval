@@ -310,9 +310,36 @@ class BudgetStop(Exception):
     pass
 
 
+def reusable_votes(prev_dir: Path, identities: dict[str, Any], test_mode: bool, answers_dir: Path = ANSWERS) -> dict[str, Any]:
+    """前の判定（Stage 1 など）の票のうち、そのまま使えるもの（「課題|本文の SHA-256」→ 系統ごとの票・追加の票の有無）。
+    条件: 同じプロンプト・票の手順・判定役の識別子・試験モードで、課題の正解事実表が今と同じ、票が手順どおりそろっている。"""
+    manifest = json.loads((prev_dir / "manifest.json").read_text(encoding="utf-8"))
+    jm = json.loads((prev_dir / "judge_manifest.json").read_text(encoding="utf-8"))
+    key = json.loads((prev_dir / "key_secret.json").read_text(encoding="utf-8"))
+    sha = _sha((prev_dir / "items.jsonl").read_bytes())
+    if (manifest.get("prompt_sha256") != prompt_template_sha256() or manifest.get("protocol") != PROTOCOL
+            or jm.get("protocol") != PROTOCOL or jm.get("judges") != identities or jm.get("test_mode") != test_mode
+            or manifest.get("items_sha256") != sha):
+        return {}
+    votes = {f: _votes(prev_dir, f, sha) for f in identities}
+    round2 = set(jm.get("round2_items") or [])
+    out = {}
+    for iid, k in key["items"].items():
+        task = k["task"]
+        if manifest["answers_sha256"].get(task) != _sha(answers_path(task, answers_dir).read_bytes()):
+            continue
+        need = {1, 2, 3} if iid in round2 else {1}
+        if all(set(votes[f].get(iid, {})) == need for f in identities):
+            out[f"{task}|{k['text_sha256']}"] = {"task": task, "round2": iid in round2, "from": sha,
+                                     "votes": {f: votes[f][iid] for f in identities}}
+    return out
+
+
 def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge_budget.Ledger,
-          models: dict[str, str] | None = None, answers_dir: Path = ANSWERS) -> dict[str, Any]:
-    """事前登録の票の手順で全項目を判定する。上限で止まったら complete: false（集計は未確定として扱う）。"""
+          models: dict[str, str] | None = None, answers_dir: Path = ANSWERS, reuse: list[Path] | None = None) -> dict[str, Any]:
+    """事前登録の票の手順で全項目を判定する。上限で止まったら complete: false（集計は未確定として扱う）。
+    reuse: 前の判定のフォルダ。同じ本文・正解事実表・プロンプト・手順・判定役の票を写し、呼び出さない（Stage 2a で
+    Stage 1 の判定を使う。再利用できなかった項目は判定し直し、その費用は reuse-failure などの段階で数える）。"""
     judges = dict(zip(bpj.family_names(list(judges)), judges.values(), strict=True))
     key = json.loads((claims_dir / "key_secret.json").read_text(encoding="utf-8"))
     items = _items(claims_dir)
@@ -321,14 +348,33 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     (claims_dir / "judge_manifest.json").unlink(missing_ok=True)
     for f in judges:
         (claims_dir / f"judgments-{f}.jsonl").write_text("", encoding="utf-8")
+    identities = {f: getattr(j, "identity", None) for f, j in judges.items()}
+    test_mode = any(getattr(j, "fake", True) for j in judges.values())
+    prior: dict[str, Any] = {}
+    for d in reuse or []:
+        prior.update(reusable_votes(d, identities, test_mode, answers_dir))
+    reused, round2 = [], []
+    for it in items:
+        hit = prior.get(f"{it['task']}|{key['items'][it['id']]['text_sha256']}")
+        if hit is None:
+            continue
+        for f in judges:
+            with (claims_dir / f"judgments-{f}.jsonl").open("a", encoding="utf-8") as fh:
+                for vote, parsed in sorted(hit["votes"][f].items()):
+                    fh.write(json.dumps({"id": it["id"], "vote": vote, "parsed": parsed, "reused_from": hit["from"],
+                                         "items_sha256": sha}, ensure_ascii=False) + "\n")
+        reused.append(it["id"])
+        if hit["round2"]:
+            round2.append(it)
+    items_to_judge = [it for it in items if it["id"] not in set(reused)]
     fam_kind = {f: _family_kind(f, models) for f in judges}
 
     def est(item: dict[str, Any], f: str) -> Decimal:
         return judge_budget.call_usd(fam_kind[f], len(item["text"]) if item["focus"] == "report" else
                                      max(len(item["text"]), judge_budget.NEG_MAX_CHARS), (models or {}).get(f))
 
-    worst = sum((est(it, f) for it in items for f in judges), Decimal(0)) * judge_budget.MAX_VOTES
-    stop = ledger.preflight(worst, len(items) * len(judges) * judge_budget.MAX_VOTES)
+    worst = sum((est(it, f) for it in items_to_judge for f in judges), Decimal(0)) * judge_budget.MAX_VOTES
+    stop = ledger.preflight(worst, len(items_to_judge) * len(judges) * judge_budget.MAX_VOTES)
     calls = bad = 0
 
     def call(it: dict[str, Any], f: str, vote: int) -> dict[str, str]:
@@ -350,15 +396,15 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
             raise BudgetStop(f"S4: 最初の {S4_WINDOW} 回で形式の逸脱・失敗が {bad} 回（設定の不具合とみなして止める）")
         return vote_labels(parsed, a["rows"], it["text"])
 
-    round2 = []
+    new_round2: list[dict[str, Any]] = []
     try:
         if stop:
             raise BudgetStop("S2: " + stop)
-        for it in items:
+        for it in items_to_judge:
             r1 = {f: call(it, f, 1) for f in judges}
             if needs_round2(r1):
-                round2.append(it)
-        for it in round2:
+                new_round2.append(it)
+        for it in new_round2:
             for f in judges:
                 for vote in (2, 3):
                     call(it, f, vote)
@@ -366,8 +412,8 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
         stop = str(e)
     else:
         stop = None
-    test_mode = any(getattr(j, "fake", True) for j in judges.values())
-    manifest = {"items_sha256": sha, "families": sorted(judges), "judges": {f: getattr(j, "identity", None) for f, j in judges.items()},
+    round2 += new_round2  # 途中で止まった場合も、追加の票に回した項目は 3 票を期待する（欠けた票は UNKNOWN）
+    manifest = {"items_sha256": sha, "families": sorted(judges), "judges": identities, "reused_items": sorted(reused),
                 "models": models or {}, "test_mode": test_mode, "protocol": PROTOCOL, "complete": stop is None,
                 "stop_reason": stop, "calls": calls, "round2_items": sorted(it["id"] for it in round2),
                 "ledger_session": ledger.session, "stage": ledger.stage}
@@ -537,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     j.add_argument("--max-calls", type=int, required=True)
     j.add_argument("--max-cost-usd", type=Decimal, required=True)
     j.add_argument("--timeout-s", type=int, default=600)
+    j.add_argument("--reuse", action="append", default=[], help="前の判定のフォルダ（同じ本文・設定の票を写す）")
     g = sub.add_parser("aggregate")
     g.add_argument("--claims-dir", required=True)
     g.add_argument("--out", required=True)
@@ -567,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
             models = dict(x.split("=", 1) for x in a.model)
             ledger = judge_budget.Ledger(Path(a.ledger), judge_budget.load_budget(), a.stage, a.max_calls, a.max_cost_usd,
                                          test_mode=a.test_mode)
-            res = judge(Path(a.claims_dir), judges, ledger, models)
+            res = judge(Path(a.claims_dir), judges, ledger, models, reuse=[Path(x) for x in a.reuse])
         elif a.cmd == "aggregate":
             res = aggregate(Path(a.claims_dir))
             Path(a.out).write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

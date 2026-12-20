@@ -359,7 +359,7 @@ def gate_status(result_path: Path = RESULT, gate_path: Path = GATE) -> dict[str,
         return {"passed": False, "reason": "result.json が今の gate.json に対する評価ではありません"}
     if not res.get("passed"):
         return {"passed": False, "reason": "関門の条件を満たしていません: " + ", ".join(c["id"] for c in res["criteria"] if not c["met"])}
-    return {"passed": True, "reason": ""}
+    return {"passed": True, "reason": "", "binding": res.get("binding")}
 
 
 def main(argv: list[str] | None = None) -> int:
