@@ -218,7 +218,8 @@ class TestP2FamilyCase(unittest.TestCase):
         self.assertFalse((self.tmp / "judge_manifest.json").exists())
 
     def test_names_are_normalized_and_distinct_families_still_work(self) -> None:
-        counts = BLIND.judge(self.tmp, {"Codex": lambda it: "WINNER: A", "claude": lambda it: "WINNER: B"})
+        fake = BLIND.judge_budget.register_fake  # 台帳なしで呼べるのは登録した偽判定役だけ（COD-6 P1）
+        counts = BLIND.judge(self.tmp, {"Codex": fake(lambda it: "WINNER: A"), "claude": fake(lambda it: "WINNER: B")})
         self.assertEqual(sorted(counts), ["claude", "codex"])
         manifest = json.loads((self.tmp / "judge_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["families"], ["claude", "codex"])
@@ -238,9 +239,14 @@ class TestP2FamilyCase(unittest.TestCase):
                  "test_mode": False, "judges": {"codex": "id-1", "claude": "id-2"}, "provenance": {"trials": {}}}
         m = {"arms": {"baseline": "b", "candidate": "c"}, "trials": {t: {"b": 1, "c": 1} for t in SUMMARY.POS},
              "_provenance": {}}
-        self.assertFalse(SUMMARY.blind_view(dict(blind, families=["Codex", "codex"]), m)["reliable"])
-        self.assertFalse(SUMMARY.blind_view(dict(blind, families=["codex", "Gemini", "gemini-2"]), m)["reliable"])
-        self.assertTrue(SUMMARY.blind_view(dict(blind, families=["Codex", "claude"]), m)["reliable"])
+        reg = {"approved_by": "test", "judges": [base.registry_entry("codex", "openai", "id-1"),
+                                                 base.registry_entry("claude", "anthropic", "id-2")]}
+
+        def view(**over: object) -> dict:  # 生の判定から集計し直した結果として扱う（COD-6 P3）・登録済みの判定役（P5）
+            return SUMMARY.blind_view(SUMMARY.RecomputedBlind(dict(blind, **over)), m, registry=reg)
+        self.assertFalse(view(families=["Codex", "codex"])["reliable"])
+        self.assertFalse(view(families=["codex", "Gemini", "gemini-2"])["reliable"])
+        self.assertTrue(view(families=["Codex", "claude"])["reliable"])
 
 
 # ---------------------------------------------------------------- P3: 算術式の中のコマンド置換（r9 から再発）

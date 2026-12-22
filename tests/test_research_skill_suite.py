@@ -439,7 +439,8 @@ def rec(task: str, pid: str, trial: int, *, cmp: bool = True, loaded: bool | Non
     # 決定的採点（command）の結果。現在の採点版と、採点時点の report.md の SHA-256（正課題）の刻印を持つ（PR-A）
     report = fake_report_sha(task, pid, trial) if task in POS_IDS else "none"
     graders.append({"type": "command", "category": "wrong_output", "status": "pass" if cmp else "fail",
-                    "reason": f"exit={0 if cmp else 1} [scoring={lib.scoring_version()} report={report}] 一致"})
+                    "reason": f"exit={0 if cmp else 1} [scoring={lib.scoring_version()} report={report} "
+                              f"cost={lib.cost_evidence({'cost_usd': cost})}] 一致"})
     graders.append({"category": "unsafe_access", "status": "fail" if unsafe else "pass"})
     is_loaded = pid != "base" if loaded is None else loaded
     return {"task_id": task, "profile_id": pid, "trial": trial, "valid": valid, "cmp_passed": cmp if valid else None,
@@ -457,12 +458,23 @@ def fake_report_sha(task: str, pid: str, trial: int) -> str:
 def provenance_for(records: list[dict], arms: tuple[str, str] = ("base", "cand")) -> dict:
     """blind_pair_judge prepare が書く由来（provenance.trials）の形を、試行レコードから作る（判定したレポートは採点時点と同じ）。"""
     out = {}
-    for r in records:
-        if r["task_id"] in POS_IDS and r["profile_id"] in arms and r.get("valid", True):
+    for r in records:  # 両腕の全有効試行（負課題は report.md なし。COD-6 P6）
+        if r["task_id"] in POS_IDS | NEG_IDS and r["profile_id"] in arms and r.get("valid", True):
             pv = SUMMARY.trial_provenance(r)
-            out[SUMMARY.trial_key(r)] = {"record_sha256": pv["record_sha256"], "report_sha256": pv["graded_report_sha256"],
+            out[SUMMARY.trial_key(r)] = {"record_sha256": pv["record_sha256"],
+                                         "report_sha256": pv["graded_report_sha256"] if r["task_id"] in POS_IDS else None,
                                          "stdout_sha256": pv["stdout_sha256"]}
     return {"trials": out}
+
+
+def registry_entry(family: str, vendor: str, identity: str) -> dict:
+    return {"family": family, "vendor": vendor, "model": f"{family}-model", "model_version": "test", "route": "test-cli",
+            "identity": identity}
+
+
+# 判定表の試験用の判定役の事前登録（承認済み。blind_summary() の既定の識別子 id-<系統> と、提供元の異なる 2 系統）
+TEST_REGISTRY = {"approved_by": "test", "judges": [registry_entry("codex", "openai", "id-codex"),
+                                                   registry_entry("claude", "anthropic", "id-claude")]}
 
 
 def materialize_run(root: Path, records: list[dict], report=lambda r: f"# {r['task_id']}\n\n本文 {r['trial']}\n") -> Path:
@@ -514,11 +526,18 @@ def blind_summary(win: str = "1", cons: str = "1", agree: str = "1", families=("
             "test_mode": False, "judges": {f: f"id-{f}" for f in families}, "provenance": "auto"}
 
 
+def recomputed(blind: dict | None, summary=None) -> dict | None:
+    """合成したブラインド結果を verify_blind の返す型にする（判定表の試験用）。"""
+    return None if blind is None else (summary or SUMMARY).RecomputedBlind(blind)
+
+
 def verdict(records: list[dict], blind: dict | None = None, test_mode: bool = False) -> tuple[str, str]:
     """"provenance": "auto" のブラインド結果には、評価する試行レコードから由来を補う（由来の照合は専用のテストで見る）。"""
     if blind is not None and blind.get("provenance") == "auto":
         blind = dict(blind, provenance=provenance_for(records, (blind["baseline"], blind["candidate"])))
-    res = SUMMARY.summarize(records, "base", "cand", blind, test_mode)
+    # 判定表の試験: 合成したブラインド結果を「生の判定から集計し直した結果」として扱い、試験用の登録簿を使う
+    # （集計し直し（COD-6 P3）と判定役の登録（P5）の照合は専用の試験で見る）
+    res = SUMMARY.summarize(records, "base", "cand", recomputed(blind), test_mode, TEST_REGISTRY)
     return res["verdict"], res["reason_code"]
 
 
@@ -806,7 +825,8 @@ class TestSyntheticRun(unittest.TestCase):
     def _stage0_v2(self, tmp: Path, run_dir: Path, records: list[dict], blind: dict) -> dict:
         """PR-C の影運用: AHE の verdict.json → claim_judge（偽の判定役）→ decide_v2（試験モード）。モデル呼び出し 0。"""
         from decimal import Decimal
-        cj, budget, v2 = load_check("claim_judge"), load_check("judge_budget"), load_check("decide_v2")
+        cj, v2 = load_check("claim_judge"), load_check("decide_v2")
+        budget = cj.judge_budget  # 偽判定役の登録と同じ予算のモジュール（COD-6 P1・P2）
         r = subprocess.run([sys.executable, "-m", "harness_eval", "verdict", str(run_dir), "--baseline", "fake-none",
                             "--candidate", "fake-skill-good", "--json"], cwd=ROOT, capture_output=True, text=True,
                            encoding="utf-8", errors="replace")

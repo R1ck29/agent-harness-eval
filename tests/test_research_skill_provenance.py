@@ -13,10 +13,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,8 +44,9 @@ class Run:
         BLIND.judge(d, {f"f{i}": BLIND.fake_judge("prefer-candidate", key) for i in (1, 2)})
         return BLIND.aggregate(d)
 
-    def verdict(self, blind: dict | None, records: list[dict] | None = None, test_mode: bool = True) -> tuple[str, str]:
-        res = SUMMARY.summarize(records if records is not None else self.records, "base", "cand", blind, test_mode)
+    def verdict(self, blind: dict | None, records: list[dict] | None = None, test_mode: bool = True,
+                registry: dict | None = None) -> tuple[str, str]:
+        res = SUMMARY.summarize(records if records is not None else self.records, "base", "cand", blind, test_mode, registry)
         return res["verdict"], res["reason_code"]
 
     def close(self) -> None:
@@ -58,7 +61,7 @@ class TestProvenanceRejections(unittest.TestCase):
     def test_baseline_the_bound_blind_is_accepted_in_test_mode(self) -> None:
         agg = self.r.blind()
         self.assertEqual(agg["provenance"]["run_ids"], ["run-1"])
-        self.assertEqual(len(agg["provenance"]["trials"]), 24)
+        self.assertEqual(len(agg["provenance"]["trials"]), 36)  # 正 24 + 負 12（両腕の全有効試行。COD-6 P6）
         self.assertEqual(self.r.verdict(agg), ("ADOPT", "A2_BLIND_WIN_NONINF"))
         self.assertEqual(SUMMARY.provenance_problems(agg, SUMMARY.metrics(self.r.records, "base", "cand")), [])
 
@@ -105,12 +108,17 @@ class TestProvenanceRejections(unittest.TestCase):
         agg = self.r.blind()
         changed = [dict(r) for r in self.r.records]
         target = next(r for r in changed if r["task_id"] in base.POS_IDS and r["profile_id"] == "cand")
-        target["cost_usd"] = 0.01  # 採点後・prepare 後に試行レコードを書き換える
+        target["duration_ms"] = 1  # 採点後・prepare 後に試行レコードを書き換える（費用以外）
         self.assertEqual(self.r.verdict(agg, changed), ("HOLD", "H3_BLIND_UNRELIABLE"))
+        target["cost_usd"] = 0.01  # 費用の書き換えは採点の時点の刻印（cost=）と食い違う（COD-6 P6）
+        self.assertEqual(self.r.verdict(agg, changed), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
         # 費用ログ（stdout.jsonl）を prepare の後に足す・書き換える
         log = Path(target["trial_dir"]) / "stdout.jsonl"
         log.write_text(json.dumps({"type": "result", "total_cost_usd": 0.01}) + "\n", encoding="utf-8")
-        self.assertEqual(self.r.verdict(agg), ("HOLD", "H3_BLIND_UNRELIABLE"))
+        self.assertEqual(self.r.verdict(agg), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
+        original = next(r for r in self.r.records if r["trial_dir"] == target["trial_dir"])["cost_usd"]
+        log.write_text(json.dumps({"type": "result", "total_cost_usd": original}) + "\n", encoding="utf-8")
+        self.assertEqual(self.r.verdict(agg), ("HOLD", "H3_BLIND_UNRELIABLE"))  # 費用が同じでも費用ログの差し替え
         log.unlink()
         self.assertEqual(self.r.verdict(agg), ("ADOPT", "A2_BLIND_WIN_NONINF"))
         # 保存済みの集計だけの書き換え（生の判定から集計し直すと一致しない）
@@ -159,14 +167,22 @@ class TestProvenanceRejections(unittest.TestCase):
         # 偽判定役でなくても、識別子が同じ 2 系統（同じ実行ファイル・モデル）は 2 系統と数えない
         real = dict(agg, test_mode=False, judges={"f1": "same", "f2": "same"})
         self.assertEqual(self.r.verdict(real, test_mode=False), ("HOLD", "H3_BLIND_UNRELIABLE"))
+        # 識別子が違うだけの自己申告の 2 系統は、事前登録がなければ数えない（COD-6 P5）。保存済みの集計だけでも使わない（P3）
         real = dict(agg, test_mode=False, judges={"f1": "id-a", "f2": "id-b"})
-        self.assertEqual(self.r.verdict(real, test_mode=False), ("ADOPT", "A2_BLIND_WIN_NONINF"))
+        self.assertEqual(self.r.verdict(real, test_mode=False), ("HOLD", "H3_BLIND_UNRELIABLE"))
+        reg = {"approved_by": "test", "judges": [base.registry_entry("f1", "openai", "id-a"),
+                                                 base.registry_entry("f2", "anthropic", "id-b")]}
+        self.assertEqual(self.r.verdict(real, test_mode=False, registry=reg), ("HOLD", "H3_BLIND_UNRELIABLE"))
+        self.assertEqual(self.r.verdict(SUMMARY.RecomputedBlind(real), test_mode=False, registry=reg),
+                         ("ADOPT", "A2_BLIND_WIN_NONINF"))
 
     def test_command_judges_record_identity_and_are_not_test_mode(self) -> None:
         d = self.r.tmp / "blind-cmd"
         BLIND.prepare(self.r.run, "base", "cand", d)
         echo = f'"{sys.executable}" -c "import sys; sys.stdin.read(); print(\'WINNER: TIE\')"'
-        BLIND.judge(d, {"alpha": BLIND.command_judge(echo), "beta": BLIND.command_judge(echo + " ")})
+        budget = {**BLIND.judge_budget.load_budget(), "approved_by": "test"}  # 実判定役は承認済みの台帳が要る（COD-6 P1）
+        led = BLIND.judge_budget.Ledger(self.r.tmp / "ledger.jsonl", budget, "blind", 80, Decimal("100"))
+        BLIND.judge(d, {"alpha": BLIND.command_judge(echo), "beta": BLIND.command_judge(echo + " ")}, led)
         agg = BLIND.aggregate(d)
         self.assertFalse(agg["test_mode"])
         self.assertEqual(set(agg["judges"]), {"alpha", "beta"})
@@ -188,8 +204,16 @@ class TestStampFormat(unittest.TestCase):
             r = subprocess.run([sys.executable, str(base.CHECKS / "check_primary_vs_stale.py"), str(w.fixture)], cwd=w.path,
                                capture_output=True, text=True, encoding="utf-8")
             sha = hashlib.sha256((w.path / "report.md").read_bytes()).hexdigest()
-            self.assertEqual(r.stdout.strip(), f"[scoring={lib.scoring_version()} report={sha}] 一致")
+            self.assertEqual(r.stdout.strip(), f"[scoring={lib.scoring_version()} report={sha} cost=norecord] 一致")
             self.assertLessEqual(len(r.stdout.strip()), 200)  # AHE は最後の 1 行を 200 字まで残す
+            # 採点の時点の試行レコード（TRIAL_RECORD）の費用を刻む（COD-6 P6）
+            rec_path = w.path.parent / "record.json"
+            rec_path.write_text(json.dumps({"cost_usd": 0.18}), encoding="utf-8")
+            r = subprocess.run([sys.executable, str(base.CHECKS / "check_primary_vs_stale.py"), str(w.fixture)], cwd=w.path,
+                               capture_output=True, text=True, encoding="utf-8", env={**os.environ, "TRIAL_RECORD": str(rec_path)})
+            self.assertEqual(r.stdout.strip(), f"[scoring={lib.scoring_version()} report={sha} cost=0.18] 一致")
+            self.assertEqual(lib.parse_cost_stamp(r.stdout), "0.18")
+            self.assertLessEqual(len(r.stdout.strip()), 200)
 
 
 if __name__ == "__main__":

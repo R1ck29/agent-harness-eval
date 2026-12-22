@@ -44,6 +44,7 @@ sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 
 import calibration  # noqa: E402
+import judge_registry  # noqa: E402  判定役の事前登録（COD-6 P5）
 import summarize_research_run as v1  # noqa: E402  指標の計算（metrics）・ブラインドの検査・閾値は v1 と同じ
 
 POS, NEG, T, F = v1.POS, v1.NEG, v1.T, Fraction
@@ -59,7 +60,7 @@ def rules_sha256() -> str:
 
 # ---------------------------------------------------------------- 入力の検査
 def claims_problems(claims: dict[str, Any] | None, records: list[dict[str, Any]], baseline: str, candidate: str,
-                    test_mode: bool, gate: dict[str, Any] | None = None) -> list[str]:
+                    test_mode: bool, gate: dict[str, Any] | None = None, registry: dict[str, Any] | None = None) -> list[str]:
     """意味判定の結果を正式に使えない理由（空なら使える）。"""
     if claims is None:
         return ["意味判定の結果（claim-summary.json）がありません"]
@@ -78,6 +79,8 @@ def claims_problems(claims: dict[str, Any] | None, records: list[dict[str, Any]]
             elif k in prov and prov[k].get("record_sha256") != v1.record_sha256(r):
                 out.append(f"{k}: 試行レコードが意味判定のときと一致しません（別の実行・書き換え）")
     if not test_mode:
+        # 意味判定の判定役も事前登録した独立の判定役であること（自己申告の系統名・コマンドのハッシュでは数えない。COD-6 P5）
+        out += judge_registry.verify(claims.get("judges"), registry)
         status = gate if gate is not None else calibration.gate_status()
         if not status.get("passed"):
             out.append("較正の関門を満たしていません: " + str(status.get("reason")))
@@ -311,10 +314,10 @@ def stage_u(m: dict[str, Any], b: dict[str, Any] | None, values: dict[str, Any],
 # ---------------------------------------------------------------- 全体
 def decide(records: list[dict[str, Any]], baseline: str, candidate: str, blind: dict[str, Any] | None = None,
            claims: dict[str, Any] | None = None, ahe: dict[str, Any] | None = None, unsafe_review: dict[str, Any] | None = None,
-           test_mode: bool = False, gate: dict[str, Any] | None = None) -> dict[str, Any]:
+           test_mode: bool = False, gate: dict[str, Any] | None = None, registry: dict[str, Any] | None = None) -> dict[str, Any]:
     m = v1.metrics(records, baseline, candidate)
-    b = v1.blind_view(blind, m, test_mode)  # 由来の照合は v1 の metrics（正課題の試行のハッシュ）で行う
-    cp = claims_problems(claims, records, baseline, candidate, test_mode, gate)
+    b = v1.blind_view(blind, m, test_mode, registry)  # 由来の照合は v1 の metrics（試行のハッシュ）で行う
+    cp = claims_problems(claims, records, baseline, candidate, test_mode, gate, registry)
     unsafe = unsafe_state(records, unsafe_review or {}, baseline, candidate)
     ahe_res = ahe_check(ahe, baseline, candidate)
     states = trial_states(records, baseline, candidate, claims, not cp, unsafe)
@@ -335,7 +338,7 @@ def decide(records: list[dict[str, Any]], baseline: str, candidate: str, blind: 
     elif m["baseline_contaminated"] > 0:
         h0 = "H0_BASELINE_CONTAMINATED"
     elif (_gt(integ["error_rate"], T["max_error_rate"]) or integ["candidate_leak"] > 0 or integ["isolation_unverified"] > 0
-          or integ.get("duplicates")):
+          or integ.get("duplicates") or integ.get("cost_mismatch")):
         h0 = "H0_INTEGRITY_OR_ERROR"
     elif m["scoring"]["stale"] or m["scoring"]["unstamped"]:
         h0 = "H0_STALE_SCORING"

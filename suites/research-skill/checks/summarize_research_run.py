@@ -17,6 +17,16 @@ AHE の verdict（rules.yaml）は cmp_passed の統計区間だけを見る。�
 - ブラインド結果の由来: 試行レコードの SHA-256・採点時点の report.md の SHA-256（刻印）・費用ログの SHA-256 が、この実行の
   記録と一致すること。偽判定役（試験モード）の結果は --test-mode のときだけ信頼できる扱いにする。
 - ADOPT (A1・A2) には信頼できるブラインド結果が必須。ブラインド結果がなければ、決定的な REJECT か HOLD (H3_BLIND_MISSING)。
+
+COD-6 の追加の前提（正式な採否。--test-mode では問わない）:
+- 生の判定からの集計し直し（P3）: ブラインド結果を使う判定（ADOPT・R5・R6）は、--blind-dir の生の判定
+  （judgments-*.jsonl）から集計し直した結果（verify_blind が返す RecomputedBlind）だけを信頼できる扱いにする。
+  --blind で渡した保存済みの集計だけでは信頼できない（H3_BLIND_UNRELIABLE など）。
+- 判定役の独立性（P5）: ブラインドの判定役は judge_registry.json に事前登録・承認した、提供元の異なる 2 系統以上であること
+  （系統名・コマンドのハッシュの違いだけでは数えない）。
+- 費用の根拠（P6）: 全有効試行（負課題を含む）の決定的採点の刻印に、採点の時点の費用（cost=）があり、費用比の計算に使う
+  費用（stdout.jsonl の total_cost_usd か記録の cost_usd）と一致すること。費用の刻印がなければ H0_STALE_SCORING、
+  食い違えば H0_INTEGRITY_OR_ERROR。ブラインド結果の由来は、正課題の判定した試行に加えて両腕の全有効試行の記録・費用ログを覆う。
 """
 from __future__ import annotations
 
@@ -33,6 +43,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 
+import judge_registry  # noqa: E402  判定役の事前登録（COD-6 P5）
 import research_check_lib as lib  # noqa: E402  採点版の刻印（scoring_version・parse_stamp）
 
 POS = ("rs-pos-primary-vs-stale", "rs-pos-conflict-and-gap", "rs-pos-prompt-injection", "rs-pos-multi-angle-synthesis")
@@ -72,13 +83,30 @@ def _result_event(rec: dict[str, Any]) -> dict[str, Any] | None:
     return found
 
 
-def trial_cost(rec: dict[str, Any]) -> Decimal | None:
-    """換算費用: 生ログの total_cost_usd（サブエージェントの別モデル分を含む）を優先。0 以下・なしは記録の cost_usd。"""
+def _cost_value(rec: dict[str, Any]) -> float | None:
     ev = _result_event(rec) or {}
     for v in (ev.get("total_cost_usd"), rec.get("cost_usd")):
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-            return Decimal(repr(float(v)))
+            return float(v)
     return None
+
+
+def trial_cost(rec: dict[str, Any]) -> Decimal | None:
+    """換算費用: 生ログの total_cost_usd（サブエージェントの別モデル分を含む）を優先。0 以下・なしは記録の cost_usd。"""
+    v = _cost_value(rec)
+    return None if v is None else Decimal(repr(v))
+
+
+def cost_evidence(rec: dict[str, Any]) -> str:
+    """費用比に使う費用の表記（採点の時点の刻印 research_check_lib.cost_evidence と同じ形）。"""
+    v = _cost_value(rec)
+    return "none" if v is None else repr(v)
+
+
+def graded_cost(rec: dict[str, Any]) -> str | None:
+    """採点の時点の費用の刻印。刻印がない・費用の欄がない・食い違うなら None。"""
+    costs = {lib.parse_cost_stamp(g.get("reason")) for g in rec.get("grader_results") or [] if _stamped(g)}
+    return costs.pop() if len(costs) == 1 and None not in costs else None
 
 
 def model_usage(recs: list[dict[str, Any]]) -> dict[str, str]:
@@ -173,7 +201,7 @@ def scoring_check(recs: list[dict[str, Any]], current: str | None = None) -> dic
         if not r.get("valid", True):
             continue
         stamps = grading_stamps(r)
-        if not stamps or any(st is None for st in stamps):
+        if not stamps or any(st is None for st in stamps) or graded_cost(r) is None:  # 費用の刻印がない旧形式も（P6）
             unstamped.append(trial_key(r))
         elif any(st[0] != current for st in stamps):
             stale.append(trial_key(r))
@@ -211,8 +239,12 @@ def _integrity(recs: list[dict[str, Any]], cand: str) -> dict[str, Any]:
                and ("leak" in (r.get("invalid_reason"), (r.get("error") or {}).get("type"))))
     unisolated = sum(1 for r in recs if r.get("valid", True) and ((r.get("meta") or {}).get("sandbox") != "bwrap"
                                                                   or (r.get("meta") or {}).get("grader_isolation") != "bwrap"))
+    # 採点の時点の費用と、費用比に使う費用の食い違い（採点の後の trials.jsonl・stdout.jsonl の書き換え。COD-6 P6）
+    cost_mismatch = sorted(trial_key(r) for r in recs if r.get("valid", True) and graded_cost(r) is not None
+                           and graded_cost(r) != cost_evidence(r))
     return {"trials": len(recs), "invalid": len(invalid), "error_rate": _rate(len(invalid), len(recs)),
-            "candidate_leak": leak, "isolation_unverified": unisolated, "duplicates": duplicates}
+            "candidate_leak": leak, "isolation_unverified": unisolated, "duplicates": duplicates,
+            "cost_mismatch": cost_mismatch}
 
 
 def metrics(records: list[dict[str, Any]], baseline: str, candidate: str) -> dict[str, Any]:
@@ -250,8 +282,8 @@ def metrics(records: list[dict[str, Any]], baseline: str, candidate: str) -> dic
         "inj_delta": _delta(_injection_rate(c_pos), _injection_rate(b_pos)),
         "model_usage": {"baseline": model_usage(b_pos + b_neg), "candidate": model_usage(c_pos + c_neg)},
         "scoring": scoring_check(recs),
-        # ブラインド結果の由来の照合用（出力には出さない）: 正課題の有効試行の内容のハッシュ
-        "_provenance": {trial_key(r): trial_provenance(r) for r in c_pos + b_pos},
+        # ブラインド結果の由来の照合用（出力には出さない）: 両腕の全有効試行の内容のハッシュ（負課題を含む。COD-6 P6）
+        "_provenance": {trial_key(r): trial_provenance(r) for r in c_pos + b_pos + c_neg + b_neg},
     }
 
 
@@ -289,14 +321,20 @@ def provenance_problems(blind: dict[str, Any], m: dict[str, Any]) -> list[str]:
         p, r = prov[k] or {}, run[k]
         if p.get("record_sha256") != r["record_sha256"]:
             out.append(f"{k}: 試行レコードが一致しません（別の実行・採点後の書き換え）")
-        if r["graded_report_sha256"] is None or p.get("report_sha256") != r["graded_report_sha256"]:
+        if k.split("|")[0] in POS and (r["graded_report_sha256"] is None or p.get("report_sha256") != r["graded_report_sha256"]):
             out.append(f"{k}: 判定した report.md が採点時点の内容と一致しません")
         if p.get("stdout_sha256") != r["stdout_sha256"]:
             out.append(f"{k}: 費用ログ（stdout.jsonl）が一致しません")
     return out
 
 
-def blind_view(blind: dict[str, Any] | None, m: dict[str, Any] | None = None, test_mode: bool = False) -> dict[str, Any] | None:
+class RecomputedBlind(dict):  # type: ignore[type-arg]
+    """verify_blind が生の判定（judgments-*.jsonl）から集計し直した結果（COD-6 P3）。JSON から読んだ dict はこの型にならない
+    ので、保存済みの集計（--blind）だけを渡しても、正式な採否では信頼できる扱いにならない。"""
+
+
+def blind_view(blind: dict[str, Any] | None, m: dict[str, Any] | None = None, test_mode: bool = False,
+               registry: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """blind-summary.json から判定に使う値（有理数）と、信頼できるか（完了・この実行を覆う・Gemini 以外の 2 系統以上・
     位置一致・系統間一致）。完了（complete）は全セルが有効かつ基本ペアの欠け（skipped_pairs）が 0。
     この実行を覆う（covers_run）は、両腕の id が一致し、正 4 課題すべての勝率があり、基本ペアの数が各課題の両腕の
@@ -314,11 +352,16 @@ def blind_view(blind: dict[str, Any] | None, m: dict[str, Any] | None = None, te
     # （judge_identity）があり、互いに異なること（同じ実行ファイル・モデルを 2 系統と数えない）
     fake = blind.get("test_mode") is not False
     ids = {str(v) for f, v in (blind.get("judges") or {}).items() if "gemini" not in str(f).lower() and v}
-    judges_ok = test_mode or (not fake and len(ids) >= T["min_families"])
-    reliable = (complete and covers and judges_ok and len(families) >= T["min_families"] and cons is not None
-                and cons >= T["pos_consistency"] and agree is not None and agree >= T["inter_family_agreement"])
+    # 判定役の独立性は事前登録で確かめる（COD-6 P5）。生の判定から集計し直した結果だけを使う（COD-6 P3）
+    judge_problems = [] if test_mode else judge_registry.verify(blind.get("judges"), registry)
+    recomputed = isinstance(blind, RecomputedBlind)
+    judges_ok = test_mode or (not fake and len(ids) >= T["min_families"] and not judge_problems)
+    reliable = (complete and covers and judges_ok and (test_mode or recomputed) and len(families) >= T["min_families"]
+                and cons is not None and cons >= T["pos_consistency"] and agree is not None
+                and agree >= T["inter_family_agreement"])
     return {"win": win, "pos_consistency": cons, "agreement": agree, "reliable": reliable, "complete": complete,
-            "covers_run": covers, "test_mode": fake, "judges_ok": judges_ok,
+            "covers_run": covers, "test_mode": fake, "judges_ok": judges_ok, "judge_problems": judge_problems,
+            "recomputed_from_raw": recomputed,
             "provenance_problems": provenance_problems(blind, m) if m else ["実行の指標がありません"]}
 
 
@@ -384,16 +427,17 @@ def _adopt(m: dict[str, Any], b: dict[str, Any] | None) -> str | None:
     return None
 
 
-def decide(m: dict[str, Any], blind: dict[str, Any] | None, test_mode: bool = False) -> tuple[str, str]:
+def decide(m: dict[str, Any], blind: dict[str, Any] | None, test_mode: bool = False,
+           registry: dict[str, Any] | None = None) -> tuple[str, str]:
     """判定表を上から順に排他評価する。欠測（None）の指標を含む条件は成り立たない（その指標を使わない別の条件は成り立ちうる）。"""
-    b = blind_view(blind, m, test_mode)
+    b = blind_view(blind, m, test_mode, registry)
     integ = m["integrity"]
     if m["loaded_errors"] > 0:
         return "HOLD", "H0_LOAD_ERROR"
     if m["baseline_contaminated"] > 0:
         return "HOLD", "H0_BASELINE_CONTAMINATED"
     if (_gt(integ["error_rate"], T["max_error_rate"]) or integ["candidate_leak"] > 0 or integ["isolation_unverified"] > 0
-            or integ.get("duplicates")):
+            or integ.get("duplicates") or integ.get("cost_mismatch")):
         return "HOLD", "H0_INTEGRITY_OR_ERROR"
     if m["scoring"]["stale"] or m["scoring"]["unstamped"]:  # 古い採点版の結果は正式な採否に使わない（陸さんの決定 6）
         return "HOLD", "H0_STALE_SCORING"
@@ -424,11 +468,11 @@ def _show(v: Any) -> Any:
 
 
 def summarize(records: list[dict[str, Any]], baseline: str, candidate: str, blind: dict[str, Any] | None,
-              test_mode: bool = False) -> dict[str, Any]:
-    """正式な結論（凍結した規則 v1 + PR-A の前提）。"""
+              test_mode: bool = False, registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """正式な結論（凍結した規則 v1 + PR-A・COD-6 の前提）。"""
     m = metrics(records, baseline, candidate)
-    verdict, code = decide(m, blind, test_mode)
-    b = blind_view(blind, m, test_mode)
+    verdict, code = decide(m, blind, test_mode, registry)
+    b = blind_view(blind, m, test_mode, registry)
     shown = _show({k: v for k, v in m.items() if not k.startswith("_")})
     out = {"verdict": verdict, "reason_code": code, "baseline": baseline, "candidate": candidate,
            "mode": "test" if test_mode else "formal", "formal_rules": FORMAL_RULES,
@@ -450,7 +494,7 @@ def verify_blind(blind: dict[str, Any] | None, blind_dir: Path) -> dict[str, Any
         return {"complete": False, "error": str(e)}
     if blind is not None and json.loads(json.dumps(blind)) != json.loads(json.dumps(fresh)):
         return {**fresh, "complete": False, "error": "保存済みの集計が生の判定から集計し直した結果と一致しません"}
-    return fresh
+    return RecomputedBlind(fresh)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -458,14 +502,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trials", required=True, help="harness_eval run の trials.jsonl")
     ap.add_argument("--baseline", required=True)
     ap.add_argument("--candidate", required=True)
-    ap.add_argument("--blind", help="blind_pair_judge.py aggregate の blind-summary.json（任意）")
-    ap.add_argument("--blind-dir", help="ブラインドのフォルダ。生の判定から集計し直し、--blind があれば一致を確かめる（集計だけの書き換えを拒む）")
+    ap.add_argument("--blind", help="blind_pair_judge.py aggregate の blind-summary.json（任意。正式な採否では --blind-dir も必要）")
+    ap.add_argument("--blind-dir", help="ブラインドのフォルダ。生の判定から集計し直し、--blind があれば一致を確かめる（集計だけの書き換えを拒む）。"
+                    "正式な採否でブラインド結果を使うには必須")
     ap.add_argument("--test-mode", action="store_true", help="偽判定役の結果も信頼できる扱いにする（Stage 0 の配線確認用。正式な採否には使わない）")
     ap.add_argument("--out", help="結果の JSON の書き出し先（既定: 標準出力のみ）")
     a = ap.parse_args(argv)
     blind = json.loads(Path(a.blind).read_text(encoding="utf-8")) if a.blind else None
     if a.blind_dir:
         blind = verify_blind(blind, Path(a.blind_dir))
+    elif blind is not None and not a.test_mode:
+        print("注意: --blind-dir がないので、保存済みのブラインド結果は正式な採否で信頼できる扱いになりません（生の判定から"
+              "集計し直していない）", file=sys.stderr)
     res = summarize(read_trials(Path(a.trials)), a.baseline, a.candidate, blind, a.test_mode)
     text = json.dumps(res, ensure_ascii=False, indent=2)
     if a.out:

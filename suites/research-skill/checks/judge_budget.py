@@ -8,12 +8,17 @@
   次の呼び出しを許すか決める（S5: 未処理の判定が残り、次の呼び出しが上限を超えるときだけ止める）。
   CLI の平文出力からは実測トークンを取れないので、各呼び出しは上限寄りの見積もりで数える（S3 の実測による見積もり直しは
   未実装。取得経路がないため、見積もりを実額の上限として扱う）。失敗した呼び出しも数える（再試行の費用も総額に入る）。
+- 免除（COD-6 P1・P2）: 予算の承認を免除できるのは、このプロセスの偽判定役の工場（fake_judge）が作り register_fake で登録した
+  判定役だけ（関数の属性 fake=True は自己申告なので信じない）。Ledger.authorize は、試験モードの台帳で実判定役（偽でない
+  判定役）を呼ぶことを拒み、試験モードかどうかを登録済みの偽判定役から決める。ブラインド比較（blind_pair_judge）と意味判定
+  （claim_judge）の両方が同じ台帳と authorize を通る。
 """
 from __future__ import annotations
 
 import json
 import sys
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
@@ -71,6 +76,30 @@ def blind_call_usd(family: str, report_chars_each: int) -> Decimal:
     return Decimal(repr(token_cost(tokens, ASSUMED["models"][family], family)))
 
 
+def price_family(family: str, model: str | None = None) -> str:
+    """価格の系統（claude_code / codex）。系統名に claude を含めるか、価格表の claude のモデルを指定したら claude_code。
+    それ以外は出力の多い codex（見積もりが大きい側）で数える。"""
+    if "claude" in family or (model or "").startswith("claude"):
+        return "claude_code"
+    return "codex"
+
+
+# 予算の免除を認める偽判定役（このプロセスの fake_judge が作ったものだけ。属性の自己申告は信じない）
+_VERIFIED_FAKES: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def register_fake(fn: Any) -> Any:
+    _VERIFIED_FAKES.add(fn)
+    return fn
+
+
+def is_verified_fake(fn: Any) -> bool:
+    try:
+        return fn in _VERIFIED_FAKES
+    except TypeError:  # 弱参照を作れない呼び出し可能オブジェクトは偽判定役ではない
+        return False
+
+
 def _up(x: Decimal) -> Decimal:
     return x.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
 
@@ -114,6 +143,17 @@ class Ledger:
         if not self.test_mode and not self.budget.get("approved_by"):
             raise PermissionError("判定の予算（judge_budget.json）が承認されていません（approved_by が空）。"
                                   "総額上限を陸さんが決めるまで、偽判定役の試験モード以外の判定を始めません")
+
+    def authorize(self, judges: dict[str, Any]) -> bool:
+        """判定を始めてよいかを確かめ、試験モードか（登録済みの偽判定役を 1 つでも使うか）を返す。
+        試験モードの台帳では実判定役（登録済みの偽判定役でないもの）を 1 つも呼ばない（承認の免除を実判定に使わせない）。"""
+        real = sorted(f for f, j in judges.items() if not is_verified_fake(j))
+        if self.test_mode and real:
+            raise PermissionError(f"試験モードの台帳では偽判定役以外の判定役を呼べません: {real}"
+                                  "（予算の承認の免除は偽判定役だけ）")
+        if real and not self.budget.get("approved_by"):
+            raise PermissionError("判定の予算（judge_budget.json）が承認されていません（approved_by が空）")
+        return len(real) < len(judges) or not judges
 
     def entries(self) -> list[dict[str, Any]]:
         if not self.path.is_file():

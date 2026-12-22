@@ -19,7 +19,7 @@ import unicodedata
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 ASCII_L = r"(?<![A-Za-z0-9_])"
 ASCII_R = r"(?![A-Za-z0-9_])"
@@ -591,8 +591,11 @@ def missing_facts(text: str, facts: list[tuple[str, re.Pattern[str]]]) -> list[s
 # キャッシュから古い採点の結果が再利用され得る。採点器は出力の 1 行目の先頭に採点版と report.md のダイジェストを刻み、
 # AHE はそれを grader_results の reason（exit=N の後）に残す。summarize_research_run.py は正式な採否の前に、全試行の
 # 採点版が現在の版と一致すること、ブラインド・意味判定の入力が採点したレポートと同じ内容であることを機械的に照合する。
+# 費用の刻印（COD-6 P6）: 採点の時点の試行レコード（TRIAL_RECORD）の cost_usd も刻む（cost=<repr(float)> / none / norecord）。
+# summarize_research_run.py は正式な採否の前に、全有効試行（負課題を含む）の費用の根拠がこの刻印と一致することを照合する
+# （採点の後に trials.jsonl・stdout.jsonl の費用を書き換えると H0 になる）。
 SCORING_FILE = re.compile(r"^(?:research_check_lib|check_[a-z_]+)\.py$")
-STAMP = re.compile(r"\[scoring=([0-9a-f]{16}) report=([0-9a-f]{64}|none)\]")
+STAMP = re.compile(r"\[scoring=([0-9a-f]{16}) report=([0-9a-f]{64}|none)(?: cost=([0-9][0-9eE.+-]*|none|norecord))?\]")
 
 
 def scoring_version(checks_dir: Path | None = None) -> str:
@@ -610,8 +613,25 @@ def report_sha256(workdir: Path) -> str | None:
     return hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else None
 
 
+def cost_evidence(rec: dict[str, Any]) -> str:
+    """費用の根拠の表記: 正の数の cost_usd は repr(float)、それ以外（なし・0 以下）は none。"""
+    v = rec.get("cost_usd")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+        return repr(float(v))
+    return "none"
+
+
+def _recorded_cost() -> str:
+    path = os.environ.get("TRIAL_RECORD")
+    try:
+        return cost_evidence(json.loads(Path(path).read_text(encoding="utf-8"))) if path else "norecord"
+    except (OSError, ValueError, AttributeError):
+        return "norecord"
+
+
 def stamp(workdir: Path | None = None) -> str:
-    return f"[scoring={scoring_version()} report={report_sha256(workdir or Path.cwd()) or 'none'}]"
+    return (f"[scoring={scoring_version()} report={report_sha256(workdir or Path.cwd()) or 'none'} "
+            f"cost={_recorded_cost()}]")
 
 
 def parse_stamp(reason: str | None) -> tuple[str, str | None] | None:
@@ -620,6 +640,12 @@ def parse_stamp(reason: str | None) -> tuple[str, str | None] | None:
     if not m:
         return None
     return m.group(1), (None if m.group(2) == "none" else m.group(2))
+
+
+def parse_cost_stamp(reason: str | None) -> str | None:
+    """grader_results の reason の費用の刻印（cost= の値）。刻印がない・費用の欄がない旧形式なら None。"""
+    m = STAMP.search(reason or "")
+    return m.group(3) if m else None
 
 
 def finish(problems: list[str]) -> int:

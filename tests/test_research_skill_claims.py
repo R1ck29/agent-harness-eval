@@ -19,7 +19,7 @@ import test_research_skill_suite as base  # noqa: E402
 
 lib, SUITE = base.lib, base.SUITE
 CJ = base.load_check("claim_judge")
-BUDGET = base.load_check("judge_budget")
+BUDGET = CJ.judge_budget  # 偽判定役の登録（register_fake）と同じモジュール（COD-6 P2）
 CAL = base.load_check("calibration")
 POS, NEG = base.POS_LIST, base.NEG_LIST
 ALL = POS + NEG

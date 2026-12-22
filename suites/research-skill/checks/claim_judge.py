@@ -54,6 +54,7 @@ from harness_eval.judging import judge_identity  # noqa: E402
 
 import blind_pair_judge as bpj  # noqa: E402  mask・split_command・family_names を再利用する
 import judge_budget  # noqa: E402
+import judge_registry  # noqa: E402  判定役の事前登録（COD-6 P5）
 import summarize_research_run as summary  # noqa: E402
 
 POS, NEG = summary.POS, summary.NEG
@@ -285,7 +286,7 @@ def fake_judge(mode: str, tag: str = "") -> Callable[[str, dict[str, Any], dict[
                           ensure_ascii=False)
     run.identity = f"fake:{mode}:{tag}"  # type: ignore[attr-defined]
     run.fake = True  # type: ignore[attr-defined]
-    return run
+    return judge_budget.register_fake(run)  # 予算の免除は登録した偽判定役だけ（COD-6 P2）
 
 
 def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[str, dict[str, Any], dict[str, Any]], str]:
@@ -349,7 +350,9 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     for f in judges:
         (claims_dir / f"judgments-{f}.jsonl").write_text("", encoding="utf-8")
     identities = {f: getattr(j, "identity", None) for f, j in judges.items()}
-    test_mode = any(getattr(j, "fake", True) for j in judges.values())
+    # 試験モードは登録済みの偽判定役から決める（自己申告の属性や --test-mode では決めない）。試験モードの台帳で実判定役を
+    # 呼ぶ・未承認の予算で実判定役を呼ぶのは、呼び出しの前に拒む（COD-6 P2）
+    test_mode = ledger.authorize(judges)
     prior: dict[str, Any] = {}
     for d in reuse or []:
         prior.update(reusable_votes(d, identities, test_mode, answers_dir))
@@ -423,10 +426,7 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
 
 def _family_kind(family: str, models: dict[str, str] | None) -> str:
     """価格の系統（claude_code / codex）。系統名に claude・codex を含めるか、--model で価格表のモデルを指定する。"""
-    model = (models or {}).get(family, "")
-    if "claude" in family or model.startswith("claude"):
-        return "claude_code"
-    return "codex"
+    return judge_budget.price_family(family, (models or {}).get(family))
 
 
 # ---------------------------------------------------------------- aggregate
@@ -453,7 +453,8 @@ def read_adjudications(path: Path) -> list[dict[str, Any]]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
-def aggregate(claims_dir: Path, answers_dir: Path = ANSWERS, adjudication: Path | None = None) -> dict[str, Any]:
+def aggregate(claims_dir: Path, answers_dir: Path = ANSWERS, adjudication: Path | None = None,
+              registry: dict[str, Any] | None = None) -> dict[str, Any]:
     manifest = json.loads((claims_dir / "manifest.json").read_text(encoding="utf-8"))
     key = json.loads((claims_dir / "key_secret.json").read_text(encoding="utf-8"))
     sha = _sha((claims_dir / "items.jsonl").read_bytes())
@@ -510,6 +511,8 @@ def aggregate(claims_dir: Path, answers_dir: Path = ANSWERS, adjudication: Path 
         usable_reasons.append("Gemini 以外の、識別子の異なる判定役が 2 系統ありません（S7: 探索用に限る）")
     if jm.get("protocol") != PROTOCOL:
         usable_reasons.append("票の手順が事前登録と違います")
+    if jm.get("test_mode") is not True:  # 実判定役は事前登録した独立の判定役だけを使う（COD-6 P5）
+        usable_reasons += judge_registry.verify(jm.get("judges"), registry)
     return {"baseline": key["baseline"], "candidate": key["candidate"], "protocol": PROTOCOL, "trials": trials,
             "families": families, "judges": jm.get("judges"), "models": jm.get("models"), "test_mode": jm["test_mode"],
             "complete": jm["complete"], "usable_reasons": usable_reasons, "stale_adjudications": stale_adj,
@@ -603,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "judge":
             if a.fake_judge and not a.test_mode:
                 ap.error("--fake-judge は --test-mode のときだけ使えます")
+            if a.test_mode and a.judge:  # 試験モードは予算の承認を免除するので、実判定役と組み合わせない（COD-6 P2）
+                ap.error("--test-mode では --judge（実判定役）を使えません。--fake-judge だけを使ってください")
             judges: dict[str, Callable[..., str]] = {}
             for spec in a.judge:
                 fam, _, cmd = spec.partition("=")
