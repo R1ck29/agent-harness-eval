@@ -9,6 +9,7 @@ import unittest
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -479,9 +480,10 @@ class TestCalibration(unittest.TestCase):
         return items, summ, manifest
 
     def unmet(self, items, summ, manifest, g=None, rejudge="same"):
-        # 独立した 2 回目の実行と確かめた再判定として渡す（その確認 load_rejudge は cod6_r3 の試験で見る）
+        # 独立した 2 回目の実行と確かめた再判定として扱う（その確認 load_rejudge は cod6_r3・cod6_r4 の試験で見る）
         again = summ if rejudge == "same" else rejudge
-        res = CAL.evaluate(items, summ, manifest, g or gate(), CAL.Rejudge(again, []) if again else None)
+        with mock.patch.object(CAL, "load_rejudge", return_value=CAL.Rejudge(again, [])):
+            res = CAL.evaluate(items, summ, manifest, g or gate(), self.tmp, self.tmp if again else None)
         return res, [c["id"] for c in res["criteria"] if not c["met"]]
 
     def test_synthetic_gate_passes_only_when_every_condition_holds(self):

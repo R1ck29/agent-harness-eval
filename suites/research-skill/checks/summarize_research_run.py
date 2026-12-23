@@ -28,6 +28,9 @@ COD-6 の追加の前提（正式な採否。--test-mode では問わない）:
   費用（stdout.jsonl の total_cost_usd か記録の cost_usd）と一致すること。費用の刻印がなければ H0_STALE_SCORING、
   食い違えば H0_INTEGRITY_OR_ERROR。費用ログ（stdout.jsonl）そのものがない・費用が消えている試行も H0_INTEGRITY_OR_ERROR
   （高い費用のログを消すと、刻印と同じ cost_usd に戻って食い違いが消えるため。COD-6 r3 P1-6）。ブラインド結果の由来は、正課題の判定した試行に加えて両腕の全有効試行の記録・費用ログを覆う。
+- 費用ログの結びつき（COD-6 r4 P1-6）: stdout.jsonl の内容が採点の時点の刻印（stdout=）と違えば H0_INTEGRITY_OR_ERROR
+  （--test-mode でも）。刻印に stdout の値がない試行は、採点の後の切り詰めを見分けられないので、正式な採否では
+  H0_INTEGRITY_OR_ERROR。値は AHE が試行レコードの meta.stdout_sha256 で渡す（まだ渡さないので、今の実機の実行は正式な採否に使えない）。
 """
 from __future__ import annotations
 
@@ -108,6 +111,18 @@ def graded_cost(rec: dict[str, Any]) -> str | None:
     """採点の時点の費用の刻印。刻印がない・費用の欄がない・食い違うなら None。"""
     costs = {lib.parse_cost_stamp(g.get("reason")) for g in rec.get("grader_results") or [] if _stamped(g)}
     return costs.pop() if len(costs) == 1 and None not in costs else None
+
+
+def graded_stdout(rec: dict[str, Any]) -> str | None:
+    """採点の時点の stdout.jsonl の刻印（SHA-256 の先頭）。刻印がない・値がない・食い違うなら None。"""
+    shas = {lib.parse_stdout_stamp(g.get("reason")) for g in rec.get("grader_results") or [] if _stamped(g)}
+    return shas.pop() if len(shas) == 1 else None
+
+
+def stdout_changed(rec: dict[str, Any]) -> bool:
+    """費用ログが採点の時点の内容と違うか（途中の result までの切り詰めなど。COD-6 r4 P1-6）。"""
+    graded = graded_stdout(rec)
+    return graded is not None and (stdout_sha256(rec) or "")[:lib.STDOUT_DIGITS] != graded
 
 
 def cost_log_missing(rec: dict[str, Any]) -> bool:
@@ -260,6 +275,8 @@ def _integrity(recs: list[dict[str, Any]], cand: str) -> dict[str, Any]:
     return {"trials": len(recs), "invalid": len(invalid), "error_rate": _rate(len(invalid), len(recs)),
             "candidate_leak": leak, "isolation_unverified": unisolated, "duplicates": duplicates,
             "cost_mismatch": cost_mismatch,
+            "stdout_mismatch": sorted(trial_key(r) for r in recs if r.get("valid", True) and stdout_changed(r)),
+            "stdout_unbound": sorted(trial_key(r) for r in recs if r.get("valid", True) and graded_stdout(r) is None),
             "cost_log_missing": sorted(trial_key(r) for r in recs if r.get("valid", True) and cost_log_missing(r))}
 
 
@@ -452,10 +469,12 @@ def decide(m: dict[str, Any], blind: dict[str, Any] | None, test_mode: bool = Fa
     if m["baseline_contaminated"] > 0:
         return "HOLD", "H0_BASELINE_CONTAMINATED"
     if (_gt(integ["error_rate"], T["max_error_rate"]) or integ["candidate_leak"] > 0 or integ["isolation_unverified"] > 0
-            or integ.get("duplicates") or integ.get("cost_mismatch") or integ.get("cost_log_missing")):
+            or integ.get("duplicates") or integ.get("cost_mismatch") or integ.get("cost_log_missing") or integ["stdout_mismatch"]):
         return "HOLD", "H0_INTEGRITY_OR_ERROR"
     if m["scoring"]["stale"] or m["scoring"]["unstamped"]:  # 古い採点版の結果は正式な採否に使わない（陸さんの決定 6）
         return "HOLD", "H0_STALE_SCORING"
+    if integ["stdout_unbound"] and not test_mode:  # 採点の時点の費用ログと照合できない（COD-6 r4 P1-6）
+        return "HOLD", "H0_INTEGRITY_OR_ERROR"
     if m["min_trials"] < T["stage1_trials"]:
         return "HOLD", "H1_INSUFFICIENT_TRIALS"
     code = _reject(m, b)

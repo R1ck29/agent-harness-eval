@@ -41,9 +41,14 @@ def approved_budget() -> dict:
     return {**BUDGET.load_budget(), "approved_by": "test"}
 
 
+REGISTERED: dict[str, Path | None] = {"path": None}  # judge_budget.json に登録した台帳の代わり（最後に承認済みで開いた台帳）
+
+
 def ledger(path: Path, stage: str = "blind", calls: int = 1000, usd: str = "1000", approved: bool = True,
            test_mode: bool = False) -> BUDGET.Ledger:
     b = {**approved_budget(), "ledger": str(path)} if approved else BUDGET.load_budget()  # 登録した台帳（COD-6 r3）
+    if approved:
+        REGISTERED["path"] = Path(path).resolve()
     return BUDGET.Ledger(path, b, stage, calls, Decimal(usd), test_mode=test_mode)
 
 
@@ -75,6 +80,11 @@ class Tmp(unittest.TestCase):
         routes = base.trusted_routes()
         routes.start()
         self.addCleanup(routes.stop)
+        # 集計・再判定が照合に使う登録した台帳（本番は judge_budget.json。COD-6 r4）
+        REGISTERED["path"] = None
+        reg = mock.patch.object(BUDGET, "registered_ledger", lambda: REGISTERED["path"])
+        reg.start()
+        self.addCleanup(reg.stop)
 
     def run_dir(self, **kw) -> tuple[list[dict], Path]:
         recs = base.scenario(**kw)
@@ -375,11 +385,15 @@ class TestP6CostEvidenceIsBoundAtGrading(Tmp):
         res = SUMMARY.summarize(cheap, "base", "cand", None, False, REGISTRY, d)
         self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
         self.assertEqual(len(res["metrics"]["integrity"]["cost_mismatch"]), 6)
-        # 費用の刻印まで書き換えても、ブラインド結果の由来（両腕の全有効試行の記録）が食い違うので ADOPT にならない
+        # 費用・費用ログの刻印まで書き換えても、ブラインド結果の由来（両腕の全有効試行の記録）が食い違うので ADOPT にならない
         for r in cheap:
             for g in r["grader_results"]:
                 if g.get("type") == "command":
                     g["reason"] = g["reason"].replace("cost=0.08", "cost=0.04")
+        self.assertEqual(SUMMARY.summarize(cheap, "base", "cand", None, False, REGISTRY, d)["reason_code"],
+                         "H0_INTEGRITY_OR_ERROR")  # 費用の刻印だけでは、費用ログの刻印（COD-6 r4）と合わない
+        for r in cheap:
+            base.stamp_stdout(r)
         res = SUMMARY.summarize(cheap, "base", "cand", None, False, REGISTRY, d)
         self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
         self.assertTrue(any("rs-neg" in p for p in res["blind"]["provenance_problems"]), res["blind"]["provenance_problems"])

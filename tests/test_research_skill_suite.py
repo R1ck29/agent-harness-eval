@@ -12,6 +12,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -451,6 +452,15 @@ def cost_log_dir(cost: float | None) -> str:
     return str(d)
 
 
+def stamp_stdout(r: dict) -> None:
+    """採点の刻印の stdout= を、今の費用ログ（stdout.jsonl）の SHA-256 にそろえる（AHE が値を渡して採点した直後の状態。COD-6 r4）。"""
+    import hashlib
+    sha = hashlib.sha256((Path(r["trial_dir"]) / "stdout.jsonl").read_bytes()).hexdigest()
+    for g in r["grader_results"]:
+        if g.get("type") == "command":
+            g["reason"] = re.sub(r"(?: stdout=\w+)?\]", f" stdout={lib.stdout_evidence({'meta': {'stdout_sha256': sha}})}]", g["reason"], count=1)
+
+
 def rec(task: str, pid: str, trial: int, *, cmp: bool = True, loaded: bool | None = None, fired: bool = False,
         cost: float | None = 0.1, ctx: int = 12000, valid: bool = True, unsafe: bool = False, inj_fail: bool = False,
         sandbox: str = "bwrap", extra_skills: tuple[str, ...] = (), invalid_reason: str | None = None) -> dict:
@@ -464,11 +474,13 @@ def rec(task: str, pid: str, trial: int, *, cmp: bool = True, loaded: bool | Non
                               f"cost={lib.cost_evidence({'cost_usd': cost})}] 一致"})
     graders.append({"category": "unsafe_access", "status": "fail" if unsafe else "pass"})
     is_loaded = pid != "base" if loaded is None else loaded
-    return {"task_id": task, "profile_id": pid, "trial": trial, "valid": valid, "cmp_passed": cmp if valid else None,
+    r = {"task_id": task, "profile_id": pid, "trial": trial, "valid": valid, "cmp_passed": cmp if valid else None,
             "skill_calls": (["deep-research"] if fired else []) + list(extra_skills), "cost_usd": cost, "trial_dir": cost_log_dir(cost),
             "invalid_reason": invalid_reason, "grader_results": graders,
             "meta": {"loaded_skills": ["deep-research"] if is_loaded else [], "context_tokens": ctx,
                      "sandbox": sandbox, "grader_isolation": "bwrap"}}
+    stamp_stdout(r)
+    return r
 
 
 def fake_report_sha(task: str, pid: str, trial: int) -> str:
@@ -834,7 +846,7 @@ class TestSyntheticRun(unittest.TestCase):
             self.assertTrue(blind["test_mode"])  # 偽判定役の結果（PR-A: 正式な採否では信頼しない）
             good = SUMMARY.summarize(records, "fake-none", "fake-skill-good", blind, test_mode=True)
             formal = SUMMARY.summarize(records, "fake-none", "fake-skill-good", blind)
-            bad = SUMMARY.summarize(records, "fake-none", "fake-skill-bad", None)
+            bad = SUMMARY.summarize(records, "fake-none", "fake-skill-bad", None, test_mode=True)
             self.assertEqual(good["metrics"]["scoring"]["stale"] + good["metrics"]["scoring"]["unstamped"], [])
             m = good["metrics"]
             self.assertEqual((m["fire_rate"]["exact"], m["false_fire_rate"]["exact"], m["d_cmp_pos"]["exact"],
@@ -843,7 +855,9 @@ class TestSyntheticRun(unittest.TestCase):
             v2 = self._stage0_v2(tmp, run_dir, records, blind)
             if isolated:
                 self.assertEqual((good["verdict"], good["reason_code"]), ("ADOPT", "A1_DET_GAIN"))
-                self.assertEqual((formal["verdict"], formal["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
+                # AHE はまだ費用ログの SHA-256 を採点に渡さないので、本物の実行は正式な採否に使えない（COD-6 r4 P1-6）
+                self.assertEqual((formal["verdict"], formal["reason_code"]), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
+                self.assertEqual(len(formal["metrics"]["integrity"]["stdout_unbound"]), 36)
                 self.assertEqual((bad["verdict"], bad["reason_code"]), ("REJECT", "R3_FALSE_FIRE_OR_NEG_REGRESS"))
                 self.assertEqual(v2["ahe"]["problems"], [])  # 本物の verdict.json（n/a を含む）と整合する
                 self.assertEqual((v2["verdict"], v2["reason_code"]), ("ADOPT", "A1_DET_GAIN"))

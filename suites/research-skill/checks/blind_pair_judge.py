@@ -21,7 +21,8 @@
               SHA-256、対応表の形（基本ペアごとに AB と BA が 1 件ずつ、AB は A=基準・B=候補）、各項目の A・B の本文が対応表の
               腕の本文の SHA-256 と一致すること。重複・対応表にない・形式外の票はエラーにする。途中で止まった判定は未完了。
               腕の本文は実行フォルダの report.md から作り直して照合し、票は生の応答（実判定役は台帳に残した応答の SHA-256 も）
-              と照合する（COD-6 r3 P1-4）。実行フォルダ（prepare の --run）と台帳は集計のときにも必要。
+              と照合する（COD-6 r3 P1-4）。実行フォルダ（prepare の --run）と台帳は集計のときにも必要。実判定役の票は、今の
+              blind_items.jsonl から作り直したプロンプトも、登録した台帳の呼び出しの記録と照合する（COD-6 r4 P1-4）。
 
 使い方は suites/research-skill/README.md を参照。実行は harness_eval run --keep all（合格試行の workdir を残す）が前提。
 """
@@ -302,6 +303,7 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
         if ledger.stage != STAGE:
             raise PermissionError(f"ブラインド比較は予算の段階 {STAGE} だけを使います（指定 {ledger.stage}）")
         ledger.require_outside(blind_dir)  # 下で出力を消す前に確かめる
+    judge_budget.require_plain_outputs(blind_dir, judges, MANIFEST)
     prices = judge_registry.pricing(judges, registry)
     sha = _sha256(blind_dir / "blind_items.jsonl")
     key_sha = _sha256(blind_dir / "key_secret.json") if (blind_dir / "key_secret.json").is_file() else None
@@ -329,7 +331,7 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
                         why = ledger.allows(usd)
                         if why:
                             raise BudgetStop(why)
-                        call = ledger.charge(family, it["id"], 1, usd, identities[family])  # 呼ぶ前に費用を記録する
+                        call = ledger.charge(family, it["id"], 1, usd, identities[family], judge_prompt(it))  # 呼ぶ前に費用を記録する
                     raw = run(it) or ""
                     verdict = parse_winner(raw)
                     if ledger is not None and call is not None:
@@ -362,9 +364,11 @@ def _pair_label(ab: str | None, ba: str | None) -> tuple[str | None, bool]:
 SCORE = {"candidate": Fraction(1), "tie": Fraction(1, 2), "baseline": Fraction(0)}
 
 
-def _check_vote(j: dict[str, Any], family: str, manifest: dict[str, Any], calls: dict[str, dict[str, Any]] | None) -> str | None:
+def _check_vote(j: dict[str, Any], family: str, manifest: dict[str, Any], calls: dict[str, dict[str, Any]] | None,
+                prompt: str) -> str | None:
     """票が生の応答と結びついているか（COD-6 r3 P1-4）。判定は応答から読み直し、実判定役の応答は台帳に残した呼び出し（系統・
-    判定役・項目・段階・セッション・応答の SHA-256）と照合する（判定の記録だけの書き換えを拒む）。問題があればその理由。"""
+    判定役・項目・段階・セッション・プロンプトと応答の SHA-256）と照合する（判定の記録だけの書き換え・判定した本文の入れ替えを
+    拒む）。prompt は今の項目から作り直した文面。問題があればその理由。"""
     raw, identity = j.get("raw"), (manifest.get("judges") or {}).get(family)
     if not isinstance(raw, str) or parse_winner(raw) != j.get("verdict"):
         return "判定が生の応答と一致しません"
@@ -373,19 +377,21 @@ def _check_vote(j: dict[str, Any], family: str, manifest: dict[str, Any], calls:
     if calls is None:
         return None
     want = {"family": family, "identity": identity, "item": j.get("id"), "vote": 1, "stage": STAGE,
-            "session": manifest.get("ledger_session"), "raw_sha256": judge_budget.raw_sha256(raw)}
+            "session": manifest.get("ledger_session"), "raw_sha256": judge_budget.raw_sha256(raw),
+            "prompt_sha256": judge_budget.raw_sha256(prompt)}
     entry = calls.get(str(j.get("call"))) or {}
-    return None if entry and all(entry.get(k) == v for k, v in want.items()) else "生の応答が台帳の呼び出しの記録と一致しません"
+    return None if entry and all(entry.get(k) == v for k, v in want.items()) else "生の応答・判定した本文が台帳の呼び出しの記録と一致しません"
 
 
 def _ledger_calls(manifest: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
-    """実判定役の結果の照合に使う台帳の呼び出し。試験モード（正式な採否には使えない）は None。台帳のファイルがなければ、
-    記録された呼び出しは 0 件（1 回も呼ばずに止まった判定は未完了のまま集計でき、票が 1 つでもあれば照合で拒む）。"""
+    """実判定役の結果の照合に使う、登録した台帳の呼び出し（写しは使わない。COD-6 r4）。試験モード（正式な採否には使えない）は
+    None。台帳のファイルがなければ、記録された呼び出しは 0 件（1 回も呼ばずに止まった判定は未完了のまま集計でき、票が 1 つでも
+    あれば照合で拒む）。"""
     if manifest.get("test_mode") is True:
         return None
     if not manifest.get("ledger"):
         raise ValueError(f"実判定役の判定を照合する台帳が {MANIFEST} にありません")
-    return judge_budget.read_calls(Path(manifest["ledger"]))
+    return judge_budget.registered_calls(manifest["ledger"])
 
 
 def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
@@ -393,6 +399,8 @@ def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
     out: dict[str, dict[str, tuple[str | None, bool]]] = {}
     manifest = _manifest(blind_dir)
     calls = _ledger_calls(manifest)
+    prompts = {it["id"]: judge_prompt(it) for it in
+               (json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip())}
     for family in families:
         f = blind_dir / f"judgments-{family}.jsonl"
         if not f.is_file():
@@ -416,7 +424,7 @@ def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
             v = j.get("verdict")
             if v not in ("A", "B", "TIE", "INVALID"):
                 raise ValueError(f"{f.name}: 形式外の票です: {iid} {v!r}")
-            why = _check_vote(j, family, manifest, calls)
+            why = _check_vote(j, family, manifest, calls, prompts[iid])
             if why:
                 raise ValueError(f"{f.name}: {iid}: {why}")
             k = key["items"][iid]

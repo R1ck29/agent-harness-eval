@@ -345,6 +345,7 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     # 未承認の予算で実判定役を呼ぶ・身元と価格を確かめられない判定役を呼ぶのは、出力を消す前・呼び出しの前に拒む（COD-6 P2・r3）
     test_mode = ledger.authorize(judges)
     ledger.require_outside(claims_dir)
+    judge_budget.require_plain_outputs(claims_dir, judges, "judge_manifest.json")
     prices = _prices(judges, models or {}, registry)
     (claims_dir / "judge_manifest.json").unlink(missing_ok=True)
     for f in judges:
@@ -385,7 +386,7 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
             raise BudgetStop(why)
         a = answers[it["task"]]
         prompt = build_prompt(it, a, nonce(key["nonce_seed"], it["id"], f, vote))
-        charged = ledger.charge(f, it["id"], vote, usd, identities[f])  # 呼ぶ前に費用を記録する（COD-6 r3 P1-1）
+        charged = ledger.charge(f, it["id"], vote, usd, identities[f], prompt)  # 呼ぶ前に費用を記録する（COD-6 r3 P1-1）
         raw = judges[f](prompt, it, a) or ""
         parsed = parse_vote(raw, [r["id"] for r in a["rows"]])
         ledger.settle(charged, parsed is not None, raw)
@@ -460,22 +461,28 @@ def _judgments(claims_dir: Path, family: str) -> list[dict[str, Any]]:
 
 
 def vote_binding_problems(claims_dir: Path) -> list[str]:
-    """票が、台帳に残した実際の呼び出し（系統・判定役・項目・票・段階・セッション・応答の SHA-256）と生の応答に結びつかない理由
-    （COD-6 r3 P1-8: 較正の判定と再判定が、それぞれ別に実行した呼び出しであることの証拠に使う）。写した票（reuse）は認めない。"""
+    """票が、登録した台帳に残した実際の呼び出し（系統・判定役・項目・票・段階・セッション・プロンプトと応答の SHA-256）と生の
+    応答に結びつかない理由（COD-6 r3・r4 P1-8: 較正の判定と再判定が、それぞれ別に実行した呼び出しであることの証拠に使う）。
+    プロンプトは、このフォルダの項目と区切りの文字列（nonce）から作り直す。写した票（reuse）は認めない。"""
     jm = json.loads((claims_dir / "judge_manifest.json").read_text(encoding="utf-8"))
-    path = Path(str(jm.get("ledger") or ""))
-    if not jm.get("ledger") or not path.is_file():
-        return [f"判定を照合する台帳がありません: {jm.get('ledger')}"]
-    calls = judge_budget.read_calls(path)
-    rows = {it["id"]: [r["id"] for r in load_answers(it["task"])["rows"]] for it in _items(claims_dir)}
+    try:
+        calls = judge_budget.registered_calls(jm.get("ledger"))
+    except ValueError as e:
+        return [str(e)]
+    seed = json.loads((claims_dir / "key_secret.json").read_text(encoding="utf-8"))["nonce_seed"]
+    items = {it["id"]: it for it in _items(claims_dir)}
+    answers = {t: load_answers(t) for t in {it["task"] for it in items.values()}}
     out = []
     for f in jm["families"]:
         for j in _judgments(claims_dir, f):
-            raw = j.get("raw")
+            raw, it = j.get("raw"), items[j["id"]]
+            a = answers[it["task"]]
+            prompt = build_prompt(it, a, nonce(seed, it["id"], f, j["vote"]))
             want = {"family": f, "identity": (jm.get("judges") or {}).get(f), "item": j["id"], "vote": j["vote"], "stage": jm["stage"],
-                    "session": jm["ledger_session"], "raw_sha256": judge_budget.raw_sha256(raw)}
+                    "session": jm["ledger_session"], "raw_sha256": judge_budget.raw_sha256(raw),
+                    "prompt_sha256": judge_budget.raw_sha256(prompt)}
             entry = calls.get(str(j.get("call"))) or {}
-            if not isinstance(raw, str) or parse_vote(raw, rows[j["id"]]) != j.get("parsed"):
+            if not isinstance(raw, str) or parse_vote(raw, [r["id"] for r in a["rows"]]) != j.get("parsed"):
                 out.append(f"{f}/{j['id']}/{j['vote']}: 票が生の応答と一致しません")
             elif any(entry.get(k) != v for k, v in want.items()):
                 out.append(f"{f}/{j['id']}/{j['vote']}: 票が台帳の呼び出しの記録と一致しません")

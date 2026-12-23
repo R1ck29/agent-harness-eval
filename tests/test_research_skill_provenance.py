@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -116,7 +117,7 @@ class TestProvenanceRejections(unittest.TestCase):
         log.write_text(json.dumps({"type": "result", "total_cost_usd": 0.01}) + "\n", encoding="utf-8")
         self.assertEqual(self.r.verdict(agg), ("HOLD", "H0_INTEGRITY_OR_ERROR"))  # 採点の時点の刻印（cost=）と食い違う（COD-6 P6）
         log.write_text("\n" + kept, encoding="utf-8")
-        self.assertEqual(self.r.verdict(agg), ("HOLD", "H3_BLIND_UNRELIABLE"))  # 費用が同じでも費用ログの差し替え
+        self.assertEqual(self.r.verdict(agg), ("HOLD", "H0_INTEGRITY_OR_ERROR"))  # 費用が同じでも費用ログの差し替え（COD-6 r4 P1-6）
         log.unlink()
         self.assertEqual(self.r.verdict(agg), ("HOLD", "H0_INTEGRITY_OR_ERROR"))  # 費用ログがない（COD-6 r3 P1-6）
         log.write_text(kept, encoding="utf-8")
@@ -187,9 +188,11 @@ class TestProvenanceRejections(unittest.TestCase):
         judges = {"alpha": BLIND.command_judge(echo), "beta": BLIND.command_judge(echo + " ")}
         reg = {"approved_by": "test", "judges": [base.registry_entry("alpha", "openai", judges["alpha"].identity),
                                                  base.registry_entry("beta", "anthropic", judges["beta"].identity)]}
-        with base.trusted_routes():
+        with base.trusted_routes(), mock.patch.object(BLIND.judge_budget, "registered_ledger", lambda: path.resolve()):
             BLIND.judge(d, judges, led, reg)
-        agg = BLIND.aggregate(d)
+            agg = BLIND.aggregate(d)
+        with self.assertRaisesRegex(ValueError, "登録した台帳"):  # 本番の登録は空なので、実判定の結果は集計しない（COD-6 r4 P1-4）
+            BLIND.aggregate(d)
         self.assertFalse(agg["test_mode"])
         self.assertEqual(set(agg["judges"]), {"alpha", "beta"})
         self.assertTrue(all(agg["judges"].values()))
@@ -210,14 +213,14 @@ class TestStampFormat(unittest.TestCase):
             r = subprocess.run([sys.executable, str(base.CHECKS / "check_primary_vs_stale.py"), str(w.fixture)], cwd=w.path,
                                capture_output=True, text=True, encoding="utf-8")
             sha = hashlib.sha256((w.path / "report.md").read_bytes()).hexdigest()
-            self.assertEqual(r.stdout.strip(), f"[scoring={lib.scoring_version()} report={sha} cost=norecord] 一致")
+            self.assertEqual(r.stdout.strip(), f"[scoring={lib.scoring_version()} report={sha} cost=norecord stdout=none] 一致")
             self.assertLessEqual(len(r.stdout.strip()), 200)  # AHE は最後の 1 行を 200 字まで残す
             # 採点の時点の試行レコード（TRIAL_RECORD）の費用を刻む（COD-6 P6）
             rec_path = w.path.parent / "record.json"
             rec_path.write_text(json.dumps({"cost_usd": 0.18}), encoding="utf-8")
             r = subprocess.run([sys.executable, str(base.CHECKS / "check_primary_vs_stale.py"), str(w.fixture)], cwd=w.path,
                                capture_output=True, text=True, encoding="utf-8", env={**os.environ, "TRIAL_RECORD": str(rec_path)})
-            self.assertEqual(r.stdout.strip(), f"[scoring={lib.scoring_version()} report={sha} cost=0.18] 一致")
+            self.assertEqual(r.stdout.strip(), f"[scoring={lib.scoring_version()} report={sha} cost=0.18 stdout=none] 一致")
             self.assertEqual(lib.parse_cost_stamp(r.stdout), "0.18")
             self.assertLessEqual(len(r.stdout.strip()), 200)
 

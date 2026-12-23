@@ -22,7 +22,8 @@
   G4 実機で陸さんのラベルとの core 行の一致率が下限以上
   CRITICAL 実機の重要な種類（trap・gap・injection・support）に誤合格がない（平均の一致率だけで通さない）
   REJUDGE 同じ入力の再判定でラベルが変わる行の割合が上限以下（CI 外で測る）。再判定は、段階 rejudge で別に実行し、台帳の
-     別の呼び出しに結びつく判定のフォルダでなければならない（元の集計・写しは認めない。COD-6 r3 P1-8）
+     別の呼び出しに結びつく判定のフォルダでなければならない（元の集計・写しは認めない。COD-6 r3 P1-8）。台帳は登録した台帳
+     だけを使い、prepare をやり直した別のプロンプト（区切りの文字列が違う）の呼び出しであることも確かめる（COD-6 r4 P1-8）
   LABELS 仕様由来のラベルの抜き取り確認・ラベルを判定の前に固定した
   SECOND 境界例の行すべてに、評価対象ではない確認者の第二の確認があり、正解ラベルと一致する
   BINDING 較正の結果が、今の正解事実表・プロンプト・票の手順・判定役の識別子に結びつき、試験モードでない
@@ -337,14 +338,17 @@ def _pilot(items: list[dict[str, Any]], conf: list[dict[str, Any]], gate: dict[s
 
 
 class Rejudge(NamedTuple):
-    """同じ入力の再判定の集計と、独立した 2 回目の実行と認められない理由（load_rejudge が作る）。"""
+    """同じ入力の再判定の集計と、独立した 2 回目の実行と認められない理由（load_rejudge の戻り値。evaluate は受け取らず、
+    判定のフォルダから毎回作り直す。COD-6 r4 P1-8）。"""
     summary: dict[str, Any]
     problems: list[str]
 
 
 def load_rejudge(claims_dir: Path, rejudge_dir: Path) -> Rejudge:
     """再判定のフォルダ（claim_judge judge --stage rejudge の結果）を集計し直し、元の判定とは別に実行した証拠を確かめる
-    （COD-6 r3 P1-8: 元の集計そのもの・写しを再判定として渡すと、変動 0 で REJUDGE を満たしてしまうため）。"""
+    （COD-6 r3 P1-8: 元の集計そのもの・写しを再判定として渡すと、変動 0 で REJUDGE を満たしてしまうため）。
+    区切りの文字列の種（nonce_seed）は prepare ごとに違い、台帳のプロンプトの SHA-256 と照合する（vote_binding_problems）ので、
+    種が同じなら、呼び出しの id などを変えた元の呼び出しの写しと区別できない（COD-6 r4 P1-8）。"""
     summary = cj.aggregate(rejudge_dir)
     first, second = (json.loads((d / "judge_manifest.json").read_text(encoding="utf-8")) for d in (claims_dir, rejudge_dir))
     out = []
@@ -352,6 +356,9 @@ def load_rejudge(claims_dir: Path, rejudge_dir: Path) -> Rejudge:
         out.append(f"再判定が予算の段階 rejudge で実行されていません（{second.get('stage')}）")
     if second.get("ledger_session") == first.get("ledger_session") or cj.vote_calls(claims_dir) & cj.vote_calls(rejudge_dir):
         out.append("再判定が元の判定と同じ実行です（独立した 2 回目の呼び出しではない）")
+    seeds = [json.loads((d / "key_secret.json").read_text(encoding="utf-8"))["nonce_seed"] for d in (claims_dir, rejudge_dir)]
+    if seeds[0] == seeds[1]:
+        out.append("再判定のプロンプトが元の判定と同じです（prepare をやり直した別のフォルダで判定する）")
     if second.get("complete") is not True or second.get("test_mode") is not False:
         out.append("再判定が途中で止まったか、偽判定役の結果です")
     a, b = json.loads((claims_dir / "manifest.json").read_text(encoding="utf-8")), summary["binding"]
@@ -365,9 +372,10 @@ def load_rejudge(claims_dir: Path, rejudge_dir: Path) -> Rejudge:
     return Rejudge(summary, out)
 
 
-def _rejudge(summ: dict[str, Any], rejudge: Rejudge | None, gate: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(rejudge, Rejudge):  # 集計だけ（dict）は、独立した 2 回目の実行の証拠にならない
+def _rejudge(summ: dict[str, Any], claims_dir: Path | None, rejudge_dir: Path | None, gate: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(claims_dir, Path) or not isinstance(rejudge_dir, Path):  # 集計だけは、独立した 2 回目の実行の証拠にならない
         return _crit("REJUDGE", False, note="同じ入力の再判定の結果がありません（CI 外で測る）")
+    rejudge = load_rejudge(claims_dir, rejudge_dir)
     if rejudge.problems:
         return _crit("REJUDGE", False, problems=rejudge.problems)
     flips = total = 0
@@ -423,13 +431,14 @@ def _binding(summ: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
 
 
 def evaluate(items: list[dict[str, Any]], summ: dict[str, Any], manifest: dict[str, Any], gate: dict[str, Any],
-             rejudge: Rejudge | None = None) -> dict[str, Any]:
-    """最終検証用データでの関門の評価。全条件を満たし、gate.json が承認済みのときだけ passed。"""
+             claims_dir: Path | None = None, rejudge_dir: Path | None = None) -> dict[str, Any]:
+    """最終検証用データでの関門の評価。全条件を満たし、gate.json が承認済みのときだけ passed。REJUDGE は、判定と再判定の
+    フォルダ（claims_dir・rejudge_dir）からここで確かめる（呼び出し側が確かめた結果は受け取らない。COD-6 r4 P1-8）。"""
     val = [it for it in items if it["split"] == "validation"]
     conf = confusion(val, summ)
     sp = split_problems(items)
     crits = [_crit("G0", not sp, problems=sp), *_row_criteria(conf, gate), _report_criteria(val, summ, gate), _bias(conf, gate),
-             *_pilot(val, conf, gate), _rejudge(summ, rejudge, gate), *_labels(val, manifest, summ, gate), _binding(summ, manifest)]
+             *_pilot(val, conf, gate), _rejudge(summ, claims_dir, rejudge_dir, gate), *_labels(val, manifest, summ, gate), _binding(summ, manifest)]
     approved = bool(gate.get("approved_by"))
     return {"passed": approved and all(c["met"] for c in crits), "gate_approved": approved, "criteria": crits,
             "confusion": conf, "binding": summ.get("binding"), "gate_sha256": _sha(json.dumps(gate, sort_keys=True).encode()),
@@ -441,7 +450,7 @@ def verify(result: dict[str, Any], claims_dir: Path, items: list[dict[str, Any]]
     """B2: result.json を、生の判定記録（再判定のフォルダも）から集計し直した結果と照合する。"""
     manifest = json.loads((claims_dir / "manifest.json").read_text(encoding="utf-8"))
     summ = cj.aggregate(claims_dir)
-    again = evaluate(items, summ, manifest, gate, load_rejudge(claims_dir, rejudge_dir) if rejudge_dir else None)
+    again = evaluate(items, summ, manifest, gate, claims_dir, rejudge_dir)
     out = []
     # 今の較正データ（本文）に対する判定か（COD-6 P8。編集・原文を変えたのに古い判定を使わない）
     val = {it["id"]: it for it in items if it["split"] == "validation"}
@@ -548,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
         rejudge = Path(a.rejudge) if a.rejudge else None
         if a.cmd == "evaluate":
             manifest = json.loads((claims / "manifest.json").read_text(encoding="utf-8"))
-            res = evaluate(items, cj.aggregate(claims), manifest, load_gate(), load_rejudge(claims, rejudge) if rejudge else None)
+            res = evaluate(items, cj.aggregate(claims), manifest, load_gate(), claims, rejudge)
             res["evidence"] = evidence(claims, rejudge)
             Path(a.result).write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(json.dumps({"passed": res["passed"], "unmet": [c["id"] for c in res["criteria"] if not c["met"]]}, ensure_ascii=False))

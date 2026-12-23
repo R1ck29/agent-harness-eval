@@ -1,8 +1,9 @@
 """試験用の偽判定役（モデルもコマンドも呼ばない）。予算の承認の免除を受けられるのは、この 2 つの型だけ（COD-6 r3 P1-2）。
 
 任意の関数を「偽」として登録する入口は置かない（登録できると、実判定役のコマンドを登録して免除を受けられる）。偽判定役は
-決まった方式（mode）とデータだけを持ち、呼び出し可能オブジェクトを受け取らない。judge_budget.is_verified_fake は型の完全一致で
-確かめるので、派生クラスや fake 属性の自己申告は偽判定役にならない。
+決まった方式（mode）とデータだけを持ち、呼び出し可能オブジェクトを受け取らない（文字列も str そのものだけ。派生クラスはメソッドで
+コマンドを呼べる。COD-6 r4）。judge_budget.is_verified_fake は型の同一性（is）で確かめるので、派生クラス・fake 属性の自己申告・
+等価比較を上書きした型は偽判定役にならない。
 """
 from __future__ import annotations
 
@@ -14,6 +15,11 @@ BLIND_MODES = ("prefer-candidate", "prefer-baseline", "prefer-a", "tie", "invali
 CLAIM_MODES = ("all-pass", "all-fail", "invalid", "unknown")
 
 
+def _require_plain_str(*values: Any) -> None:
+    if any(type(v) is not str for v in values):
+        raise TypeError("偽判定役の方式・識別子は文字列（str そのもの）だけです")
+
+
 @dataclass(frozen=True)
 class BlindFake:
     """ブラインド比較の偽判定。arm_a: (項目 id, A 側の腕) の組（prefer-candidate / prefer-baseline だけが見る）。"""
@@ -21,6 +27,7 @@ class BlindFake:
     arm_a: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        _require_plain_str(self.mode)
         if self.mode not in BLIND_MODES:
             raise ValueError(f"未知の偽判定の方式です: {self.mode}")
         if type(self.arm_a) is not tuple or any(type(x) is not tuple or [type(v) for v in x] != [str, str] for x in self.arm_a):
@@ -44,6 +51,7 @@ class ClaimFake:
     tag: str = ""
 
     def __post_init__(self) -> None:
+        _require_plain_str(self.mode, self.tag)
         if self.mode not in CLAIM_MODES:
             raise ValueError(f"未知の偽判定の方式です: {self.mode}")
 

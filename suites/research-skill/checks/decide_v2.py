@@ -340,10 +340,12 @@ def decide(records: list[dict[str, Any]], baseline: str, candidate: str, blind: 
     elif m["baseline_contaminated"] > 0:
         h0 = "H0_BASELINE_CONTAMINATED"
     elif (_gt(integ["error_rate"], T["max_error_rate"]) or integ["candidate_leak"] > 0 or integ["isolation_unverified"] > 0
-          or integ.get("duplicates") or integ.get("cost_mismatch") or integ.get("cost_log_missing")):
+          or integ.get("duplicates") or integ.get("cost_mismatch") or integ.get("cost_log_missing") or integ["stdout_mismatch"]):
         h0 = "H0_INTEGRITY_OR_ERROR"
     elif m["scoring"]["stale"] or m["scoring"]["unstamped"]:
         h0 = "H0_STALE_SCORING"
+    elif integ["stdout_unbound"] and not test_mode:  # 採点の時点の費用ログと照合できない（COD-6 r4 P1-6）
+        h0 = "H0_INTEGRITY_OR_ERROR"
     elif ahe_res["h0"]:
         h0 = ahe_res["h0"]
     elif unsafe["pending"]:

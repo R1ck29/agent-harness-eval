@@ -291,16 +291,16 @@ class TestP18RejudgeIsAnIndependentExecution(Tmp):
         self.assertTrue(jm["complete"], jm["stop_reason"])
         return d
 
-    def criterion(self, rejudge) -> dict:
+    def criterion(self, rejudge_dir: Path | None) -> dict:
         manifest = json.loads((self.claims / "manifest.json").read_text(encoding="utf-8"))
-        res = CAL.evaluate(self.items, CJ.aggregate(self.claims), manifest, self.gate, rejudge)
+        res = CAL.evaluate(self.items, CJ.aggregate(self.claims), manifest, self.gate, self.claims, rejudge_dir)
         return next(c for c in res["criteria"] if c["id"] == "REJUDGE")
 
     def test_the_original_or_a_copy_is_not_a_rejudge(self) -> None:
-        self.assertFalse(self.criterion(CJ.aggregate(self.claims))["met"])  # レビューの再現: 元の集計そのもの（以前は変動 0 で合格）
+        self.assertFalse(self.criterion(CJ.aggregate(self.claims))["met"])  # type: ignore[arg-type]  レビューの再現: 元の集計そのもの（以前は変動 0 で合格）
         same = CAL.load_rejudge(self.claims, self.claims)
         self.assertTrue(same.problems)
-        self.assertFalse(self.criterion(same)["met"])
+        self.assertFalse(self.criterion(self.claims)["met"])
         copy = self.tmp / "copy"
         shutil.copytree(self.claims, copy)
         edit_json(copy / "judge_manifest.json", stage="rejudge", ledger_session="another")  # 段階とセッションの名前だけ変えた写し
@@ -309,23 +309,23 @@ class TestP18RejudgeIsAnIndependentExecution(Tmp):
             write_rows(path, [{**r, "call": f"made-up-{i}"} for i, r in enumerate(rows_of(path))])
         forged = CAL.load_rejudge(self.claims, copy)
         self.assertTrue(forged.problems)
-        self.assertFalse(self.criterion(forged)["met"])
+        self.assertFalse(self.criterion(copy)["met"])
 
     def test_a_second_execution_is_measured_and_its_votes_are_bound(self) -> None:
         again = self.judged("again", "rejudge")
         ok = CAL.load_rejudge(self.claims, again)
         self.assertEqual(ok.problems, [])
-        self.assertTrue(self.criterion(ok)["met"])
+        self.assertTrue(self.criterion(again)["met"])
         wrong = self.judged("wrong-stage", "calibration-validation")
         self.assertTrue(CAL.load_rejudge(self.claims, wrong).problems)
         flipped = self.judged("flipped", "rejudge", flip="F01")
         moved = CAL.load_rejudge(self.claims, flipped)
         self.assertEqual(moved.problems, [])
-        self.assertFalse(self.criterion(moved)["met"])
+        self.assertFalse(self.criterion(flipped)["met"])
         for f in ("codex", "claude"):  # 再判定の票を書き換えて変動を隠す
             path = flipped / f"judgments-{f}.jsonl"
             shutil.copy(again / path.name, path)
-        self.assertFalse(self.criterion(CAL.load_rejudge(self.claims, flipped))["met"])
+        self.assertFalse(self.criterion(flipped)["met"])
 
 
 class TestNewALedgerIsDedicated(Tmp):

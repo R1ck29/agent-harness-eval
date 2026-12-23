@@ -594,8 +594,13 @@ def missing_facts(text: str, facts: list[tuple[str, re.Pattern[str]]]) -> list[s
 # 費用の刻印（COD-6 P6）: 採点の時点の試行レコード（TRIAL_RECORD）の cost_usd も刻む（cost=<repr(float)> / none / norecord）。
 # summarize_research_run.py は正式な採否の前に、全有効試行（負課題を含む）の費用の根拠がこの刻印と一致することを照合する
 # （採点の後に trials.jsonl・stdout.jsonl の費用を書き換えると H0 になる）。
+# 費用ログの刻印（COD-6 r4 P1-6）: 採点の時点の stdout.jsonl の SHA-256（先頭 32 桁）も刻む（stdout=<32 桁> / none）。費用だけの
+# 刻印では、同じ費用の途中の result までに切り詰めたログを見分けられない。隔離した採点からは試行ルートの stdout.jsonl が見えない
+# ので、AHE が試行レコードの meta.stdout_sha256 で渡した値を使う。渡されなければ none で、正式な採否には使えない（H0）。
 SCORING_FILE = re.compile(r"^(?:research_check_lib|check_[a-z_]+)\.py$")
-STAMP = re.compile(r"\[scoring=([0-9a-f]{16}) report=([0-9a-f]{64}|none)(?: cost=([0-9][0-9eE.+-]*|none|norecord))?\]")
+STAMP = re.compile(r"\[scoring=([0-9a-f]{16}) report=([0-9a-f]{64}|none)(?: cost=([0-9][0-9eE.+-]*|none|norecord))?"
+                   r"(?: stdout=([0-9a-f]{32}|none))?\]")
+STDOUT_DIGITS = 32  # AHE が reason に残す 200 字に、他の刻印と理由も収めるため
 
 
 def scoring_version(checks_dir: Path | None = None) -> str:
@@ -621,17 +626,25 @@ def cost_evidence(rec: dict[str, Any]) -> str:
     return "none"
 
 
-def _recorded_cost() -> str:
+def stdout_evidence(rec: dict[str, Any]) -> str:
+    """費用ログの刻印の値: 試行レコードの meta.stdout_sha256 の先頭 32 桁。なければ none。"""
+    v = (rec.get("meta") or {}).get("stdout_sha256")
+    return v[:STDOUT_DIGITS] if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) else "none"
+
+
+def _recorded_evidence() -> tuple[str, str]:
+    """採点の時点の試行レコード（TRIAL_RECORD）の (費用, 費用ログの SHA-256)。"""
     path = os.environ.get("TRIAL_RECORD")
     try:
-        return cost_evidence(json.loads(Path(path).read_text(encoding="utf-8"))) if path else "norecord"
+        rec = json.loads(Path(path).read_text(encoding="utf-8")) if path else None
+        return (cost_evidence(rec), stdout_evidence(rec)) if rec is not None else ("norecord", "none")
     except (OSError, ValueError, AttributeError):
-        return "norecord"
+        return "norecord", "none"
 
 
 def stamp(workdir: Path | None = None) -> str:
-    return (f"[scoring={scoring_version()} report={report_sha256(workdir or Path.cwd()) or 'none'} "
-            f"cost={_recorded_cost()}]")
+    cost, stdout = _recorded_evidence()
+    return f"[scoring={scoring_version()} report={report_sha256(workdir or Path.cwd()) or 'none'} cost={cost} stdout={stdout}]"
 
 
 def parse_stamp(reason: str | None) -> tuple[str, str | None] | None:
@@ -646,6 +659,12 @@ def parse_cost_stamp(reason: str | None) -> str | None:
     """grader_results の reason の費用の刻印（cost= の値）。刻印がない・費用の欄がない旧形式なら None。"""
     m = STAMP.search(reason or "")
     return m.group(3) if m else None
+
+
+def parse_stdout_stamp(reason: str | None) -> str | None:
+    """grader_results の reason の費用ログの刻印（stdout= の値）。刻印がない・欄がない・none なら None。"""
+    m = STAMP.search(reason or "")
+    return None if m is None or m.group(4) == "none" else m.group(4)
 
 
 def finish(problems: list[str]) -> int:

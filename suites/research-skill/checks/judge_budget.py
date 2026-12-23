@@ -17,6 +17,10 @@
 - 台帳のファイル（COD-6 r3）: 専用の通常ファイルだけを使う。判定の入出力と同じ名前・判定のフォルダの中・ハードリンク・通常
   ファイルでないもの（/dev/null など）・台帳でない内容は拒む（判定の出力の消去と一緒に過去の支出が消えるため）。実判定役は
   judge_budget.json の ledger に登録した 1 つの台帳だけを使う（新しいファイルを選ぶと支出が 0 に戻るため。null のあいだは拒む）。
+  判定の後の照合（集計・再判定）も、登録した台帳の呼び出しだけを証拠にする（registered_calls。写しは認めない。COD-6 r4）。
+- 呼び出しと入力の結びつけ（COD-6 r4 P1-4・P1-8）: charge は判定役に渡すプロンプトの SHA-256 も残す。集計は、今の入力から作り
+  直したプロンプトと照合する（判定の後に本文を入れ替えると合わない）。
+- 判定の出力（COD-6 r4 NEW-a）: 出力の名前がリンクなどの別名なら、何も開かず消さずに拒む（require_plain_outputs）。
 """
 from __future__ import annotations
 
@@ -28,7 +32,7 @@ import uuid
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2]))
@@ -104,8 +108,9 @@ def price_family(family: str, model: str | None = None) -> str:
 
 
 def is_verified_fake(fn: Any) -> bool:
-    """予算の免除を認める偽判定役か（型の完全一致。属性の自己申告・派生クラス・関数は認めない）。"""
-    return type(fn) in fake_judges.FAKE_TYPES
+    """予算の免除を認める偽判定役か（型の同一性。属性の自己申告・派生クラス・関数は認めない）。== や in で比べると、型の型が
+    等価比較を上書きした包みを偽判定役と取り違える（COD-6 r4 P1-2・NEW-c）。"""
+    return any(type(fn) is t for t in fake_judges.FAKE_TYPES)
 
 
 def _up(x: Decimal) -> Decimal:
@@ -141,6 +146,33 @@ _JUDGE_FILES = re.compile(r"^(?:judgments-.*\.jsonl|(?:judge_)?manifest\.json|(?
 
 def raw_sha256(raw: str | None) -> str:
     return hashlib.sha256((raw or "").encode("utf-8")).hexdigest()
+
+
+def registered_ledger() -> Path | None:
+    """judge_budget.json に登録した台帳（承認済みで絶対パスのときだけ）。なければ None。"""
+    b = load_budget()
+    reg = b.get("ledger")
+    return Path(reg).resolve() if b.get("approved_by") and reg and Path(reg).is_absolute() else None
+
+
+def registered_calls(ledger: Any) -> dict[str, dict[str, Any]]:
+    """結果に記録された台帳（ledger）が登録した台帳そのものなら、その呼び出し。違えば ValueError（台帳の写しを書き換えても、
+    別の実行や別の入力の証拠にはならない。COD-6 r4 P1-4・P1-8）。"""
+    reg = registered_ledger()
+    if reg is None or not ledger or Path(str(ledger)).resolve() != reg:
+        raise ValueError(f"judge_budget.json に登録した台帳の判定ではありません（登録 {reg}、記録 {ledger}）")
+    return read_calls(reg)
+
+
+def require_plain_outputs(judge_dir: Path, families: Iterable[str], manifest: str) -> None:
+    """判定の出力（judgments-<系統>.jsonl と manifest）が、判定のフォルダの直下の、別名のない通常ファイル（か、まだない名前）か。
+    リンクを開くと指す先（台帳など）を消すので、出力を 1 つも触る前に呼ぶ（COD-6 r4 NEW-a）。"""
+    root = judge_dir.resolve()
+    for name in (*(f"judgments-{f}.jsonl" for f in families), manifest):
+        out = judge_dir / name
+        if (out.is_symlink() or out.resolve() != root / name
+                or (out.exists() and (not out.is_file() or out.stat().st_nlink > 1))):
+            raise ValueError(f"判定の出力 {name} が別名（リンク・フォルダの外）か通常ファイルではありません。何も消さずに止めます")
 
 
 def read_calls(path: Path) -> dict[str, dict[str, Any]]:
@@ -258,11 +290,13 @@ class Ledger:
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    def charge(self, family: str, item: str, vote: int, usd: Decimal, identity: str | None = None) -> str:
-        """判定役を呼ぶ前に費用を記録し、呼び出しの id を返す（呼び出しが例外や強制終了で終わっても費用が残る。COD-6 r3 P1-1）。"""
+    def charge(self, family: str, item: str, vote: int, usd: Decimal, identity: str | None = None, prompt: str | None = None) -> str:
+        """判定役を呼ぶ前に費用を記録し、呼び出しの id を返す（呼び出しが例外や強制終了で終わっても費用が残る。COD-6 r3 P1-1）。
+        prompt は判定役に渡す文面で、SHA-256 だけを残す（COD-6 r4 P1-4）。"""
         call = uuid.uuid4().hex
         self._append({"call": call, "stage": self.stage, "family": family, "identity": identity, "item": item, "vote": vote,
-                      "usd": str(usd), "session": self.session, "test_mode": self.test_mode})
+                      "usd": str(usd), "session": self.session, "test_mode": self.test_mode,
+                      "prompt_sha256": None if prompt is None else raw_sha256(prompt)})
         return call
 
     def settle(self, call: str, ok: bool, raw: str | None) -> None:
