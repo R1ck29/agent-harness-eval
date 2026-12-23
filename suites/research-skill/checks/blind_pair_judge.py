@@ -23,6 +23,10 @@
               腕の本文は実行フォルダの report.md から作り直して照合し、票は生の応答（実判定役は台帳に残した応答の SHA-256 も）
               と照合する（COD-6 r3 P1-4）。実行フォルダ（prepare の --run）と台帳は集計のときにも必要。実判定役の票は、今の
               blind_items.jsonl から作り直したプロンプトも、登録した台帳の呼び出しの記録と照合する（COD-6 r4 P1-4）。
+  judge・aggregate の前の照合（COD-6 r6。_check_prepared）: 対応表の組は、実行フォルダの (課題, 試行) を重複なく過不足なく覆い
+              （skipped_pairs を含む）、各項目の評価基準と依頼文は RUBRIC と課題 YAML から作り直した文面と一致すること。
+              準備（blind_items.jsonl・key_secret.json・provenance.json の全体）と判定役は、台帳の呼び出しごとの記録とも照合する
+              （判定の後に由来を書き換えた・判定役を外した結果は使わない）。
 
 使い方は suites/research-skill/README.md を参照。実行は harness_eval run --keep all（合格試行の workdir を残す）が前提。
 """
@@ -128,6 +132,18 @@ def _task_prompt(tasks_dir: Path, task_id: str) -> str:
     return str(yaml.safe_load((tasks_dir / f"{task_id}.yaml").read_text(encoding="utf-8"))["prompt"])
 
 
+def _masked_prompt(task: str, terms: list[str], tasks_dir: Any) -> str:
+    """判定役に渡す（伏せた後の）依頼文。スイートの課題は必ずスイートの YAML から作り、tasks_dir はスイートにない課題（ライブ手動枠）
+    にだけ使う（対応表の tasks_dir を書き換えて、正式な課題の依頼文を替えられないように。COD-6 r6）。"""
+    suite = SUITE / "tasks"
+    return mask(_task_prompt(suite if (suite / f"{task}.yaml").is_file() else Path(str(tasks_dir)), task), terms, [])
+
+
+def _trial_numbers(seen: set[tuple[str, str, int]], task: str, arms: tuple[str, str]) -> list[int]:
+    """課題の試行番号（どちらかの腕に記録があるもの。エラー・無効の試行も数え、黙って落とさない）。"""
+    return sorted({n for (t, p, n) in seen if t == task and p in arms})
+
+
 def _pair_texts(run_dir: Path, recs: dict[str, dict[str, Any]], terms: list[str]) -> dict[str, str]:
     """腕 → 判定役に渡す（伏せた後の）本文。prepare が書き、aggregate が同じ手順で作り直して照合する（COD-6 r3 P1-4）。"""
     paths = [str(run_dir), str(run_dir.resolve())] + [p for r in recs.values()
@@ -138,14 +154,13 @@ def _pair_texts(run_dir: Path, recs: dict[str, dict[str, Any]], terms: list[str]
 
 def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int = 0,
             tasks: tuple[str, ...] = POS, tasks_dir: Path = SUITE / "tasks") -> dict[str, Any]:
+    judge_budget.require_plain_files(out, PREPARED)  # 出力の別名（台帳へのリンクなど）を、何も変えずに拒む（COD-6 r6）
     seen, trials = _trials(run_dir)
     terms = [baseline, candidate]
     pairs, skipped, items = [], [], []
     provenance: dict[str, dict[str, Any]] = {}
     for task in tasks:
-        # エラー・無効の試行の番号も数える（両腕ともエラーの組を黙って落とさず skipped_pairs に入れる）
-        nums = sorted({n for (t, p, n) in seen if t == task and p in (baseline, candidate)})
-        for n in nums:
+        for n in _trial_numbers(seen, task, (baseline, candidate)):
             recs = {arm: trials.get((task, pid, n)) for arm, pid in (("baseline", baseline), ("candidate", candidate))}
             files = {arm: Path(r["trial_dir"]) / "workdir" / "report.md" if r else None for arm, r in recs.items()}
             bad = [arm for arm, f in files.items() if f is None or not f.is_file()]
@@ -166,7 +181,7 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
                           "language_mismatch": _japanese(text["baseline"]) != _japanese(text["candidate"]),
                           # 判定役に渡す（伏せた後の）本文の SHA-256。aggregate が各項目の A・B と照合する（COD-6 P4）
                           "text_sha256": {arm: _text_sha(text[arm]) for arm in text}})
-            prompt = mask(_task_prompt(tasks_dir, task), terms, [])
+            prompt = _masked_prompt(task, terms, tasks_dir)
             for order, (a, b) in (("AB", ("baseline", "candidate")), ("BA", ("candidate", "baseline"))):
                 items.append({"pair": pair, "order": order, "a": a, "b": b, "task_prompt": prompt,
                               "report_a": text[a], "report_b": text[b]})
@@ -181,27 +196,30 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
     out.mkdir(parents=True, exist_ok=True)
     for stale in [*out.glob("judgments-*.jsonl"), out / MANIFEST]:  # 古い対応表に対する判定は誤って復号されるので残さない
         stale.unlink(missing_ok=True)
-    key = {"run_dir": str(run_dir), "baseline": baseline, "candidate": candidate, "tasks": list(tasks), "seed": seed, "pairs": pairs,
+    key = {"run_dir": str(run_dir), "baseline": baseline, "candidate": candidate, "tasks": list(tasks), "tasks_dir": str(tasks_dir),
+           "seed": seed, "pairs": pairs,
            "skipped_pairs": skipped, "items": {}}
-    with (out / "blind_items.jsonl").open("w", encoding="utf-8") as fh:
-        for i, it in enumerate(items, 1):
-            iid = f"item_{i:03d}"
-            key["items"][iid] = {k: it[k] for k in ("pair", "order", "a", "b")}
-            fh.write(json.dumps({"id": iid, "task_prompt": it["task_prompt"], "rubric": RUBRIC,
+    lines = []
+    for i, it in enumerate(items, 1):
+        iid = f"item_{i:03d}"
+        key["items"][iid] = {k: it[k] for k in ("pair", "order", "a", "b")}
+        lines.append(json.dumps({"id": iid, "task_prompt": it["task_prompt"], "rubric": RUBRIC,
                                  "report_a": it["report_a"], "report_b": it["report_b"]}, ensure_ascii=False) + "\n")
+    judge_budget.write_output(out / "blind_items.jsonl", "".join(lines))
     key["items_sha256"] = _sha256(out / "blind_items.jsonl")
-    (out / "key_secret.json").write_text(json.dumps(key, ensure_ascii=False, indent=2), encoding="utf-8")
+    judge_budget.write_output(out / "key_secret.json", json.dumps(key, ensure_ascii=False, indent=2))
     run_ids = sorted({str(r.get("run_id")) for r in trials.values() if r.get("run_id")})
     manifest = {"run_ids": run_ids, "trials": provenance, "items_sha256": key["items_sha256"],
                 "key_sha256": _sha256(out / "key_secret.json"),
                 "rubric_sha256": rubric_sha256(),
                 "scoring_version": summary.lib.scoring_version()}
-    (out / PROVENANCE).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    judge_budget.write_output(out / PROVENANCE, json.dumps(manifest, ensure_ascii=False, indent=2))
     return {"pairs": len(pairs), "items": len(items), "skipped_pairs": len(skipped),
             "language_mismatch": sum(p["language_mismatch"] for p in pairs)}
 
 
 PROVENANCE = "provenance.json"
+PREPARED = ("blind_items.jsonl", "key_secret.json", PROVENANCE)
 
 
 def rubric_sha256() -> str:
@@ -305,8 +323,9 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
         ledger.require_outside(blind_dir)  # 下で出力を消す前に確かめる
     judge_budget.require_plain_outputs(blind_dir, judges, MANIFEST)
     prices = judge_registry.pricing(judges, registry)
+    _check_prepared(blind_dir, _read_key(blind_dir))  # 書き換えた評価基準・依頼文・対応表では 1 回も呼ばない（COD-6 r6）
     sha = _sha256(blind_dir / "blind_items.jsonl")
-    key_sha = _sha256(blind_dir / "key_secret.json") if (blind_dir / "key_secret.json").is_file() else None
+    key_sha = _sha256(blind_dir / "key_secret.json")
     items = [json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
     (blind_dir / MANIFEST).unlink(missing_ok=True)  # 途中で失敗したら集計できないようにする
     for family in judges:
@@ -319,6 +338,7 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
     counts = {f: 0 for f in judges}
     calls = 0
     identities = {f: getattr(run, "identity", None) for f, run in judges.items()}
+    start = _prepared(blind_dir, identities)
     try:
         if stop:
             raise BudgetStop(stop)
@@ -327,11 +347,8 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
                 for it in items:
                     call = None
                     if ledger is not None:
-                        usd = _call_usd(prices[family], it)
-                        why = ledger.allows(usd)
-                        if why:
-                            raise BudgetStop(why)
-                        call = ledger.charge(family, it["id"], 1, usd, identities[family], judge_prompt(it))  # 呼ぶ前に費用を記録する
+                        call = ledger.charge(family, it["id"], 1, _call_usd(prices[family], it), identities[family],
+                                             judge_prompt(it), start)  # 呼ぶ前に費用を確保する
                     raw = run(it) or ""
                     verdict = parse_winner(raw)
                     if ledger is not None and call is not None:
@@ -341,7 +358,7 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
                                          "identity": identities[family], "items_sha256": sha, "key_sha256": key_sha, "rubric_sha256": rubric_sha256()},
                                         ensure_ascii=False) + "\n")
                     counts[family] += 1
-    except BudgetStop as e:
+    except (BudgetStop, judge_budget.BudgetExceeded) as e:
         stop = str(e)
     (blind_dir / MANIFEST).write_text(json.dumps({
         "items_sha256": sha, "key_sha256": key_sha, "rubric_sha256": rubric_sha256(), "families": sorted(judges),
@@ -365,10 +382,10 @@ SCORE = {"candidate": Fraction(1), "tie": Fraction(1, 2), "baseline": Fraction(0
 
 
 def _check_vote(j: dict[str, Any], family: str, manifest: dict[str, Any], calls: dict[str, dict[str, Any]] | None,
-                prompt: str) -> str | None:
+                prompt: str, start: dict[str, Any]) -> str | None:
     """票が生の応答と結びついているか（COD-6 r3 P1-4）。判定は応答から読み直し、実判定役の応答は台帳に残した呼び出し（系統・
     判定役・項目・段階・セッション・プロンプトと応答の SHA-256）と照合する（判定の記録だけの書き換え・判定した本文の入れ替えを
-    拒む）。prompt は今の項目から作り直した文面。問題があればその理由。"""
+    拒む）。prompt は今の項目から作り直した文面、start は今の準備のファイルと判定役（COD-6 r6）。問題があればその理由。"""
     raw, identity = j.get("raw"), (manifest.get("judges") or {}).get(family)
     if not isinstance(raw, str) or parse_winner(raw) != j.get("verdict"):
         return "判定が生の応答と一致しません"
@@ -378,9 +395,9 @@ def _check_vote(j: dict[str, Any], family: str, manifest: dict[str, Any], calls:
         return None
     want = {"family": family, "identity": identity, "item": j.get("id"), "vote": 1, "stage": STAGE,
             "session": manifest.get("ledger_session"), "raw_sha256": judge_budget.raw_sha256(raw),
-            "prompt_sha256": judge_budget.raw_sha256(prompt)}
+            "prompt_sha256": judge_budget.raw_sha256(prompt), "prepared": start}
     entry = calls.get(str(j.get("call"))) or {}
-    return None if entry and all(entry.get(k) == v for k, v in want.items()) else "生の応答・判定した本文が台帳の呼び出しの記録と一致しません"
+    return None if entry and all(entry.get(k) == v for k, v in want.items()) else "生の応答・判定した本文・準備（由来・判定役）が台帳の呼び出しの記録と一致しません"
 
 
 def _ledger_calls(manifest: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
@@ -399,6 +416,7 @@ def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
     out: dict[str, dict[str, tuple[str | None, bool]]] = {}
     manifest = _manifest(blind_dir)
     calls = _ledger_calls(manifest)
+    start = _prepared(blind_dir, manifest.get("judges") or {})
     prompts = {it["id"]: judge_prompt(it) for it in
                (json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip())}
     for family in families:
@@ -424,7 +442,7 @@ def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
             v = j.get("verdict")
             if v not in ("A", "B", "TIE", "INVALID"):
                 raise ValueError(f"{f.name}: 形式外の票です: {iid} {v!r}")
-            why = _check_vote(j, family, manifest, calls, prompts[iid])
+            why = _check_vote(j, family, manifest, calls, prompts[iid], start)
             if why:
                 raise ValueError(f"{f.name}: {iid}: {why}")
             k = key["items"][iid]
@@ -440,6 +458,18 @@ def _kappa(a: list[str], b: list[str]) -> float | None:
     po = Fraction(sum(x == y for x, y in zip(a, b, strict=True)), len(a))
     pe = sum(Fraction(a.count(c), len(a)) * Fraction(b.count(c), len(b)) for c in cats)
     return None if pe == 1 else float((po - pe) / (1 - pe))
+
+
+def _prepared(blind_dir: Path, judges: dict[str, Any]) -> dict[str, Any]:
+    """台帳の呼び出しに残す、判定を始めたときの準備（prepare の出力の SHA-256 と、系統 → 判定役。COD-6 r6）。"""
+    return {**{name: _sha256(blind_dir / name) for name in PREPARED}, "judges": judges}
+
+
+def _read_key(blind_dir: Path) -> dict[str, Any]:
+    missing = [n for n in PREPARED if not (blind_dir / n).is_file()]
+    if missing:
+        raise ValueError(f"{missing} がありません（prepare が完了していません）")
+    return json.loads((blind_dir / "key_secret.json").read_text(encoding="utf-8"))
 
 
 def _manifest(blind_dir: Path) -> dict[str, Any]:
@@ -465,29 +495,35 @@ def _check_hashes(blind_dir: Path, key: dict[str, Any]) -> list[str]:
 
 
 def _check_key(blind_dir: Path, key: dict[str, Any], manifest: dict[str, Any]) -> None:
-    """対応表（key_secret.json）が prepare の書いたものか、判定した項目と形が合うか（COD-6 P4: 復号の割り当てを入れ替えると
-    勝率が逆になるため、集計の前に結びつきを確かめる）。"""
-    key_sha = _sha256(blind_dir / "key_secret.json")
-    prov_path = blind_dir / PROVENANCE
-    if not prov_path.is_file():
-        raise ValueError(f"{PROVENANCE} がありません（prepare の由来と対応表のハッシュを照合できません）")
-    prov = json.loads(prov_path.read_text(encoding="utf-8"))
-    if prov.get("items_sha256") != key["items_sha256"]:
-        raise ValueError(f"{PROVENANCE} は別の prepare のものです（items_sha256 が一致しません）")
-    if not (prov.get("key_sha256") == manifest.get("key_sha256") == key_sha):
-        raise ValueError("key_secret.json が prepare・judge のときと一致しません（key_sha256。対応表の書き換え）")
-    if not (prov.get("rubric_sha256") == manifest.get("rubric_sha256") == rubric_sha256()):
-        raise ValueError("評価基準（RUBRIC・OUTPUT_RULE）が prepare・judge のときと一致しません（rubric_sha256）")
-    items = {}
-    for line in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            it = json.loads(line)
-            items[it["id"]] = it
+    """judge のときの対応表・評価基準が今のものか確かめてから、prepare の結びつきを確かめる（COD-6 P4: 復号の割り当てを入れ替えると
+    勝率が逆になる）。"""
+    if manifest.get("key_sha256") != _sha256(blind_dir / "key_secret.json"):
+        raise ValueError("key_secret.json が judge のときと一致しません（key_sha256。対応表の書き換え）")
+    if manifest.get("rubric_sha256") != rubric_sha256():
+        raise ValueError("評価基準（RUBRIC・OUTPUT_RULE）が judge のときと一致しません（rubric_sha256）")
+    _check_prepared(blind_dir, key)
+
+
+def _check_prepared(blind_dir: Path, key: dict[str, Any]) -> None:
+    """対応表（key_secret.json）と項目が prepare の書いたもので、判定した項目と形が合い、実行の試行を過不足なく覆うか。判定の前と
+    集計の前の両方で確かめる（COD-6 P4・r6）。"""
+    prov = json.loads((blind_dir / PROVENANCE).read_text(encoding="utf-8"))
+    if not (prov.get("items_sha256") == key.get("items_sha256") == _sha256(blind_dir / "blind_items.jsonl")):
+        raise ValueError(f"blind_items.jsonl・key_secret.json・{PROVENANCE} は別の prepare のものです（items_sha256 が一致しません）")
+    if prov.get("key_sha256") != _sha256(blind_dir / "key_secret.json"):
+        raise ValueError("key_secret.json が prepare のときと一致しません（key_sha256。対応表の書き換え）")
+    if prov.get("rubric_sha256") != rubric_sha256():
+        raise ValueError("評価基準（RUBRIC・OUTPUT_RULE）が prepare のときと一致しません（rubric_sha256）")
+    rows = [json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    items = {it["id"]: it for it in rows}
+    pairs = {p["pair"]: p for p in key["pairs"]}
+    if len(items) != len(rows) or len(pairs) != len(key["pairs"]):  # 辞書にまとめると、繰り返した組・項目が 1 つに見える
+        raise ValueError("対応表の基本ペアか blind_items.jsonl の項目が重複しています")
     if set(items) != set(key["items"]):
         raise ValueError("対応表の項目と blind_items.jsonl の項目が一致しません")
-    pairs = {p["pair"]: p for p in key["pairs"]}
     orders: dict[str, list[str]] = {p: [] for p in pairs}
     expect = {"AB": ("baseline", "candidate"), "BA": ("candidate", "baseline")}
+    prompts = {t: _masked_prompt(t, [key["baseline"], key["candidate"]], key.get("tasks_dir")) for t in {p["task"] for p in pairs.values()}}
     for iid, k in key["items"].items():
         p = pairs.get(k.get("pair"))
         if p is None or k.get("order") not in expect or (k.get("a"), k.get("b")) != expect[k["order"]]:
@@ -496,6 +532,8 @@ def _check_key(blind_dir: Path, key: dict[str, Any], manifest: dict[str, Any]) -
         th = p.get("text_sha256") or {}
         if _text_sha(items[iid]["report_a"]) != th.get(k["a"]) or _text_sha(items[iid]["report_b"]) != th.get(k["b"]):
             raise ValueError(f"対応表の割り当てが判定した本文と一致しません: {iid}")
+        if items[iid].get("rubric") != RUBRIC or items[iid].get("task_prompt") != prompts[p["task"]]:
+            raise ValueError(f"判定役に渡す評価基準か依頼文が、RUBRIC・課題 YAML から作り直した文面と一致しません: {iid}")
     bad = sorted(p for p, o in orders.items() if sorted(o) != ["AB", "BA"])
     if bad:
         raise ValueError(f"基本ペアごとに AB と BA が 1 件ずつありません: {bad[:3]}")
@@ -509,7 +547,12 @@ def _check_sources(key: dict[str, Any], prov: dict[str, Any]) -> None:
     run_dir = Path(str(key.get("run_dir") or ""))
     if not key.get("run_dir") or not (run_dir / "trials.jsonl").is_file():
         raise ValueError(f"対応表の腕を照合する実行フォルダがありません: {key.get('run_dir')}")
-    _, trials = _trials(run_dir)
+    seen, trials = _trials(run_dir)
+    listed = [(p["task"], p["trial"]) for p in (*key["pairs"], *key["skipped_pairs"])]
+    expected = {(t, n) for t in key["tasks"] for n in _trial_numbers(seen, t, (key["baseline"], key["candidate"]))}
+    if len(listed) != len(set(listed)) or set(listed) != expected:  # 組を落とす・繰り返すと勝率が変わる（COD-6 r6）
+        raise ValueError(f"対応表の基本ペアが実行の (課題, 試行) と過不足なく 1 対 1 に対応していません（欠け {sorted(expected - set(listed))[:3]}、"
+                         f"余分 {sorted(set(listed) - expected)[:3]}、記載 {len(listed)} 件・実行 {len(expected)} 件）")
     for p in key["pairs"]:
         recs = {arm: trials.get((p["task"], key[arm], p["trial"])) for arm in ("baseline", "candidate")}
         if any(r is None or not (Path(r["trial_dir"]) / "workdir" / "report.md").is_file() for r in recs.values()):
@@ -525,10 +568,7 @@ def _check_sources(key: dict[str, Any], prov: dict[str, Any]) -> None:
 
 
 def aggregate(blind_dir: Path) -> dict[str, Any]:
-    missing = [n for n in ("key_secret.json", "blind_items.jsonl") if not (blind_dir / n).is_file()]
-    if missing:
-        raise ValueError(f"{missing} がありません（prepare が完了していません）")
-    key = json.loads((blind_dir / "key_secret.json").read_text(encoding="utf-8"))
+    key = _read_key(blind_dir)
     families = _check_hashes(blind_dir, key)
     labels = _labels(blind_dir, key, families, _sha256(blind_dir / "key_secret.json"))
     cells = [(fam, p, lab, flip) for fam in families for p, (lab, flip) in labels[fam].items()]
@@ -618,8 +658,7 @@ def main(argv: list[str] | None = None) -> int:
                 judges[fam] = command_judge(cmd, a.timeout_s)
             except ValueError as e:  # 閉じていない引用符など
                 ap.error(f"--judge のコマンドを分けられません（{e}）: {spec}")
-        required = ("blind_items.jsonl", "key_secret.json") if a.fake_judge else ("blind_items.jsonl",)
-        for name in required:
+        for name in PREPARED:
             if not (bd / name).is_file():
                 print(f"判定できません: {name} がありません（prepare が完了していません）", file=sys.stderr)
                 return 2

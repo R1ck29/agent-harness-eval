@@ -144,6 +144,24 @@ def _records(run_dir: Path) -> list[dict[str, Any]]:
     return recs
 
 
+PREPARED = ("items.jsonl", "key_secret.json", "manifest.json")
+
+
+def clear_outputs(out: Path) -> None:
+    """prepare の出力が別名でないことを確かめてから、古い判定を消す（較正の prepare も使う。COD-6 r6）。"""
+    judge_budget.require_plain_files(out, PREPARED)
+    out.mkdir(parents=True, exist_ok=True)
+    for stale in [*out.glob("judgments-*.jsonl"), out / "judge_manifest.json"]:
+        stale.unlink(missing_ok=True)
+
+
+def prepared(claims_dir: Path, judges: dict[str, Any]) -> dict[str, Any]:
+    """台帳の呼び出しに残す、判定を始めたときの準備（prepare の出力・ラベルの SHA-256 と、系統 → 判定役。COD-6 r6）。"""
+    shas = {name: _sha((claims_dir / name).read_bytes()) for name in PREPARED}
+    manifest = json.loads((claims_dir / "manifest.json").read_text(encoding="utf-8"))
+    return {**shas, "labels_sha256": manifest.get("labels_sha256"), "judges": judges}
+
+
 def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int = 0, tasks: tuple[str, ...] = POS + NEG,
             answers_dir: Path = ANSWERS, tasks_dir: Path = SUITE / "tasks") -> dict[str, Any]:
     recs = [r for r in _records(run_dir) if r.get("task_id") in tasks and r.get("profile_id") in (baseline, candidate)
@@ -182,24 +200,23 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
                       "_arm": "baseline" if r["profile_id"] == baseline else "candidate", "_sha": _sha(raw)})
         prov[k] = {**pv, "text_sha256": _sha(raw)}
     random.Random(seed).shuffle(items)
-    out.mkdir(parents=True, exist_ok=True)
-    for stale in [*out.glob("judgments-*.jsonl"), out / "judge_manifest.json"]:
-        stale.unlink(missing_ok=True)
-    with (out / "items.jsonl").open("w", encoding="utf-8") as fh:
-        for i, it in enumerate(items, 1):
-            iid = f"c{i:03d}"
-            key_items[iid] = {"trial": it["_key"], "task": it["task"], "arm": it["_arm"], "text_sha256": it["_sha"]}
-            fh.write(json.dumps({"id": iid, **{k: v for k, v in it.items() if not k.startswith("_")}}, ensure_ascii=False) + "\n")
+    clear_outputs(out)
+    lines = []
+    for i, it in enumerate(items, 1):
+        iid = f"c{i:03d}"
+        key_items[iid] = {"trial": it["_key"], "task": it["task"], "arm": it["_arm"], "text_sha256": it["_sha"]}
+        lines.append(json.dumps({"id": iid, **{k: v for k, v in it.items() if not k.startswith("_")}}, ensure_ascii=False) + "\n")
+    judge_budget.write_output(out / "items.jsonl", "".join(lines))
     key = {"baseline": baseline, "candidate": candidate, "items": key_items, "nonce_seed": secrets.token_hex(16),
            "unjudged": unjudged, "no_report": sorted(no_report)}
-    (out / "key_secret.json").write_text(json.dumps(key, ensure_ascii=False, indent=2), encoding="utf-8")
+    judge_budget.write_output(out / "key_secret.json", json.dumps(key, ensure_ascii=False, indent=2))
     manifest = {"run_ids": sorted({str(r.get("run_id")) for r in recs if r.get("run_id")}), "trials": prov,
                 "items_sha256": _sha((out / "items.jsonl").read_bytes()), "key_sha256": _sha((out / "key_secret.json").read_bytes()),
                 "answers_sha256": {t: _sha(answers_path(t, answers_dir).read_bytes()) for t in tasks},
                 "prompt_version": PROMPT_VERSION, "prompt_sha256": prompt_template_sha256(), "protocol": PROTOCOL,
                 "scoring_version": summary.lib.scoring_version(), "baseline": baseline, "candidate": candidate,
                 "tasks": list(tasks)}
-    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    judge_budget.write_output(out / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return {"items": len(items), "unjudged": len(unjudged), "no_report": len(no_report)}
 
 
@@ -351,6 +368,7 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     for f in judges:
         (claims_dir / f"judgments-{f}.jsonl").write_text("", encoding="utf-8")
     identities = {f: getattr(j, "identity", None) for f, j in judges.items()}
+    start = prepared(claims_dir, identities)
     prior: dict[str, Any] = {}
     for d in reuse or []:
         prior.update(reusable_votes(d, identities, test_mode, answers_dir))
@@ -381,12 +399,9 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     def call(it: dict[str, Any], f: str, vote: int) -> dict[str, str]:
         nonlocal calls, bad, stop
         usd = est(it, f)
-        why = ledger.allows(usd)
-        if why:
-            raise BudgetStop(why)
         a = answers[it["task"]]
         prompt = build_prompt(it, a, nonce(key["nonce_seed"], it["id"], f, vote))
-        charged = ledger.charge(f, it["id"], vote, usd, identities[f], prompt)  # 呼ぶ前に費用を記録する（COD-6 r3 P1-1）
+        charged = ledger.charge(f, it["id"], vote, usd, identities[f], prompt, start)  # 呼ぶ前に費用を確保する（COD-6 r3 P1-1・r6）
         raw = judges[f](prompt, it, a) or ""
         parsed = parse_vote(raw, [r["id"] for r in a["rows"]])
         ledger.settle(charged, parsed is not None, raw)
@@ -411,7 +426,7 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
             for f in judges:
                 for vote in (2, 3):
                     call(it, f, vote)
-    except BudgetStop as e:
+    except (BudgetStop, judge_budget.BudgetExceeded) as e:
         stop = str(e)
     else:
         stop = None
@@ -493,6 +508,7 @@ def vote_binding_problems(claims_dir: Path) -> list[str]:
     items = {it["id"]: it for it in _items(claims_dir)}
     answers = {t: load_answers(t) for t in {it["task"] for it in items.values()}}
     out = _coverage_problems(claims_dir, jm, items, answers)
+    start = prepared(claims_dir, jm.get("judges") or {})
     for f in jm["families"]:
         for j in _judgments(claims_dir, f):
             raw, it = j.get("raw"), items[j["id"]]
@@ -500,13 +516,25 @@ def vote_binding_problems(claims_dir: Path) -> list[str]:
             prompt = build_prompt(it, a, nonce(seed, it["id"], f, j["vote"]))
             want = {"family": f, "identity": (jm.get("judges") or {}).get(f), "item": j["id"], "vote": j["vote"], "stage": jm["stage"],
                     "session": jm["ledger_session"], "raw_sha256": judge_budget.raw_sha256(raw),
-                    "prompt_sha256": judge_budget.raw_sha256(prompt)}
+                    "prompt_sha256": judge_budget.raw_sha256(prompt), "prepared": start}
             entry = calls.get(str(j.get("call"))) or {}
             if not isinstance(raw, str) or parse_vote(raw, [r["id"] for r in a["rows"]]) != j.get("parsed"):
                 out.append(f"{f}/{j['id']}/{j['vote']}: 票が生の応答と一致しません")
             elif any(entry.get(k) != v for k, v in want.items()):
                 out.append(f"{f}/{j['id']}/{j['vote']}: 票が台帳の呼び出しの記録と一致しません")
     return out
+
+
+def registered_labels(claims_dir: Path) -> str | None:
+    """判定を始める前に、登録した台帳の全部の票の呼び出しに残したラベルの SHA-256。1 つに決まらなければ None（COD-6 r6: 判定の後に
+    manifest.json のラベルのハッシュを書き換えても、台帳とは合わない）。"""
+    jm = json.loads((claims_dir / "judge_manifest.json").read_text(encoding="utf-8"))
+    try:
+        calls = judge_budget.registered_calls(jm.get("ledger"))
+    except ValueError:
+        return None
+    shas = {((calls.get(c) or {}).get("prepared") or {}).get("labels_sha256") for c in vote_calls(claims_dir)}
+    return shas.pop() if len(shas) == 1 else None
 
 
 def vote_calls(claims_dir: Path) -> set[str]:

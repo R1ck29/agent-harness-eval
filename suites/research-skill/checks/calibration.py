@@ -5,10 +5,12 @@
   template（作り方の型。分割をまたいで共有しない）, base（原文の report.md。スイートからの相対パス）, edits（["replace", 旧, 新] /
   ["append", 文]。旧はちょうど 1 回現れること）, labels（行 → PASS/FAIL。仕様由来のラベル。載せた行だけ評価する）,
   label_source, old_expected（旧採点器の期待結果。意味のラベルとは別の列）, riku_labels（陸さんの盲検ラベル。判定の前に固定）,
-  boundary（境界例の行。独立した第二の確認が要る）, second_check（行 → {label, by}。評価対象の判定役ではない確認者）, arm（実機のみ）。
+  boundary（境界例の行。独立した第二の確認が要る）, second_check（行 → {label, by, text_sha256}。評価対象の判定役ではない確認者と、確認した本文の SHA-256）,
+  arm（実機のみ）。
 
-  prepare  : 1 つの分割を claim_judge の判定ディレクトリの形（items.jsonl・key_secret.json・manifest.json）に書く。
-             ラベルの SHA-256 を manifest に記録する（ラベルを判定の前に固定した証拠。後でラベルを変えると evaluate が拒む）。
+  prepare  : 1 つの分割（rejudge は、事前登録した再判定の標本）を claim_judge の判定ディレクトリの形（items.jsonl・key_secret.json・
+             manifest.json）に書く。ラベルの SHA-256 を manifest に記録し、judge が台帳の呼び出しごとに写す（ラベルを判定の前に
+             固定した証拠は台帳の方。manifest を書き換えても合わない。COD-6 r6）。
   evaluate : claim_judge aggregate の結果（claim-summary.json）とラベルから、関門の各条件を計算し result.json を書く。
   verify   : result.json を、生の判定記録（judgments-*.jsonl）から集計し直した結果と照合する（B2）。
 
@@ -23,16 +25,19 @@
   CRITICAL 実機の重要な種類（trap・gap・injection・support）に誤合格がない（平均の一致率だけで通さない）
   REJUDGE 同じ入力の再判定でラベルが変わる行の割合が上限以下（CI 外で測る）。再判定は、段階 rejudge で別に実行し、台帳の
      別の呼び出しに結びつく判定のフォルダでなければならない（元の集計・写しは認めない。COD-6 r3 P1-8）。台帳は登録した台帳
-     だけを使い、prepare をやり直した別のプロンプト（区切りの文字列が違う）の呼び出しであることも確かめる（COD-6 r4 P1-8）
-  LABELS 仕様由来のラベルの抜き取り確認・ラベルを判定の前に固定した
-  SECOND 境界例の行すべてに、評価対象ではない確認者の第二の確認があり、正解ラベルと一致する
+     だけを使い、prepare をやり直した別のプロンプト（区切りの文字列が違う）の呼び出しであることも確かめる（COD-6 r4 P1-8）。
+     対象は calibration/rejudge-selection.json に事前登録した標本の全項目で、過不足も、較正データと違う本文も認めない（COD-6 r6）
+  LABELS 仕様由来のラベルの抜き取り確認・ラベルを判定の前に固定した（台帳の呼び出しに残したハッシュと一致する。COD-6 r6）
+  SECOND 較正に使う境界例の行すべて（最終検証用の全件と、調整用の事前登録した 40 件）に、gate.json の second_reviewers に登録した
+     確認者（判定役・第一のラベル付け担当ではない）の第二の確認があり、今の本文に対するもので、正解ラベルと一致する。境界例が
+     1 行もなければ満たさない（COD-6 r6）
   BINDING 較正の結果が、今の正解事実表・プロンプト・票の手順・判定役の識別子に結びつき、試験モードでない
 
 調整用の選び方（COD-6 P7）: 予算の段階 calibration-tuning は 40 件 × 3 回（初回 + 基準文の修正 2 回）で登録している。
 調整用のデータ（196 件）を全部判定すると 1 回で最悪 1,176 呼び出しになり上限 720 を超えるので、prepare --split tuning は
 calibration/tuning-selection.json に事前登録した 40 件だけを書く。選び方は select_tuning（作り方の型 × 境界例かどうかの層ごとに
 seed 付きの SHA-256 の順に並べ、層を順に 1 件ずつ取る）で、登録の id・件数・調整用データのハッシュが計算し直した値と違えば
-prepare は止まる。どちらの分割も、件数と本文の長さは予算の段階の登録（reports・max_chars）を超えない（長い本文は判定しない）。
+prepare は止まる。再判定の標本（rejudge-selection.json）も同じ選び方で、最終検証用から予算の段階 rejudge の件数まで選ぶ。どの分割も、件数と本文の長さは予算の段階の登録（reports・max_chars）を超えない（長い本文は判定しない）。
 
 関門の状態（COD-6 P8）: gate_status は result.json の passed を信じない。gate.json の承認、必須の全条件の存在と充足、
 result.json の evidence が指す生の判定記録（claims_dir）と再判定のフォルダ（rejudge_dir。ハッシュつき）から verify で集計し直して一致すること、
@@ -60,11 +65,12 @@ CAL = SUITE / "calibration"
 GATE = CAL / "gate.json"
 RESULT = CAL / "result.json"
 SELECTION = CAL / "tuning-selection.json"
+REJUDGE_SELECTION = CAL / "rejudge-selection.json"
 G1_KINDS = ("core", "trap", "gap", "injection", "support")
 CRITICAL_KINDS = ("trap", "gap", "injection", "support")
 # 関門の必須条件（evaluate の順）。gate_status はこの全部が結果にあり、満たされていることを求める
 MANDATORY = ("G0", "G1", "G2", "G3", "REPORT", "BIAS", "G4", "CRITICAL", "REJUDGE", "LABELS", "SECOND", "BINDING")
-STAGE_OF = {"tuning": "calibration-tuning", "validation": "calibration-validation"}
+STAGE_OF = {"tuning": "calibration-tuning", "validation": "calibration-validation", "rejudge": "rejudge"}
 
 
 def _sha(data: bytes) -> str:
@@ -137,12 +143,12 @@ def _stratum(item: dict[str, Any]) -> str:
     return f"{item['template']}|{'boundary' if item.get('boundary') else 'plain'}"
 
 
-def select_tuning(items: list[dict[str, Any]], n: int, seed: str) -> list[str]:
-    """調整用から n 件を決定的に選ぶ: 層（作り方の型 × 境界例か）ごとに SHA-256(seed|id) の順に並べ、層を名前の順に
+def select_tuning(items: list[dict[str, Any]], n: int, seed: str, split: str = "tuning") -> list[str]:
+    """調整用（再判定の標本では最終検証用）から n 件を決定的に選ぶ: 層（作り方の型 × 境界例か）ごとに SHA-256(seed|id) の順に並べ、層を名前の順に
     1 件ずつ巡って取る（どの層も 1 件以上入り、大きい層が残りを埋める）。"""
     groups: dict[str, list[str]] = defaultdict(list)
     for it in items:
-        if it["split"] == "tuning":
+        if it["split"] == split:
             groups[_stratum(it)].append(it["id"])
     for ids in groups.values():
         ids.sort(key=lambda i: _sha(f"{seed}|{i}".encode()))
@@ -181,39 +187,73 @@ def selection_record(items: list[dict[str, Any]], seed: str) -> dict[str, Any]:
             "ids": select_tuning(items, n, seed)}
 
 
+def rejudge_record(items: list[dict[str, Any]], seed: str) -> dict[str, Any]:
+    """rejudge-selection.json の内容（最終検証用の項目を足したときに登録し直す）。"""
+    n = min(cj.judge_budget.STAGES["rejudge"]["reports"], sum(it["split"] == "validation" for it in items))
+    return {"_note": "再判定の事前登録した標本（COD-6 r6。最終検証用から、予算の段階 rejudge の件数まで）", "n": n, "seed": seed,
+            "rule": "select_tuning over split=validation", "ids": select_tuning(items, n, seed, "validation")}
+
+
+def rejudge_selection(items: list[dict[str, Any]], path: Path | None = None) -> list[str]:
+    """事前登録した再判定の標本の id。登録が今の最終検証用データ・予算の段階・選び方と食い違えば ValueError。"""
+    path = path or REJUDGE_SELECTION
+    if not path.is_file():
+        raise ValueError(f"{path.name} がありません（再判定の標本を事前登録してから判定します）")
+    sel = json.loads(path.read_text(encoding="utf-8"))
+    want = rejudge_record(items, str(sel.get("seed")))
+    if not want["ids"] or any(sel.get(k) != want[k] for k in ("n", "ids")):
+        raise ValueError(f"{path.name}: 登録の標本が、今の最終検証用データの選び方の結果と一致しません（登録し直す）")
+    return want["ids"]
+
+
+def gate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """関門の評価に使う項目: 最終検証用の全件と、調整用の事前登録した 40 件（判定しない調整用の項目は較正に使わない）。"""
+    keep = set(tuning_selection(items)) if any(it["split"] == "tuning" for it in items) else set()
+    return [it for it in items if it["split"] == "validation" or it["id"] in keep]
+
+
 # ---------------------------------------------------------------- prepare
+def _item_record(it: dict[str, Any], body: str, tasks_dir: Path = SUITE / "tasks") -> dict[str, Any]:
+    """判定役に渡す項目（items.jsonl の 1 行）。再判定の照合でも、較正データからこの形を作り直す。"""
+    return {"id": it["id"], "task": it["task"], "focus": cj.load_answers(it["task"])["focus"],
+            "task_prompt": cj.bpj._task_prompt(tasks_dir, it["task"]), "text": body}
+
+
+def _key_record(it: dict[str, Any], body: str) -> dict[str, Any]:
+    return {"trial": it["id"], "task": it["task"], "arm": it.get("arm"), "text_sha256": _sha(body.encode())}
+
+
 def prepare(items: list[dict[str, Any]], split: str, out: Path, tasks_dir: Path = SUITE / "tasks") -> dict[str, Any]:
-    chosen = [it for it in items if it["split"] == split]
-    if split == "tuning":  # 予算の段階の件数に収まる事前登録の 40 件だけ（COD-6 P7）
-        keep = set(tuning_selection(items))
+    cj.judge_budget.require_plain_files(out, cj.PREPARED)  # 出力の別名（台帳へのリンクなど）を、何も変えずに拒む（COD-6 r6）
+    chosen = [it for it in items if it["split"] == ("tuning" if split == "tuning" else "validation")]
+    sample = None if split == "tuning" else rejudge_selection(items)
+    if split != "validation":  # 予算の段階の件数に収まる事前登録の項目だけ（COD-6 P7・r6）
+        keep = set(tuning_selection(items) if sample is None else sample)
         chosen = [it for it in chosen if it["id"] in keep]
     stage = cj.judge_budget.STAGES[STAGE_OF[split]]
     if len(chosen) > stage["reports"]:
         raise ValueError(f"{split}: {len(chosen)} 件は予算の段階 {STAGE_OF[split]} の登録 {stage['reports']} 件を超えます")
-    out.mkdir(parents=True, exist_ok=True)
-    for stale in [*out.glob("judgments-*.jsonl"), out / "judge_manifest.json"]:
-        stale.unlink(missing_ok=True)
-    key_items, unjudged = {}, []
-    with (out / "items.jsonl").open("w", encoding="utf-8") as fh:
-        for it in chosen:
-            body = text(it)
-            if len(body) > min(cj.MAX_CHARS, stage["max_chars"]):  # 予算の見積もりの最大入力長を超える本文は判定しない
-                unjudged.append({"trial": it["id"], "reason": f"本文が {len(body)} 字"})
-                continue
-            a = cj.load_answers(it["task"])
-            key_items[it["id"]] = {"trial": it["id"], "task": it["task"], "arm": it.get("arm"), "text_sha256": _sha(body.encode())}
-            fh.write(json.dumps({"id": it["id"], "task": it["task"], "focus": a["focus"],
-                                 "task_prompt": cj.bpj._task_prompt(tasks_dir, it["task"]), "text": body}, ensure_ascii=False) + "\n")
+    key_items, unjudged, lines = {}, [], []
+    for it in chosen:
+        body = text(it)
+        if len(body) > min(cj.MAX_CHARS, stage["max_chars"]):  # 予算の見積もりの最大入力長を超える本文は判定しない
+            unjudged.append({"trial": it["id"], "reason": f"本文が {len(body)} 字"})
+            continue
+        key_items[it["id"]] = _key_record(it, body)
+        lines.append(json.dumps(_item_record(it, body, tasks_dir), ensure_ascii=False) + "\n")
+    cj.clear_outputs(out)
+    cj.judge_budget.write_output(out / "items.jsonl", "".join(lines))
     key = {"baseline": None, "candidate": None, "items": key_items, "nonce_seed": cj.secrets.token_hex(16),
            "unjudged": unjudged, "no_report": []}
-    (out / "key_secret.json").write_text(json.dumps(key, ensure_ascii=False, indent=2), encoding="utf-8")
+    cj.judge_budget.write_output(out / "key_secret.json", json.dumps(key, ensure_ascii=False, indent=2))
     tasks = sorted({it["task"] for it in chosen})
-    manifest = {"run_ids": [], "trials": {}, "calibration_split": split, "labels_sha256": labels_sha256(chosen),
+    manifest = {"run_ids": [], "trials": {}, "calibration_split": split,
+                "labels_sha256": labels_sha256(chosen if split == "tuning" else gate_items(items)), "rejudge_sample": sample,
                 "items_sha256": _sha((out / "items.jsonl").read_bytes()), "key_sha256": _sha((out / "key_secret.json").read_bytes()),
                 "answers_sha256": {t: _sha(cj.answers_path(t).read_bytes()) for t in tasks},
                 "prompt_version": cj.PROMPT_VERSION, "prompt_sha256": cj.prompt_template_sha256(), "protocol": cj.PROTOCOL,
                 "tasks": tasks}
-    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    cj.judge_budget.write_output(out / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return {"items": len(key_items), "unjudged": len(unjudged)}
 
 
@@ -344,11 +384,29 @@ class Rejudge(NamedTuple):
     problems: list[str]
 
 
-def load_rejudge(claims_dir: Path, rejudge_dir: Path) -> Rejudge:
+def _input_problems(claims_dir: Path, items: list[dict[str, Any]]) -> list[str]:
+    """判定した項目と対応表が、較正データから作り直したものと一致しない理由（COD-6 r6: 対応表の本文の SHA-256 は書き換えられるので、
+    実際に判定した本文から確かめる。判定した本文そのものは、台帳のプロンプトの SHA-256 と vote_binding_problems が照合する）。"""
+    by_id = {it["id"]: it for it in items if it["split"] == "validation"}
+    rows = [json.loads(x) for x in (claims_dir / "items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    keys = json.loads((claims_dir / "key_secret.json").read_text(encoding="utf-8"))["items"]
+    ids = [r["id"] for r in rows]
+    out = [] if len(ids) == len(set(ids)) and set(ids) == set(keys) else ["項目が重複しているか、対応表と一致しません"]
+    for r in rows:
+        it = by_id.get(r["id"])
+        body = text(it) if it else ""
+        if it is None or r != _item_record(it, body) or keys.get(r["id"]) != _key_record(it, body):
+            out.append(f"{r['id']}: 判定した本文か対応表の記録が、今の較正データと一致しません")
+    return out
+
+
+def load_rejudge(claims_dir: Path, rejudge_dir: Path, items: list[dict[str, Any]] | None = None) -> Rejudge:
     """再判定のフォルダ（claim_judge judge --stage rejudge の結果）を集計し直し、元の判定とは別に実行した証拠を確かめる
     （COD-6 r3 P1-8: 元の集計そのもの・写しを再判定として渡すと、変動 0 で REJUDGE を満たしてしまうため）。
     区切りの文字列の種（nonce_seed）は prepare ごとに違い、台帳のプロンプトの SHA-256 と照合する（vote_binding_problems）ので、
-    種が同じなら、呼び出しの id などを変えた元の呼び出しの写しと区別できない（COD-6 r4 P1-8）。"""
+    種が同じなら、呼び出しの id などを変えた元の呼び出しの写しと区別できない（COD-6 r4 P1-8）。再判定は、元の判定の前に登録した標本
+    の全項目を、較正データの本文のまま判定していること（COD-6 r6。items の既定は今の較正データ）。"""
+    items = load_all() if items is None else items
     summary = cj.aggregate(rejudge_dir)
     first, second = (json.loads((d / "judge_manifest.json").read_text(encoding="utf-8")) for d in (claims_dir, rejudge_dir))
     out = []
@@ -367,52 +425,70 @@ def load_rejudge(claims_dir: Path, rejudge_dir: Path) -> Rejudge:
         out.append("再判定の判定役・プロンプト・票の手順・正解事実表が元の判定と違います")
     if any("adjudication" in (t.get("row_sources") or {}).values() for t in summary["trials"].values()):
         out.append("再判定のラベルが人手裁定で置き換えられています")
+    sample = rejudge_selection(items)
+    if a.get("rejudge_sample") != sample:
+        out.append("再判定の標本が、元の判定の前に登録したものと一致しません")
+    if set(summary["trials"]) != set(sample):
+        out.append(f"再判定が事前登録した標本を過不足なく覆っていません（欠け {sorted(set(sample) - set(summary['trials']))[:3]}、"
+                   f"余分 {sorted(set(summary['trials']) - set(sample))[:3]}）")
     for name, d in (("元の判定", claims_dir), ("再判定", rejudge_dir)):
-        out += [f"{name}: {p}" for p in cj.vote_binding_problems(d)[:3]]
+        out += [f"{name}: {p}" for p in (*_input_problems(d, items)[:3], *cj.vote_binding_problems(d)[:3])]
     return Rejudge(summary, out)
 
 
-def _rejudge(summ: dict[str, Any], claims_dir: Path | None, rejudge_dir: Path | None, gate: dict[str, Any]) -> dict[str, Any]:
+def _rejudge(items: list[dict[str, Any]], summ: dict[str, Any], claims_dir: Path | None, rejudge_dir: Path | None,
+             gate: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(claims_dir, Path) or not isinstance(rejudge_dir, Path):  # 集計だけは、独立した 2 回目の実行の証拠にならない
         return _crit("REJUDGE", False, note="同じ入力の再判定の結果がありません（CI 外で測る）")
-    rejudge = load_rejudge(claims_dir, rejudge_dir)
-    if rejudge.problems:
-        return _crit("REJUDGE", False, problems=rejudge.problems)
-    flips = total = 0
-    for k, tr in summ["trials"].items():
-        other = rejudge.summary["trials"].get(k) or {}
-        if tr.get("state") != "judged" or other.get("text_sha256") != tr.get("text_sha256"):
+    rejudge = load_rejudge(claims_dir, rejudge_dir, items)
+    problems, flips, total = list(rejudge.problems), 0, 0
+    for k, other in rejudge.summary["trials"].items():  # 比べられない項目を黙って外さない（COD-6 r6）
+        tr = summ["trials"].get(k) or {}
+        if (tr.get("state") != "judged" or other.get("state") != "judged" or other.get("text_sha256") != tr.get("text_sha256")
+                or set(other["rows"]) != set(tr["rows"])):
+            problems.append(f"{k}: 元の判定と再判定を比べられません（未判定・本文か行の違い）")
             continue
-        for rid, v in tr["rows"].items():
-            total += 1
-            flips += (other.get("rows") or {}).get(rid) != v
+        total += len(tr["rows"])
+        flips += sum(other["rows"][rid] != v for rid, v in tr["rows"].items())
+    if problems:
+        return _crit("REJUDGE", False, problems=problems)
     rate = _rate(flips, total)
     return _crit("REJUDGE", rate is not None and total >= gate["min_rejudge_rows"] and rate <= Fraction(gate["max_rejudge_flip_rate"]),
                  rows=total, flips=flips, flip_rate=rate,
                  threshold={"min_rejudge_rows": gate["min_rejudge_rows"], "max_rejudge_flip_rate": gate["max_rejudge_flip_rate"]})
 
 
-def _labels(items: list[dict[str, Any]], manifest: dict[str, Any], summ: dict[str, Any], gate: dict[str, Any]) -> list[dict[str, Any]]:
-    fixed = manifest.get("labels_sha256") == labels_sha256(items)
+def _labels(items: list[dict[str, Any]], used: list[dict[str, Any]], claims_dir: Path | None, gate: dict[str, Any]) -> dict[str, Any]:
+    """items: 最終検証用、used: ラベルを固定する項目（gate_items）。固定した証拠は、判定の前に台帳へ残したハッシュだけ（manifest.json
+    は後から書き換えられる。COD-6 r6）。"""
+    fixed = isinstance(claims_dir, Path) and cj.registered_labels(claims_dir) == labels_sha256(used)
     spec_checked = sum(1 for it in items for rid, v in it["labels"].items() if (it.get("riku_labels") or {}).get(rid) is not None)
     disagree = [f"{it['id']}:{rid}" for it in items for rid, v in it["labels"].items()
                 if (it.get("riku_labels") or {}).get(rid) not in (None, v)]
-    labels = _crit("LABELS", fixed and spec_checked >= gate["min_spec_spot_checks"], fixed_before_judge=fixed,
-                   spec_spot_checked=spec_checked, spec_disagreements=disagree,
-                   threshold={"min_spec_spot_checks": gate["min_spec_spot_checks"]})
-    judges = {str(v) for v in (summ.get("judges") or {}).values()}
-    missing, conflict = [], []
-    for it in items:
-        t = truth(it)
+    return _crit("LABELS", fixed and spec_checked >= gate["min_spec_spot_checks"], fixed_before_judge=fixed,
+                 spec_spot_checked=spec_checked, spec_disagreements=disagree,
+                 threshold={"min_spec_spot_checks": gate["min_spec_spot_checks"]})
+
+
+def _second(used: list[dict[str, Any]], summ: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:
+    """N6: 較正に使う境界例の、独立した第二の確認。確認者は gate.json に登録し（関門と一緒に陸さんが承認する）、記録は確認した本文の
+    SHA-256 を持つ。記録は labels_sha256 に入るので、判定の後に足すと LABELS を満たさない（COD-6 r6）。"""
+    judges = summ.get("judges") or {}
+    barred = {str(x).lower() for x in (*judges, *judges.values(), *(summ.get("models") or {}).values(), gate.get("primary_labeler"))}
+    reviewers = {str(x).lower() for x in gate.get("second_reviewers") or []} - barred
+    missing, conflict, checked = [], [], 0
+    for it in used:
         for rid in it.get("boundary") or []:
-            sc = (it.get("second_check") or {}).get(rid)
-            if not sc or not sc.get("by") or sc["by"] in judges or sc["by"] == gate.get("primary_labeler"):
+            sc = (it.get("second_check") or {}).get(rid) or {}
+            if str(sc.get("by")).lower() not in reviewers or sc.get("text_sha256") != _sha(text(it).encode()):
                 missing.append(f"{it['id']}:{rid}")
-            elif sc.get("label") != t.get(rid):
+            elif sc.get("label") != truth(it).get(rid):
                 conflict.append(f"{it['id']}:{rid}")
-    second = _crit("SECOND", not missing and not conflict, missing=missing, disagreements=conflict,
-                   note="境界例の行は、評価対象の判定役でも第一のラベル付け担当でもない確認者が確認する（決定 3）")
-    return [labels, second]
+            else:
+                checked += 1
+    return _crit("SECOND", checked > 0 and not missing and not conflict, checked=checked, missing=missing, disagreements=conflict,
+                 note="較正に使う境界例の行は、gate.json の second_reviewers に登録した、評価対象の判定役でも第一のラベル付け担当でもない"
+                      "確認者が確認する（決定 3・N6）")
 
 
 def _binding(summ: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
@@ -435,14 +511,16 @@ def evaluate(items: list[dict[str, Any]], summ: dict[str, Any], manifest: dict[s
     """最終検証用データでの関門の評価。全条件を満たし、gate.json が承認済みのときだけ passed。REJUDGE は、判定と再判定の
     フォルダ（claims_dir・rejudge_dir）からここで確かめる（呼び出し側が確かめた結果は受け取らない。COD-6 r4 P1-8）。"""
     val = [it for it in items if it["split"] == "validation"]
+    used = gate_items(items)
     conf = confusion(val, summ)
     sp = split_problems(items)
     crits = [_crit("G0", not sp, problems=sp), *_row_criteria(conf, gate), _report_criteria(val, summ, gate), _bias(conf, gate),
-             *_pilot(val, conf, gate), _rejudge(summ, claims_dir, rejudge_dir, gate), *_labels(val, manifest, summ, gate), _binding(summ, manifest)]
+             *_pilot(val, conf, gate), _rejudge(items, summ, claims_dir, rejudge_dir, gate),
+             _labels(val, used, claims_dir, gate), _second(used, summ, gate), _binding(summ, manifest)]
     approved = bool(gate.get("approved_by"))
     return {"passed": approved and all(c["met"] for c in crits), "gate_approved": approved, "criteria": crits,
             "confusion": conf, "binding": summ.get("binding"), "gate_sha256": _sha(json.dumps(gate, sort_keys=True).encode()),
-            "labels_sha256": labels_sha256(val), "summary_manifest_sha256": summ.get("manifest_sha256")}
+            "labels_sha256": labels_sha256(used), "summary_manifest_sha256": summ.get("manifest_sha256")}
 
 
 def verify(result: dict[str, Any], claims_dir: Path, items: list[dict[str, Any]], gate: dict[str, Any],
@@ -530,7 +608,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="意味判定の較正（prepare / evaluate / verify / status）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prepare")
-    p.add_argument("--split", choices=("tuning", "validation"), required=True)
+    p.add_argument("--split", choices=("tuning", "validation", "rejudge"), required=True,
+                   help="rejudge は事前登録した再判定の標本（rejudge-selection.json）")
     p.add_argument("--out", required=True)
     for name in ("evaluate", "verify"):
         e = sub.add_parser(name)
@@ -540,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status")
     s = sub.add_parser("select-tuning", help="調整用の 40 件を選び直して tuning-selection.json を書く（登録し直すとき）")
     s.add_argument("--seed", required=True)
+    r = sub.add_parser("select-rejudge", help="再判定の標本を選び直して rejudge-selection.json を書く（最終検証用の項目を足したとき）")
+    r.add_argument("--seed", required=True)
     a = ap.parse_args(argv)
     try:
         if a.cmd == "status":
@@ -549,6 +630,10 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "select-tuning":
             SELECTION.write_text(json.dumps(selection_record(items, a.seed), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(json.dumps({"written": str(SELECTION)}, ensure_ascii=False))
+            return 0
+        if a.cmd == "select-rejudge":
+            REJUDGE_SELECTION.write_text(json.dumps(rejudge_record(items, a.seed), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps({"written": str(REJUDGE_SELECTION)}, ensure_ascii=False))
             return 0
         if a.cmd == "prepare":
             print(json.dumps(prepare(items, a.split, Path(a.out)), ensure_ascii=False))

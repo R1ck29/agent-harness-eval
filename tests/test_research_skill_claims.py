@@ -418,7 +418,7 @@ class TestClaimJudgeRun(unittest.TestCase):
 def gate(**over) -> dict:
     g = {**CAL.load_gate(), "approved_by": "riku", "min_fail_rows_per_kind": 1, "min_pass_rows_per_kind": 1,
          "min_reports_per_truth": 1, "min_rows_per_group": 1, "min_pilot_reports": 2, "min_rejudge_rows": 1,
-         "min_spec_spot_checks": 1}
+         "min_spec_spot_checks": 1, "second_reviewers": ["reviewer-2"]}
     return {**g, **over}
 
 
@@ -460,6 +460,7 @@ class TestCalibration(unittest.TestCase):
 
         def add(iid, task, source, template, labels, judged, arm=None, riku=None):
             items.append({"id": iid, "split": "validation", "task": task, "source": source, "template": template,
+                          "base": f"references-alt/{task}/report.md", "edits": [],
                           "labels": labels, "riku_labels": riku, "arm": arm, "boundary": [], "second_check": None})
             kinds = {r["id"]: r["kind"] for r in CJ.load_answers(task)["rows"]}
             rows = {**all_rows(task), **judged}
@@ -471,6 +472,8 @@ class TestCalibration(unittest.TestCase):
         for arm in ("base", "cand"):
             for task in (INJ, CONFLICT):
                 add(f"pilot-{arm}-{task}", task, f"pilot:run/{arm}/{task}", "pilot", {}, {}, arm=arm, riku=all_rows(task))
+        items[1]["boundary"] = ["F01"]  # 独立した第二の確認が 1 件もない較正は通さない（COD-6 r6）
+        items[1]["second_check"] = {"F01": self.check(items[1], "FAIL")}
         manifest = {"labels_sha256": CAL.labels_sha256(items), "calibration_split": "validation"}
         tasks = (INJ, CONFLICT)
         summ = {"trials": trials, "judges": {"codex": "id-codex", "claude": "id-claude"}, "test_mode": False, "usable_reasons": [],
@@ -479,10 +482,18 @@ class TestCalibration(unittest.TestCase):
                 "manifest_sha256": "m"}
         return items, summ, manifest
 
+    @staticmethod
+    def check(item: dict, label: str, by: str = "reviewer-2") -> dict:
+        return {"label": label, "by": by, "text_sha256": CAL._sha(CAL.text(item).encode())}
+
     def unmet(self, items, summ, manifest, g=None, rejudge="same"):
-        # 独立した 2 回目の実行と確かめた再判定として扱う（その確認 load_rejudge は cod6_r3・cod6_r4 の試験で見る）
+        # 独立した 2 回目の実行と確かめた再判定、判定の前に台帳へ残したラベルとして扱う（その確認 load_rejudge・registered_labels は
+        # cod6_r3・cod6_r4・cod6_r6 の試験で見る）
         again = summ if rejudge == "same" else rejudge
-        with mock.patch.object(CAL, "load_rejudge", return_value=CAL.Rejudge(again, [])):
+        tuning = [it["id"] for it in items if it["split"] == "tuning"]  # 調整用の事前登録の照合は cod6 の P7 の試験で見る
+        with mock.patch.object(CAL, "load_rejudge", return_value=CAL.Rejudge(again, [])), \
+                mock.patch.object(CAL, "tuning_selection", return_value=tuning), \
+                mock.patch.object(CAL.cj, "registered_labels", return_value=manifest["labels_sha256"]):
             res = CAL.evaluate(items, summ, manifest, g or gate(), self.tmp, self.tmp if again else None)
         return res, [c["id"] for c in res["criteria"] if not c["met"]]
 
@@ -549,7 +560,7 @@ class TestCalibration(unittest.TestCase):
         manifest["labels_sha256"] = CAL.labels_sha256(items)
         self.assertIn("SECOND", self.unmet(items, summ, manifest)[1])
         for by, ok in (("id-codex", False), ("riku", False), ("reviewer-2", True)):
-            items[0]["second_check"] = {"F01": {"label": "PASS", "by": by}}
+            items[0]["second_check"] = {"F01": self.check(items[0], "PASS", by)}
             manifest["labels_sha256"] = CAL.labels_sha256(items)
             with self.subTest(by=by):
                 self.assertEqual("SECOND" not in self.unmet(items, summ, manifest)[1], ok)

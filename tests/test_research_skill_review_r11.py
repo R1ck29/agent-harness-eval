@@ -219,11 +219,13 @@ class TestP2FamilyCase(unittest.TestCase):
 
     def test_names_are_normalized_and_distinct_families_still_work(self) -> None:
         key = {"items": {}}  # 台帳なしで呼べるのは偽判定役の型だけ（COD-6 r3 P1-2）
-        counts = BLIND.judge(self.tmp, {"Codex": BLIND.fake_judge("prefer-a", key), "claude": BLIND.fake_judge("tie", key)})
+        d = self.tmp / "blind"  # prepare が書いたフォルダだけを判定する（COD-6 r6）
+        BLIND.prepare(base.materialize_run(self.tmp, base.scenario(n=1)), "base", "cand", d)
+        counts = BLIND.judge(d, {"Codex": BLIND.fake_judge("prefer-a", key), "claude": BLIND.fake_judge("tie", key)})
         self.assertEqual(sorted(counts), ["claude", "codex"])
-        manifest = json.loads((self.tmp / "judge_manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads((d / "judge_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["families"], ["claude", "codex"])
-        self.assertTrue((self.tmp / "judgments-codex.jsonl").is_file())
+        self.assertTrue((d / "judgments-codex.jsonl").is_file())
 
     def test_hand_edited_manifest_is_not_aggregated(self) -> None:
         sha = BLIND._sha256(self.tmp / "blind_items.jsonl")

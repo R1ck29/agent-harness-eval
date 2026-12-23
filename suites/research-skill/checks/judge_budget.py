@@ -20,19 +20,33 @@
   判定の後の照合（集計・再判定）も、登録した台帳の呼び出しだけを証拠にする（registered_calls。写しは認めない。COD-6 r4）。
 - 呼び出しと入力の結びつけ（COD-6 r4 P1-4・P1-8）: charge は判定役に渡すプロンプトの SHA-256 も残す。集計は、今の入力から作り
   直したプロンプトと照合する（判定の後に本文を入れ替えると合わない）。
-- 判定の出力（COD-6 r4 NEW-a）: 出力の名前がリンクなどの別名なら、何も開かず消さずに拒む（require_plain_outputs）。
+- 判定の出力（COD-6 r4 NEW-a）: 出力の名前がリンクなどの別名なら、何も開かず消さずに拒む（require_plain_outputs）。prepare の
+  出力も同じに確かめ（require_plain_files）、新しいファイルを作って置き換える（write_output。別名の指す先は開かない。COD-6 r6）。
+- 予算の確保（COD-6 r6）: charge は、残りの確認と記録を、台帳のプロセス間のロックの中で 1 つの操作として行う。確認の後に別の実行が
+  残りを使っていれば、記録せずに BudgetExceeded を出す（判定役を呼ばない）。
+- 準備との結びつけ（COD-6 r6）: charge は、判定を始めたときの準備（項目・対応表・由来・ラベルの SHA-256 と判定役。prepared）も残す。
+  集計は今のファイルと照合する（判定の後に由来・ラベル・判定役を書き換えると合わない）。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2]))
@@ -165,14 +179,32 @@ def registered_calls(ledger: Any) -> dict[str, dict[str, Any]]:
 
 
 def require_plain_outputs(judge_dir: Path, families: Iterable[str], manifest: str) -> None:
-    """判定の出力（judgments-<系統>.jsonl と manifest）が、判定のフォルダの直下の、別名のない通常ファイル（か、まだない名前）か。
-    リンクを開くと指す先（台帳など）を消すので、出力を 1 つも触る前に呼ぶ（COD-6 r4 NEW-a）。"""
-    root = judge_dir.resolve()
-    for name in (*(f"judgments-{f}.jsonl" for f in families), manifest):
-        out = judge_dir / name
+    """判定の出力（judgments-<系統>.jsonl と manifest）が別名でないか（COD-6 r4 NEW-a）。出力を 1 つも触る前に呼ぶ。"""
+    require_plain_files(judge_dir, (*(f"judgments-{f}.jsonl" for f in families), manifest))
+
+
+def require_plain_files(folder: Path, names: Iterable[str]) -> None:
+    """出力が、フォルダの直下の、別名のない通常ファイル（か、まだない名前）か。リンクを開くと指す先（台帳など）を消すので、出力を
+    1 つも触る前に呼ぶ。"""
+    root = folder.resolve()
+    for name in names:
+        out = folder / name
         if (out.is_symlink() or out.resolve() != root / name
                 or (out.exists() and (not out.is_file() or out.stat().st_nlink > 1))):
-            raise ValueError(f"判定の出力 {name} が別名（リンク・フォルダの外）か通常ファイルではありません。何も消さずに止めます")
+            raise ValueError(f"出力 {name} が別名（リンク・フォルダの外）か通常ファイルではありません。何も消さずに止めます")
+
+
+def write_output(path: Path, text: str) -> None:
+    """同じフォルダに新しいファイルを作って path を置き換える。既存の path は開かないので、確認の後に別名へ差し替えられても、指す先は
+    変わらない（COD-6 r6）。"""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rs-out-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def read_calls(path: Path) -> dict[str, dict[str, Any]]:
@@ -196,6 +228,56 @@ def read_calls(path: Path) -> dict[str, dict[str, Any]]:
         else:
             raise ValueError(f"判定の予算の台帳ではないファイル、または壊れた台帳です: {path}")
     return out
+
+
+class BudgetExceeded(Exception):
+    """次の呼び出しが上限を超えるので、費用を記録しなかった（判定役を呼ばない）。"""
+
+
+LOCK_TIMEOUT_S = 60.0
+_LOCK_OFFSET = 0x7FFFFFFE  # Windows のロックは範囲の読み書きも止めるので、台帳の内容が届かない 1 バイトを使う
+
+
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """台帳のファイルそのもののプロセス間の排他ロック（同じプロセスの別の Ledger も待たせる）。取れなければ例外で止める。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_S
+        while not _try_lock(fd):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"判定の予算の台帳を別の実行が使い続けています: {path}")
+            time.sleep(0.01)
+        try:
+            # Windows では開いているファイルを置き換えられないので、確かめるのは POSIX だけ
+            if os.name != "nt" and not os.path.samestat(os.fstat(fd), os.stat(path)):
+                raise ValueError(f"判定の予算の台帳が、ロックを待つ間に別のファイルに替わりました: {path}")
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 @dataclass
@@ -266,7 +348,8 @@ class Ledger:
         return total_left, stage_left, calls_left
 
     def allows(self, usd: Decimal) -> str | None:
-        """次の呼び出し（見積もり usd）を許すか。許さなければ理由（S5: 次の呼び出しが上限を超えるときだけ止める）。"""
+        """次の呼び出し（見積もり usd）を許すか。許さなければ理由（S5: 次の呼び出しが上限を超えるときだけ止める）。確認だけで、
+        残りは確保しない（確保は charge）。"""
         total_left, stage_left, calls_left = self.caps()
         if calls_left < 1:
             return "呼び出し回数の上限に達しました"
@@ -286,22 +369,29 @@ class Ledger:
         return None
 
     def _append(self, row: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        """ロックの中で呼ぶ。"""
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    def charge(self, family: str, item: str, vote: int, usd: Decimal, identity: str | None = None, prompt: str | None = None) -> str:
+    def charge(self, family: str, item: str, vote: int, usd: Decimal, identity: str | None = None, prompt: str | None = None,
+               prepared: dict[str, Any] | None = None) -> str:
         """判定役を呼ぶ前に費用を記録し、呼び出しの id を返す（呼び出しが例外や強制終了で終わっても費用が残る。COD-6 r3 P1-1）。
-        prompt は判定役に渡す文面で、SHA-256 だけを残す（COD-6 r4 P1-4）。"""
+        残りの確認と記録は 1 つの操作で、上限を超えるなら記録せずに BudgetExceeded（COD-6 r6）。prompt は判定役に渡す文面で、
+        SHA-256 だけを残す（COD-6 r4 P1-4）。prepared は、判定を始めたときの準備（ファイル・ラベルの SHA-256 と判定役）。"""
         call = uuid.uuid4().hex
-        self._append({"call": call, "stage": self.stage, "family": family, "identity": identity, "item": item, "vote": vote,
-                      "usd": str(usd), "session": self.session, "test_mode": self.test_mode,
-                      "prompt_sha256": None if prompt is None else raw_sha256(prompt)})
+        with _locked(self.path):
+            why = self.allows(usd)
+            if why:
+                raise BudgetExceeded(why)
+            self._append({"call": call, "stage": self.stage, "family": family, "identity": identity, "item": item, "vote": vote,
+                          "usd": str(usd), "session": self.session, "test_mode": self.test_mode,
+                          "prompt_sha256": None if prompt is None else raw_sha256(prompt), "prepared": prepared})
         return call
 
     def settle(self, call: str, ok: bool, raw: str | None) -> None:
         """応答の成否と SHA-256 を足す（判定の記録を後で応答と照合するため。COD-6 r3 P1-4・P1-8）。"""
-        self._append({"settled": call, "ok": ok, "raw_sha256": raw_sha256(raw)})
+        with _locked(self.path):
+            self._append({"settled": call, "ok": ok, "raw_sha256": raw_sha256(raw)})
 
 
 def main(argv: list[str] | None = None) -> int:
