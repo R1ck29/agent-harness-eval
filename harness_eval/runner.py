@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from . import __version__, credentials, effective, problems
-from .cleanup import Failure, fatal, run_steps, settle
+from .cleanup import Failure, fatal, log_each, run_steps, settle
 from .adapters import ClaudeAdapter, CodexAdapter, classify_stderr, get_adapter
 from .cheatproof import capture_tests, leak_check, rebound_report, summarize_hits, tamper_check, tamper_result
 from .costs import add_usage, empty_usage, solver_call_estimate, solver_cost, usage_summary
@@ -60,7 +60,7 @@ def _solver_accounting_lines(path: Path) -> Iterator[str]:
 
 # 試行キャッシュのスキーマの版（ただ 1 つ）。すべてのキャッシュキーに入れ、保存する項目（cache_entry.schema）にも記録して読み込み時に
 # 照合する。キャッシュの意味・キーの作り・保存する項目が変わったら上げる（以前の版のものは、どの版・どの分岐が書いたものでも再利用しない）
-CACHE_SCHEMA = "15"  # 15: show_limits・problem_report を追加し、保存する項目に schema とフラグ（cache_entry）を記録して読み込み時に照合する（以前の版が古いハッシュのまま off のキーに保存した on の結果・一時的な I/O の失敗を symlink・unreadable として保存した結果を再利用しない）。14: slash_commands・thinking・client_cost_usd・model_usage を記録。13: 作業ディレクトリの信頼を付け、有効設定とスキル発火の集計用項目を記録。12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
+CACHE_SCHEMA = "16"  # 16: 環境変数を決めるプロファイルの項目（env・inherit_env・env_unset・isolate_home）を属性の実際の値からキーに入れる（以前の版が、Python で書き換えたプロファイルの結果を元のプロファイルと同じキーに保存したものを再利用しない。Issue #28）。15: show_limits・problem_report を追加し、保存する項目に schema とフラグ（cache_entry）を記録して読み込み時に照合する（以前の版が古いハッシュのまま off のキーに保存した on の結果・一時的な I/O の失敗を symlink・unreadable として保存した結果を再利用しない）。14: slash_commands・thinking・client_cost_usd・model_usage を記録。13: 作業ディレクトリの信頼を付け、有効設定とスキル発火の集計用項目を記録。12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
 
 
 @dataclass
@@ -521,28 +521,27 @@ class Runner(JudgePhase):
     # ------------------------------------------------------------ trial
     def _execute(self, task: Task, profile: Profile, trial: int, key: str) -> tuple[TrialRecord, list[Failure]]:
         """1 回の試行と、その後始末（報告のハンドルを閉じる・一時ホームを消す）。後始末は _release の 1 つの経路で、例外・中断・
-        閉じる失敗でもすべての段階を実行する。戻り値は (記録, 一時ホームを消す段階の失敗と中断)。報告のハンドルを閉じる失敗は報告の経路の
-        失敗として記録に入れる（io_error。キャッシュしない）。ほかの失敗は返し、_one が費用・記録を確定してから出す。試行が例外で
-        終わったときは、その例外を出す（後始末の失敗はログと注記に残し、置き換えない）。"""
+        閉じる失敗でもすべての段階を実行する。戻り値は (記録, 報告の経路の中断と、一時ホームを消す・ログを出す段階の失敗)。報告を読む途中の
+        中断と、報告のハンドルを閉じる失敗は報告の経路の失敗として記録に入れる（io_error。キャッシュしない）。ほかの失敗は返し、_one が
+        費用・記録を確定してから出す。試行が例外で終わったときは、その例外を出す（後始末の失敗はログと注記に残し、置き換えない）。"""
         adapter = get_adapter(profile.agent, profile)
         tdir = self.run_dir / "trials" / task.id / profile.id / str(trial)
         tp = make_trial_paths(tdir, adapter.config_dirname)
         try:
             rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
-            # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む。集めた報告ファイルは採点に渡さない（書き込みの操作は
-            # ほかと同じく tool_calls に入り、過程の採点・漏洩検査の対象で、trials.jsonl と、保存したときのキャッシュにも残る）
-            if profile.problem_report:
-                self._collect_problems(rec, tp)
         except BaseException as e:
             closing, home = self._release(tp)
             settle(closing + home, e, self.opt.log)  # 元の例外（中断の Ctrl-C など）を出す
             raise  # settle は元の例外を出す（ここには来ない）
+        # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む。集めた報告ファイルは採点に渡さない（書き込みの操作は
+        # ほかと同じく tool_calls に入り、過程の採点・漏洩検査の対象で、trials.jsonl と、保存したときのキャッシュにも残る）。
+        # 試行は終わっているので、読む途中の中断（Ctrl-C）も後始末の失敗として集め、費用と記録を確定してから出す
+        reading = run_steps([("collect problems", lambda: self._collect_problems(rec, tp))]) if profile.problem_report else []
         closing, home = self._release(tp)
-        if closing:
-            problems.mark_io_error(rec.meta.setdefault("problems", problems.summary()), closing)
-            for f in closing:
-                self.opt.log(f"  報告のハンドルを閉じられません（{f}）。この試行の報告は io_error として記録し、キャッシュしません")
-        return rec, home + fatal(closing)  # 閉じる途中の中断（Ctrl-C）は記録したうえで _one が出し直す
+        if reading or closing:
+            problems.mark_io_error(rec.meta.setdefault("problems", problems.summary()), reading + closing)
+        logged = log_each(closing, self.opt.log, "  報告のハンドルを閉じられません（{}）。この試行の報告は io_error として記録し、キャッシュしません")
+        return rec, reading + fatal(closing) + home + logged  # 途中の中断（Ctrl-C）は記録したうえで _one が出し直す
 
     def _release(self, tp) -> tuple[list[Failure], list[Failure]]:
         """報告のハンドルを閉じ、一時ホームを消す（どちらの段階も必ず実行する。一時ホームは認証情報の複製を含みうる）。
@@ -796,7 +795,6 @@ class Runner(JudgePhase):
                 sink(hit)
                 return hit
         attempt = 0
-        failures: list[Failure] = []  # 後始末の段階の失敗。すべての段階（費用・ログの削除・キャッシュ・記録）を実行してから出す
         while True:
             if self.interrupted.is_set():  # 再試行待ちの間に Ctrl-C された → 新しく呼ばない
                 rec = self._record(task, profile, trial, key, valid=False, error={"type": "interrupted", "message": "Ctrl-C で中断"})
@@ -807,26 +805,30 @@ class Runner(JudgePhase):
                                    error={"type": "budget_stop", "message": "費用の上限（--max-cost-usd / --monthly-budget-usd）に到達したため未実行"})
                 sink(rec)
                 return rec
-            rec, failed = self._execute(task, profile, trial, key)
-            failures += failed
+            # 後始末の段階の失敗。すべての段階（費用・ログの削除・キャッシュ・記録）を実行してから出す
+            rec, failures = self._execute(task, profile, trial, key)
             # 呼び出しごとに費用を 1 度だけ確定し、予算・台帳・集計（usage）に同じ額を渡す（pricing のない Codex 試行も公開価格で換算）
             rec.cost_usd, rec.cost_source = self._settle_cost(rec, profile, task.max_budget_usd)
             failures += run_steps([("spend", lambda r=rec: self._spend(r.cost_usd, profile.agent, profile.billing))])
             if self.interrupted.is_set():  # Ctrl-C で止めた試行は結果ではない（失敗として数えず、キャッシュもしない）
                 rec.valid, rec.passed, rec.score, rec.failure_tags = False, False, None, []
                 rec.error = {"type": "interrupted", "message": "Ctrl-C で中断"}
+            failures += self._cleanup(rec)
             retryable = not rec.valid and (rec.error or {}).get("type") in ("rate_limit", "overloaded")
-            if retryable and attempt < self.opt.retry_infra:
-                attempt += 1
-                with self.lock:
-                    add_usage(self.retry_usage, rec.tokens, rec.cost_usd)
-                self.opt.log(f"  再試行 {attempt}/{self.opt.retry_infra}: {task.id}/{profile.id}#{trial} ({rec.error})")
-                self.interrupted.wait(self.opt.retry_wait_s * attempt)  # Ctrl-C ですぐ抜ける
-                continue
-            break
+            # 後始末に失敗・中断があれば再試行しない（この試行を記録して出す）。再試行に進むのは、出すべき失敗が残っていないときだけなので、
+            # 次の周で中断・予算到達のために早く抜けても、失敗は失われない
+            if failures or not retryable or attempt >= self.opt.retry_infra:
+                break
+            attempt += 1
+            failures += run_steps([("log", lambda n=attempt, r=rec: self.opt.log(
+                f"  再試行 {n}/{self.opt.retry_infra}: {task.id}/{profile.id}#{trial} ({r.error})"))])
+            if failures:
+                break
+            with self.lock:
+                add_usage(self.retry_usage, rec.tokens, rec.cost_usd)
+            self.interrupted.wait(self.opt.retry_wait_s * attempt)  # Ctrl-C ですぐ抜ける
         # 後始末と記録は 1 つの経路で: どれかが失敗しても（ログを消せない・キャッシュや trials.jsonl に書けない など）残りを実行し、
         # 失敗はすべてを実行したあとにログに残して出す（費用・試行の記録は確定済み）
-        failures += self._cleanup(rec)
         failures += run_steps([("cache", lambda: self._cache_put(rec, profile)), ("record", lambda: sink(rec))])
         settle(failures, None, self.opt.log)
         return rec
@@ -918,20 +920,21 @@ class Runner(JudgePhase):
         if self.judge_warning:
             self.opt.log(f"注意: {self.judge_warning}")
         ex = ThreadPoolExecutor(max_workers=max(1, self.opt.jobs))
+        original: BaseException | None = None
+        steps = []
         try:
             for f in [ex.submit(self._one, t, p, i, sink) for t, p, i in jobs]:
                 f.result()
-        except KeyboardInterrupt:
-            # 中断: 未開始の試行は取り消し、実行中のエージェントは止める（トークンを使い続けない）。
-            # 実行中だった試行は後始末（一時ホームの削除）まで待つ
-            self.opt.log("中断します: 未開始の試行を取り消し、実行中のエージェントを停止しています…")
-            self.interrupted.set()
-            ex.shutdown(wait=False, cancel_futures=True)
-            kill_running()
-            raise
-        finally:
-            ex.shutdown(wait=True)
-            jsonl.close()
+        except BaseException as e:
+            original = e
+            if isinstance(e, KeyboardInterrupt):
+                # 中断: 未開始の試行は取り消し、実行中のエージェントは止める（トークンを使い続けない）。
+                # 実行中だった試行は後始末（一時ホームの削除）まで待つ
+                steps = [("log", lambda: self.opt.log("中断します: 未開始の試行を取り消し、実行中のエージェントを停止しています…")),
+                         ("interrupt", self.interrupted.set), ("cancel", lambda: ex.shutdown(wait=False, cancel_futures=True)),
+                         ("kill", kill_running)]
+        # ログ・close が失敗しても残りの段階を実行し、元の例外（なければ最初の中断・失敗）を出す
+        settle(run_steps([*steps, ("shutdown", lambda: ex.shutdown(wait=True)), ("close trials.jsonl", jsonl.close)]), original, self.opt.log)
         try:
             self._judge_phase(records)
         except KeyboardInterrupt:

@@ -199,6 +199,9 @@ def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[by
         got = _read_open(fd, max_bytes)
     except OSError as e:
         got = None, _os_reason(e)
+    except BaseException as e:  # 読む途中の中断（Ctrl-C）・MemoryError でも閉じてから出す（閉じる失敗は注記し、置き換えない）
+        note(e, close_fds({"close report file": fd}))
+        raise
     # 開いた fd はどの道でもここで閉じる（調べたあとにフォルダ・FIFO へ差し替えられても漏らさない）。閉じる失敗はハーネス側の失敗
     failed = close_fds({"close report file": fd})
     if fatal(failed):  # 中断（Ctrl-C）は読めなかった理由にしない

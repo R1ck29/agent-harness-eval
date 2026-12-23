@@ -3,6 +3,7 @@
 - run_steps: 段階をすべて実行する。どれかが失敗しても（EIO・EMFILE・Ctrl-C を含む）残りの段階を飛ばさない
 - 失敗は集めて返し、捨てない。呼び出し側は、記録に入れる（報告の経路の失敗は io_error）か、ログに残して出し直す（settle）
 - 元の例外（solver・ハーネスの失敗）があれば、後始末の失敗でそれを置き換えない（失敗は注記とログに残す）
+- 失敗を知らせるログ出力（log_each）も後始末の段階として扱う（ディスク満杯などで失敗しても、残りと元の例外を失わない）
 """
 from __future__ import annotations
 
@@ -46,11 +47,16 @@ def note(error: BaseException, failures: Iterable[Failure]) -> None:
             add(f"後始末に失敗: {f}")
 
 
+def log_each(failures: Iterable[Failure], log: Callable[[str], object], message: str) -> list[Failure]:
+    """失敗を 1 件ずつ message（{} に失敗を入れる）でログに残し、ログ出力そのものの失敗を返す（出さない）。"""
+    return run_steps([("log", lambda f=f: log(message.format(f))) for f in failures])
+
+
 def settle(failures: list[Failure], original: BaseException | None, log: Callable[[str], object]) -> None:
     """後始末を終えたあとの失敗の扱いを 1 か所で決める。失敗はすべてログに残す。元の例外があればそれを出し（失敗は注記）、
-    なければ最初の中断（Ctrl-C など）を、それもなければ最初の失敗を出す（すべての段階を実行し終えてから）。どちらもなければ何もしない。"""
-    for f in failures:
-        log(f"  後始末に失敗しました（{f}）")
+    なければ最初の中断（Ctrl-C など）を、それもなければ最初の失敗を出す（すべての段階を実行し終えてから）。どちらもなければ何もしない。
+    ログ出力の失敗も同じ扱いにする（元の例外を置き換えない）。"""
+    failures = failures + log_each(failures, log, "  後始末に失敗しました（{}）")
     if original is not None:
         note(original, failures)
         raise original

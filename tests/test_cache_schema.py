@@ -7,6 +7,7 @@
 - 読み込み時は、項目に記録したフラグ・記録の中身（meta）・キーも要求と照合する（多層の防御）
 """
 import dataclasses
+import functools
 import hashlib
 import itertools
 import json
@@ -139,6 +140,41 @@ class KeyAcrossConstructionPaths(unittest.TestCase):
                     self.assertEqual(len(set(keys)), 4, keys)
                     for p in (plain, custom, other, inherited):
                         self.assertNotIn(self.key(p), legacy_keys(self.task, p, "1.0", 0, self.opt, "r"))
+
+    def test_environment_settings_changed_from_python_change_the_key(self):
+        """Python のコンストラクタ・dataclasses.replace・ハッシュを計算したあとの変更（代入・辞書とリストの中身）でも、試行に渡る環境変数を
+        決める項目の実際の値がキーと harness_hash に入る（Issue #28）。元の値に戻せば元のキーに戻る。"""
+        def snap(p: Profile) -> tuple[str, str]:
+            return self.key(p), p.harness_hash()
+
+        for pid in GOLDEN:
+            base = load_profile(EX / "profiles" / f"{pid}.yaml")
+            path_kw = {"id": base.id, "agent": base.agent, "path": base.path}
+            reserved = (problems.ENV, "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", get_adapter(base.agent, base).config_env)
+            for name in reserved:
+                settings = [{}, {"env": {name: "a"}}, {"env": {name: "b"}}, {"inherit_env": [name]}, {"env_unset": [name]},
+                            {"isolate_home": False}]
+                with self.subTest(pid=pid, name=name):
+                    for make in (functools.partial(Profile, **path_kw), functools.partial(dataclasses.replace, base)):
+                        for column in zip(*(snap(make(**kw)) for kw in settings), strict=True):
+                            self.assertEqual(len(set(column)), len(settings), column)
+                    p = self.yaml_profile(pid, "mutate", env={name: "a"}, inherit_env=["LANG"])
+                    seen = [snap(p)]
+                    p.env[name] = "b"
+                    seen.append(snap(p))
+                    p.inherit_env.append(name)
+                    seen.append(snap(p))
+                    for column in zip(*seen, strict=True):
+                        self.assertEqual(len(set(column)), len(seen), column)
+                    p.env[name] = "a"
+                    p.inherit_env.remove(name)
+                    self.assertEqual(snap(p), seen[0])
+
+    def test_hash_of_an_unchanged_yaml_environment_is_the_same_as_before(self):
+        """YAML のままのプロファイルのハッシュは変えない（文字列でない値・null の書き方も含む。値は Issue #28 の修正前に計算）。"""
+        p = self.yaml_profile("claude-baseline", "env", env={"A_NUMBER": 1, "HOME": "custom"}, env_unset=None, inherit_env=["LANG"],
+                              isolate_home=False)
+        self.assertEqual(p.content_hash(), "9369bf7e8c6ea93e")
 
     def test_schema_version_is_in_every_key(self):
         p = load_profile(EX / "profiles" / "claude-baseline.yaml")

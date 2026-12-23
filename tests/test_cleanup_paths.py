@@ -6,6 +6,8 @@
 - FD の数は試行の前に戻り、一時ホーム（複製した認証ファイル）は消え、費用は実行内の合計と台帳に入り、試行は記録される
 - 報告の経路の失敗は io_error として記録し、キャッシュに保存しない。ほかの段階の失敗は、すべてを実行したあとに出す
 - 試行が例外で終わったときは、その例外を出す（後始末の失敗で置き換えない）
+- 再試行は、その試行の後始末がすべて成功したときだけ行う（失敗・中断を捨てて次の solver を起動しない。Issue #25）
+- 後始末の失敗を知らせるログ・実行全体の最後の close が失敗しても、残りの段階を実行し、元の例外を出す（Issue #27）
 """
 import errno
 import itertools
@@ -119,14 +121,25 @@ class CleanupPath(unittest.TestCase):
                              runner.RunOptions(llm=False, use_cache=True, cache_dir=self.cache, keep="none", ledger=self.ledger,
                                                log=self.logs.append), self.tmp / f"out-{self.n}")
 
-    def trial(self, faults: dict[str, BaseException], error: BaseException | None = None) -> dict:
+    def trial(self, faults: dict[str, BaseException], error: BaseException | None = None, *, rate_limited: bool = False,
+              max_cost_usd: float | None = None) -> dict:
         """偽の _execute_in（認証ファイル・報告・生ログ・作業ファイルを置き、報告の経路を開き、$1.25 の有効な結果を返すか error を出す）で
-        _one を走らせ、後始末の各段階の結果を返す。faults の段階だけが失敗する。"""
+        _one を走らせ、後始末の各段階の結果を返す。faults の段階だけが失敗する（"log" はログ出力）。rate_limited なら再試行の対象の
+        結果を返す。"""
         r = self.runner()
+        r.opt.max_cost_usd, r.opt.retry_wait_s = max_cost_usd, 0
         task, profile = r.pairs[0]
-        fake_os, seen, records = FaultOs(faults), {}, []
+        fake_os, seen, records = FaultOs(faults), {"solver_calls": 0}, []
+
+        def log(line):
+            if "log" in faults:
+                raise faults["log"]
+            self.logs.append(line)
+
+        r.opt.log = log
 
         def execute_in(task, profile, trial, key, adapter, tdir, tp):
+            seen["solver_calls"] += 1
             auth = tp.config_dir / ".credentials.json"
             auth.write_text('{"accessToken": "x"}', encoding="utf-8")
             runner.Runner._open_report(profile, adapter, tp, {}, [])
@@ -141,6 +154,8 @@ class CleanupPath(unittest.TestCase):
                 raise error
             rec = r._record(task, profile, trial, key, trial_dir=str(tdir))
             rec.cost_usd, rec.cost_source, rec.score, rec.passed = COST, "cli", 1.0, True
+            if rate_limited:
+                rec.valid, rec.passed, rec.score, rec.error = False, None, None, {"type": "rate_limit", "message": "429"}
             return rec
 
         real_release, real_spend, real_rmtree, real_unlink = isolation.release_home, runner.append_spend, shutil.rmtree, Path.unlink
@@ -251,9 +266,9 @@ class CleanupPath(unittest.TestCase):
             self.check({"spend": fault("spend"), "record": KeyboardInterrupt()})
 
     def test_interrupt_while_closing_a_report_handle_is_raised_after_cleanup(self):
-        """報告のハンドル・報告ファイルを閉じる途中の中断（Ctrl-C）は io_error として飲み込まず出す。ほかの後始末はすべて行う。
-        試行のあとのハンドルなら、費用と記録を確定してから出す。"""
-        for point in CLOSE_POINTS + ("close report file",):
+        """報告のハンドル・報告ファイルを閉じる途中（と報告ファイルを読む途中）の中断（Ctrl-C）は io_error として飲み込まず出す。
+        ほかの後始末はすべて行い、費用と記録を確定してから出す。"""
+        for point in CLOSE_POINTS + ("close report file", "read"):
             with self.subTest(point=point):
                 stop = KeyboardInterrupt()
                 seen = self.trial({point: stop})
@@ -262,9 +277,62 @@ class CleanupPath(unittest.TestCase):
                 self.assertFalse(seen["auth"].exists())
                 self.assertFalse(seen["home"].exists())
                 self.assertEqual(seen["cached"], [])
-                if point in CLOSE_POINTS:
-                    self.assertEqual((seen["spent"], len(seen["records"])), (COST, 1))
-                    self.assertEqual(seen["records"][0].meta["problems"]["rejected"], problems.IO_ERROR)
+                self.assert_accounted(seen)
+                self.assertEqual(seen["records"][0].meta["problems"]["rejected"], problems.IO_ERROR)
+
+    def assert_accounted(self, seen: dict, ledger: tuple[float, ...] = (COST,)) -> None:
+        """費用・台帳・試行の記録が 1 回ずつ確定し、--keep none の削除も済んでいる。"""
+        self.assertEqual((seen["spent"], seen["ledger"], len(seen["records"])), (COST, list(ledger), 1))
+        for name in ("workdir", "stdout.jsonl", "stderr.txt"):
+            self.assertFalse((seen["root"] / name).exists(), name)
+
+    def test_failed_or_interrupted_accounting_is_raised_instead_of_retrying(self):
+        """rate_limit の試行の台帳への書き込みが失敗・中断したら、予算の判定や再試行に進まず、その試行を記録してから出す（Issue #25）。"""
+        for stop, budget in itertools.product((fault("spend", errno.ENOSPC), KeyboardInterrupt()), (1.0, None)):
+            with self.subTest(stop=type(stop).__name__, budget=budget):
+                seen = self.trial({"spend": stop}, rate_limited=True, max_cost_usd=budget)
+                self.assertIs(seen.get("raised"), stop)
+                self.assertEqual(seen["solver_calls"], 1)
+                self.assert_accounted(seen, ledger=())
+                self.assertEqual(seen["records"][0].error["type"], "rate_limit")
+
+    def test_budget_stop_before_a_retry_still_cleans_up_the_failed_attempt(self):
+        """失敗のない rate_limit の試行のあと予算に達して早く抜けるときも、その試行の --keep none の削除を済ませる（Issue #25）。"""
+        seen = self.trial({}, rate_limited=True, max_cost_usd=1.0)
+        self.assertNotIn("raised", seen)
+        self.assertEqual((seen["solver_calls"], seen["records"][0].error["type"]), (1, "budget_stop"))
+        self.assert_accounted(seen)
+
+    def test_failing_log_does_not_skip_accounting(self):
+        """報告のハンドルの close が EIO で、それを知らせるログも ENOSPC で失敗しても、費用・削除・記録を済ませてから出す（Issue #27）。
+        再試行を知らせるログが失敗したときも、その試行を記録する。"""
+        for faults, rate_limited in (({"close report dir_fd": fault("close report dir_fd")}, False), ({}, True)):
+            with self.subTest(faults=list(faults), rate_limited=rate_limited):
+                full = fault("log", errno.ENOSPC)
+                seen = self.trial({**faults, "log": full}, rate_limited=rate_limited)
+                self.assertIs(seen.get("raised"), full)
+                self.assertEqual(seen["solver_calls"], 1)
+                self.assert_accounted(seen)
+
+    def test_failing_log_does_not_replace_the_original_error(self):
+        for original in (RuntimeError("boom"), KeyboardInterrupt()):
+            with self.subTest(original=type(original).__name__):
+                seen = self.trial({"release_home": fault("release_home"), "log": fault("log", errno.ENOSPC)}, original)
+                self.assertIs(seen.get("raised"), original)
+
+    def test_report_file_is_closed_when_reading_is_interrupted(self):
+        """読む途中の Ctrl-C・MemoryError でも報告ファイルの FD を閉じ、閉じる失敗でその例外を置き換えない（Issue #26）。"""
+        path = self.tmp / problems.FILENAME
+        path.write_text("x", encoding="utf-8")
+        dfd = os.open(self.tmp, os.O_RDONLY)
+        self.addCleanup(os.close, dfd)
+        for stop, closing in itertools.product((KeyboardInterrupt(), MemoryError()), ({}, {"close report file": fault("close")})):
+            with self.subTest(stop=type(stop).__name__, closing=list(closing)):
+                before = fd_count()
+                with mock.patch.object(problems, "os", FaultOs({"read": stop, **closing})), self.assertRaises(type(stop)) as cm:
+                    problems._read_file(problems.FILENAME, 10, dfd)
+                self.assertIs(cm.exception, stop)
+                self.assertEqual(fd_count(), before)
 
     def test_original_error_is_never_replaced_by_cleanup_failures(self):
         """試行が例外で終わったときも、報告のハンドルを閉じ、一時ホームを消し、その例外を出す（閉じる失敗・一時ホームの失敗で置き換えない。
@@ -346,6 +414,48 @@ class CleanupPathEndToEnd(unittest.TestCase):
             self.assertEqual([json.loads(x)["usd"] for x in (tmp / "spend.jsonl").read_text(encoding="utf-8").splitlines()],
                              [rec["cost_usd"]])
         self.assertTrue(any("報告のハンドルを閉じられません" in x for x in logs), logs)
+
+
+class RunKeepsTheOriginalError(unittest.TestCase):
+    """実行全体の最後（中断のログ・trials.jsonl の close）が失敗しても、中断の処理を続け、元の例外を出す（Issue #27）。"""
+
+    def run_with(self, original: BaseException | None, log_error: BaseException | None = None) -> tuple:
+        tmp = Path(tempfile.mkdtemp(prefix="he run end "))
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def log(line):
+            if log_error is not None:
+                raise log_error
+
+        r = runner.Runner(load_tasks([str(EX / "tasks" / "arithmetic-no-skill.yaml")]), [load_profile(profile_file(tmp))],
+                          runner.RunOptions(llm=False, use_cache=False, log=log), tmp / "out")
+        real_open, files = Path.open, []
+
+        def open_(path, *a, **k):
+            fh = real_open(path, *a, **k)
+            if path.name != "trials.jsonl" or files:
+                return fh
+            files.append(mock.Mock(wraps=fh))
+            files[0].close.side_effect = lambda: (fh.close(), (_ for _ in ()).throw(fault("close trials.jsonl")))
+            return files[0]
+
+        with mock.patch.object(r, "_one", side_effect=original), mock.patch.object(Path, "open", open_), \
+                mock.patch.object(runner, "kill_running") as kill, self.assertRaises(BaseException) as cm:
+            r.run()
+        self.assertEqual(files[0].close.call_count, 1)
+        return cm.exception, r, kill
+
+    def test_close_failure_does_not_replace_the_original_error(self):
+        for log_error in (None, fault("log", errno.ENOSPC)):
+            for original in (RuntimeError("boom"), KeyboardInterrupt()):
+                with self.subTest(original=type(original).__name__, log_error=log_error):
+                    raised, r, kill = self.run_with(original, log_error)
+                    self.assertIs(raised, original)
+                    stopped = isinstance(original, KeyboardInterrupt)  # 中断のログが失敗しても、実行中のエージェントを止める
+                    self.assertEqual((r.interrupted.is_set(), kill.called), (stopped, stopped))
+
+    def test_close_failure_alone_is_raised(self):
+        self.assertIn("close trials.jsonl", str(self.run_with(None)[0]))
 
 
 class StepsUnit(unittest.TestCase):

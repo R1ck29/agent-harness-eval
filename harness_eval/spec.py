@@ -77,6 +77,9 @@ PROFILE_KEYS = {"id", "description", "agent", "model", "executable", "isolate_ho
                 "codex_sandbox", "pricing", "hash_paths", "copy_credentials", "credentials",
                 "isolation_settings", "billing", "inherit_env", "sandbox", "sandbox_ro",
                 "preflight", "components", "trust_workdir", "show_limits", "problem_report"}
+# 試行に渡る環境変数（予約された HOME・CODEX_HOME・HARNESS_PROBLEM_REPORT などを含む）を決める項目。ハッシュには raw（YAML の中身）
+# ではなく属性の実際の値を入れる（Python で作った・書き換えたプロファイルも、環境変数が違えばキーを分ける）
+ENV_KEYS = ("env", "inherit_env", "env_unset", "isolate_home")
 # 既定 off の追加機能。off（書かない・false）のときはプロファイルのハッシュに入れない（既存の結果・キャッシュと同じ値のまま）
 OPT_IN_KEYS = ("show_limits", "problem_report")
 CREDENTIAL_MODES = ("in_place",)  # 判定役（--judge-profile）専用。解く側のプロファイルに書くと Runner が止める
@@ -241,7 +244,7 @@ class Profile:
         return self.path.parent
 
     def content_hash(self) -> str:
-        """プロファイル定義 + コピー元ファイル + hash_paths の中身から計算するハッシュ（1 実行内では 1 回だけ計算。trust_workdir・既定 off の項目を書き換えたら計算し直す）。
+        """プロファイル定義 + コピー元ファイル + hash_paths の中身から計算するハッシュ（1 実行内では 1 回だけ計算。trust_workdir・環境変数の項目（ENV_KEYS）・既定 off の項目を書き換えたら計算し直す）。
         billing（課金の数え方）と説明・components・preflight は結果に影響しないので含めない。id は含める（キャッシュをプロファイルごとに分ける）。"""
         return self._hash_of("_hash", ("billing", "description", "components", "preflight"))
 
@@ -255,14 +258,20 @@ class Profile:
         return self._hash_of("_harness_hash", ("billing", "description", "id", "components", "preflight"))
 
     def _hash_of(self, slot: str, excluded: tuple[str, ...]) -> str:
-        # raw ではなく属性の実際の値から入れる項目（trust_workdir・既定 off の項目）は、メモを使う判定にも含める（計算したあとに
-        # p.show_limits = True などと書き換えても、古いハッシュ・キャッシュキーを返さない）
-        live = (self.trust_workdir, *(bool(getattr(self, k)) for k in OPT_IN_KEYS))
+        # raw ではなく属性の実際の値から入れる項目（trust_workdir・ENV_KEYS・既定 off の項目）は、メモを使う判定にも含める（計算したあとに
+        # p.show_limits = True・p.env["HOME"] = … などと書き換えても、古いハッシュ・キャッシュキーを返さない。env などは写しを持つ）
+        env = {"env": dict(self.env), "inherit_env": list(self.inherit_env), "env_unset": list(self.env_unset),
+               "isolate_home": bool(self.isolate_home)}
+        live = (self.trust_workdir, env, *(bool(getattr(self, k)) for k in OPT_IN_KEYS))
         memo = self.__dict__.get(slot)
         if memo is not None and memo[0] == live:
             return memo[1]
         raw = {k: v for k, v in self.raw.items() if k not in excluded and k not in OPT_IN_KEYS}
         raw["trust_workdir"] = self.trust_workdir
+        # YAML のまま（load_profile と同じ正規化で属性と一致する）なら raw の書き方を残し、ハッシュを従来どおりにする
+        declared = {"env": {str(k): str(v) for k, v in (raw.get("env") or {}).items()}, "inherit_env": raw.get("inherit_env") or [],
+                    "env_unset": raw.get("env_unset") or [], "isolate_home": bool(raw.get("isolate_home", True))}
+        raw.update({k: env[k] for k in ENV_KEYS if env[k] != declared[k]})
         # 既定 off の項目は raw ではなく実際の値から、有効なときだけ入れる（YAML で省略・false のハッシュは従来どおり。Python で
         # dataclasses.replace したプロファイルも、有効にすればキーが分かれる）
         raw.update({k: True for k in OPT_IN_KEYS if getattr(self, k)})
