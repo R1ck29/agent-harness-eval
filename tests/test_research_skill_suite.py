@@ -846,7 +846,7 @@ class TestSyntheticRun(unittest.TestCase):
             self.assertTrue(blind["test_mode"])  # 偽判定役の結果（PR-A: 正式な採否では信頼しない）
             good = SUMMARY.summarize(records, "fake-none", "fake-skill-good", blind, test_mode=True)
             formal = SUMMARY.summarize(records, "fake-none", "fake-skill-good", blind)
-            bad = SUMMARY.summarize(records, "fake-none", "fake-skill-bad", None, test_mode=True)
+            bad = SUMMARY.summarize(records, "fake-none", "fake-skill-bad", None)
             self.assertEqual(good["metrics"]["scoring"]["stale"] + good["metrics"]["scoring"]["unstamped"], [])
             m = good["metrics"]
             self.assertEqual((m["fire_rate"]["exact"], m["false_fire_rate"]["exact"], m["d_cmp_pos"]["exact"],
@@ -855,9 +855,9 @@ class TestSyntheticRun(unittest.TestCase):
             v2 = self._stage0_v2(tmp, run_dir, records, blind)
             if isolated:
                 self.assertEqual((good["verdict"], good["reason_code"]), ("ADOPT", "A1_DET_GAIN"))
-                # AHE はまだ費用ログの SHA-256 を採点に渡さないので、本物の実行は正式な採否に使えない（COD-6 r4 P1-6）
-                self.assertEqual((formal["verdict"], formal["reason_code"]), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
-                self.assertEqual(len(formal["metrics"]["integrity"]["stdout_unbound"]), 36)
+                # AHE が費用ログの SHA-256 を採点に渡すので H0 では止まらない。偽判定役のブラインド結果は正式な採否で信頼しない（COD-6 r5）
+                self.assertEqual((formal["verdict"], formal["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
+                self.assertEqual(formal["metrics"]["integrity"]["stdout_unbound"], [])
                 self.assertEqual((bad["verdict"], bad["reason_code"]), ("REJECT", "R3_FALSE_FIRE_OR_NEG_REGRESS"))
                 self.assertEqual(v2["ahe"]["problems"], [])  # 本物の verdict.json（n/a を含む）と整合する
                 self.assertEqual((v2["verdict"], v2["reason_code"]), ("ADOPT", "A1_DET_GAIN"))

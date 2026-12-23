@@ -572,6 +572,7 @@ class Runner(JudgePhase):
         rec.duration_ms = parsed.duration_ms or pr.wall_ms
         rec.num_turns, rec.tokens = parsed.num_turns, parsed.tokens
         rec.meta, rec.warnings, rec.skill_detection = parsed.meta, parsed.warnings, parsed.skill_detection
+        rec.meta["stdout_sha256"] = hashlib.sha256(tp.stdout.read_bytes()).hexdigest() if tp.stdout.exists() else None
         rec.meta["sandbox"] = sandbox_mode(profile)
         leak = leak_check(rec.tool_calls, "\n".join(out_lines), tdir, self._protected(task), self._sandbox_allow(profile, tp),
                           task.canaries, task.leak_patterns, path_env=env.get("PATH") or "")

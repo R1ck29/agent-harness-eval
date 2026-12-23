@@ -30,8 +30,10 @@ class BlindFake:
         _require_plain_str(self.mode)
         if self.mode not in BLIND_MODES:
             raise ValueError(f"未知の偽判定の方式です: {self.mode}")
-        if type(self.arm_a) is not tuple or any(type(x) is not tuple or [type(v) for v in x] != [str, str] for x in self.arm_a):
+        # 型の列を == で比べない（値の型の型が等価比較を上書きできる。COD-6 r5）
+        if type(self.arm_a) is not tuple or any(type(x) is not tuple or len(x) != 2 for x in self.arm_a):
             raise TypeError("arm_a は (項目 id, 腕) の文字列の組だけです")
+        _require_plain_str(*(v for x in self.arm_a for v in x))
 
     @property
     def identity(self) -> str:

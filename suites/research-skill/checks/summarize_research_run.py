@@ -30,7 +30,7 @@ COD-6 の追加の前提（正式な採否。--test-mode では問わない）:
   （高い費用のログを消すと、刻印と同じ cost_usd に戻って食い違いが消えるため。COD-6 r3 P1-6）。ブラインド結果の由来は、正課題の判定した試行に加えて両腕の全有効試行の記録・費用ログを覆う。
 - 費用ログの結びつき（COD-6 r4 P1-6）: stdout.jsonl の内容が採点の時点の刻印（stdout=）と違えば H0_INTEGRITY_OR_ERROR
   （--test-mode でも）。刻印に stdout の値がない試行は、採点の後の切り詰めを見分けられないので、正式な採否では
-  H0_INTEGRITY_OR_ERROR。値は AHE が試行レコードの meta.stdout_sha256 で渡す（まだ渡さないので、今の実機の実行は正式な採否に使えない）。
+  H0_INTEGRITY_OR_ERROR。値は AHE（harness_eval/runner.py）が試行レコードの meta.stdout_sha256 で渡す（COD-6 r5）。
 """
 from __future__ import annotations
 

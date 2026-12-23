@@ -460,10 +460,30 @@ def _judgments(claims_dir: Path, family: str) -> list[dict[str, Any]]:
     return [json.loads(x) for x in (claims_dir / f"judgments-{family}.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
+def _coverage_problems(claims_dir: Path, jm: dict[str, Any], items: dict[str, dict[str, Any]], answers: dict[str, Any]) -> list[str]:
+    """票が手順（PROTOCOL）どおりにそろっていない理由（COD-6 r5 P1-8: 欠けた票は UNKNOWN と数えるので、元のラベルが UNKNOWN だと
+    実行していない再判定が一致に見える）。追加の 2 票が要る項目は、記録（round2_items）を信じず 1 票目のラベルから決め直す。"""
+    families, judges = sorted(jm["families"]), sorted(jm.get("judges") or {})
+    if not families or families != judges:
+        return [f"票の系統 {families} が判定役の記録 {judges} と一致しません"]
+    votes = {f: _votes(claims_dir, f, jm["items_sha256"]) for f in families}
+    recorded = set(jm.get("round2_items") or [])
+    out = []
+    for iid, it in items.items():
+        rows = answers[it["task"]]["rows"]
+        again = needs_round2({f: vote_labels(votes[f].get(iid, {}).get(1), rows, it["text"]) for f in families})
+        need = {1, 2, 3} if again else {1}
+        out += [f"{f}/{iid}: 票が手順どおりにそろっていません" for f in families if set(votes[f].get(iid, {})) != need]
+        if (iid in recorded) != again:
+            out.append(f"{iid}: 追加の票の記録（round2_items）が 1 票目の結果と一致しません")
+    return out
+
+
 def vote_binding_problems(claims_dir: Path) -> list[str]:
     """票が、登録した台帳に残した実際の呼び出し（系統・判定役・項目・票・段階・セッション・プロンプトと応答の SHA-256）と生の
     応答に結びつかない理由（COD-6 r3・r4 P1-8: 較正の判定と再判定が、それぞれ別に実行した呼び出しであることの証拠に使う）。
-    プロンプトは、このフォルダの項目と区切りの文字列（nonce）から作り直す。写した票（reuse）は認めない。"""
+    プロンプトは、このフォルダの項目と区切りの文字列（nonce）から作り直す。写した票（reuse）は認めない。全項目・全系統の票が
+    手順どおりにそろっていることも求める（COD-6 r5）。"""
     jm = json.loads((claims_dir / "judge_manifest.json").read_text(encoding="utf-8"))
     try:
         calls = judge_budget.registered_calls(jm.get("ledger"))
@@ -472,7 +492,7 @@ def vote_binding_problems(claims_dir: Path) -> list[str]:
     seed = json.loads((claims_dir / "key_secret.json").read_text(encoding="utf-8"))["nonce_seed"]
     items = {it["id"]: it for it in _items(claims_dir)}
     answers = {t: load_answers(t) for t in {it["task"] for it in items.values()}}
-    out = []
+    out = _coverage_problems(claims_dir, jm, items, answers)
     for f in jm["families"]:
         for j in _judgments(claims_dir, f):
             raw, it = j.get("raw"), items[j["id"]]
