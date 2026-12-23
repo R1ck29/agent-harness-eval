@@ -110,16 +110,16 @@ class TestProvenanceRejections(unittest.TestCase):
         target = next(r for r in changed if r["task_id"] in base.POS_IDS and r["profile_id"] == "cand")
         target["duration_ms"] = 1  # 採点後・prepare 後に試行レコードを書き換える（費用以外）
         self.assertEqual(self.r.verdict(agg, changed), ("HOLD", "H3_BLIND_UNRELIABLE"))
-        target["cost_usd"] = 0.01  # 費用の書き換えは採点の時点の刻印（cost=）と食い違う（COD-6 P6）
-        self.assertEqual(self.r.verdict(agg, changed), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
-        # 費用ログ（stdout.jsonl）を prepare の後に足す・書き換える
+        # 費用ログ（stdout.jsonl）を prepare の後に書き換える・消す
         log = Path(target["trial_dir"]) / "stdout.jsonl"
+        kept = log.read_text(encoding="utf-8")
         log.write_text(json.dumps({"type": "result", "total_cost_usd": 0.01}) + "\n", encoding="utf-8")
-        self.assertEqual(self.r.verdict(agg), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
-        original = next(r for r in self.r.records if r["trial_dir"] == target["trial_dir"])["cost_usd"]
-        log.write_text(json.dumps({"type": "result", "total_cost_usd": original}) + "\n", encoding="utf-8")
+        self.assertEqual(self.r.verdict(agg), ("HOLD", "H0_INTEGRITY_OR_ERROR"))  # 採点の時点の刻印（cost=）と食い違う（COD-6 P6）
+        log.write_text("\n" + kept, encoding="utf-8")
         self.assertEqual(self.r.verdict(agg), ("HOLD", "H3_BLIND_UNRELIABLE"))  # 費用が同じでも費用ログの差し替え
         log.unlink()
+        self.assertEqual(self.r.verdict(agg), ("HOLD", "H0_INTEGRITY_OR_ERROR"))  # 費用ログがない（COD-6 r3 P1-6）
+        log.write_text(kept, encoding="utf-8")
         self.assertEqual(self.r.verdict(agg), ("ADOPT", "A2_BLIND_WIN_NONINF"))
         # 保存済みの集計だけの書き換え（生の判定から集計し直すと一致しない）
         forged = dict(agg, blind_win_rate_exact="1/10", blind_win_rate=0.1)
@@ -173,16 +173,22 @@ class TestProvenanceRejections(unittest.TestCase):
         reg = {"approved_by": "test", "judges": [base.registry_entry("f1", "openai", "id-a"),
                                                  base.registry_entry("f2", "anthropic", "id-b")]}
         self.assertEqual(self.r.verdict(real, test_mode=False, registry=reg), ("HOLD", "H3_BLIND_UNRELIABLE"))
-        self.assertEqual(self.r.verdict(SUMMARY.RecomputedBlind(real), test_mode=False, registry=reg),
-                         ("ADOPT", "A2_BLIND_WIN_NONINF"))
+        with base.recomputed(real) as blind_dir:  # 登録済みの経路で、生の判定から集計し直した値のときだけ
+            res = SUMMARY.summarize(self.r.records, "base", "cand", real, False, reg, blind_dir)
+        self.assertEqual((res["verdict"], res["reason_code"]), ("ADOPT", "A2_BLIND_WIN_NONINF"))
 
     def test_command_judges_record_identity_and_are_not_test_mode(self) -> None:
         d = self.r.tmp / "blind-cmd"
         BLIND.prepare(self.r.run, "base", "cand", d)
         echo = f'"{sys.executable}" -c "import sys; sys.stdin.read(); print(\'WINNER: TIE\')"'
-        budget = {**BLIND.judge_budget.load_budget(), "approved_by": "test"}  # 実判定役は承認済みの台帳が要る（COD-6 P1）
-        led = BLIND.judge_budget.Ledger(self.r.tmp / "ledger.jsonl", budget, "blind", 80, Decimal("100"))
-        BLIND.judge(d, {"alpha": BLIND.command_judge(echo), "beta": BLIND.command_judge(echo + " ")}, led)
+        path = self.r.tmp / "ledger.jsonl"  # 実判定役は承認済みの登録した台帳と、判定役の登録が要る（COD-6 P1・r3）
+        budget = {**BLIND.judge_budget.load_budget(), "approved_by": "test", "ledger": str(path)}
+        led = BLIND.judge_budget.Ledger(path, budget, "blind", 80, Decimal("100"))
+        judges = {"alpha": BLIND.command_judge(echo), "beta": BLIND.command_judge(echo + " ")}
+        reg = {"approved_by": "test", "judges": [base.registry_entry("alpha", "openai", judges["alpha"].identity),
+                                                 base.registry_entry("beta", "anthropic", judges["beta"].identity)]}
+        with base.trusted_routes():
+            BLIND.judge(d, judges, led, reg)
         agg = BLIND.aggregate(d)
         self.assertFalse(agg["test_mode"])
         self.assertEqual(set(agg["judges"]), {"alpha", "beta"})

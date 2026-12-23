@@ -26,7 +26,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_research_skill_suite as base  # noqa: E402
 
 sys.path.insert(0, str(base.CHECKS))
-# 同じモジュールの実体を使う（偽判定役の登録・RecomputedBlind の型を共有するため）
 import blind_pair_judge as BLIND  # noqa: E402
 import calibration as CAL  # noqa: E402
 import claim_judge as CJ  # noqa: E402
@@ -44,8 +43,14 @@ def approved_budget() -> dict:
 
 def ledger(path: Path, stage: str = "blind", calls: int = 1000, usd: str = "1000", approved: bool = True,
            test_mode: bool = False) -> BUDGET.Ledger:
-    b = approved_budget() if approved else BUDGET.load_budget()
+    b = {**approved_budget(), "ledger": str(path)} if approved else BUDGET.load_budget()  # 登録した台帳（COD-6 r3）
     return BUDGET.Ledger(path, b, stage, calls, Decimal(usd), test_mode=test_mode)
+
+
+def registry_for(judges: dict) -> dict:
+    """判定役の identity を codex=openai・claude=anthropic として登録した、承認済みの登録簿。"""
+    return {"approved_by": "test", "judges": [base.registry_entry(f, {"codex": "openai", "claude": "anthropic"}[f], j.identity)
+                                              for f, j in judges.items()]}
 
 
 def marker_cmd(marker: Path, out: str = "WINNER: TIE") -> str:
@@ -66,6 +71,10 @@ class Tmp(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="rs-cod6-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        # 実判定役の流れを試すため、試験用の経路だけ確かめられる扱いにする（本番は空で全部拒む。cod6_r3 の P1-5 で見る）
+        routes = base.trusted_routes()
+        routes.start()
+        self.addCleanup(routes.stop)
 
     def run_dir(self, **kw) -> tuple[list[dict], Path]:
         recs = base.scenario(**kw)
@@ -83,7 +92,7 @@ class Tmp(unittest.TestCase):
         d = self.blind_dir(run, name)
         key = json.loads((d / "key_secret.json").read_text(encoding="utf-8"))
         BLIND.judge(d, {"codex": key_judge("id-codex", key, want), "claude": key_judge("id-claude", key, want)},
-                    ledger(self.tmp / f"{name}-ledger.jsonl"))
+                    ledger(self.tmp / f"{name}-ledger.jsonl"), REGISTRY)
         return d
 
 
@@ -122,14 +131,15 @@ class TestP1BlindJudgesGoThroughTheLedger(Tmp):
         judges = {"codex": BLIND.command_judge(marker_cmd(marker)), "claude": BLIND.command_judge(marker_cmd(marker) + " ")}
         n_items = sum(1 for x in (d / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip())
         small = ledger(self.tmp / "l.jsonl", calls=n_items * 2 - 1)
-        BLIND.judge(d, judges, small)  # S2: 最悪の場合（全項目 × 2 系統）が残りの回数を超えるので始めない
+        reg = registry_for(judges)
+        BLIND.judge(d, judges, small, reg)  # S2: 最悪の場合（全項目 × 2 系統）が残りの回数を超えるので始めない
         self.assertFalse(marker.exists())
         manifest = json.loads((d / "judge_manifest.json").read_text(encoding="utf-8"))
         self.assertFalse(manifest["complete"])
         self.assertIn("S2", manifest["stop_reason"])
         self.assertFalse(BLIND.aggregate(d)["complete"])
         led = ledger(self.tmp / "l.jsonl")
-        BLIND.judge(d, judges, led)
+        BLIND.judge(d, judges, led, reg)
         self.assertTrue(marker.exists())
         entries = led.entries()
         self.assertEqual(len(entries), n_items * 2)
@@ -189,8 +199,9 @@ class TestP2TestModeCannotRunRealClaimJudges(Tmp):
         jm = CJ.judge(self.claims, {"fake-1": CJ.fake_judge("all-pass", "1"), "fake-2": CJ.fake_judge("all-pass", "2")},
                       ledger(self.tmp / "l.jsonl", "stage1", approved=False, test_mode=True))
         self.assertTrue(jm["test_mode"])
-        jm = CJ.judge(self.claims, {"codex": CJ.command_judge(self.cmd), "claude": CJ.command_judge(self.cmd + " ")},
-                      ledger(self.tmp / "l2.jsonl", "stage1"))  # 承認済みの台帳の実判定役だけが test_mode=false
+        real = {"codex": CJ.command_judge(self.cmd), "claude": CJ.command_judge(self.cmd + " ")}
+        jm = CJ.judge(self.claims, real, ledger(self.tmp / "l2.jsonl", "stage1"),
+                      registry=registry_for(real))  # 承認済みの台帳の実判定役だけが test_mode=false
         self.assertFalse(jm["test_mode"])
         self.assertTrue(self.marker.exists())
 
@@ -201,8 +212,7 @@ class TestP3FormalBlindNeedsRawRecomputation(Tmp):
         recs, run = self.run_dir()
         d = self.formal_blind(run)
         fresh = SUMMARY.verify_blind(None, d)
-        self.assertIsInstance(fresh, SUMMARY.RecomputedBlind)
-        self.assertEqual(SUMMARY.summarize(recs, "base", "cand", fresh, False, REGISTRY)["verdict"], "ADOPT")
+        self.assertEqual(SUMMARY.summarize(recs, "base", "cand", None, False, REGISTRY, d)["verdict"], "ADOPT")
         saved = json.loads(json.dumps(fresh))  # blind-summary.json として保存・読み込みした集計
         res = SUMMARY.summarize(recs, "base", "cand", saved, False, REGISTRY)
         self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
@@ -302,21 +312,23 @@ class TestP5JudgeIndependenceIsPreregistered(Tmp):
         key = json.loads((d / "key_secret.json").read_text(encoding="utf-8"))
         a, b = BLIND.command_judge(f"\"{sys.executable}\" -c pass"), BLIND.command_judge(f"\"{sys.executable}\" -c pass -x")
         self.assertNotEqual(a.identity, b.identity)  # レビューの再現: コマンドのハッシュは違う
+        both = {"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity),
+                                                  base.registry_entry("claude", "anthropic", b.identity)]}
         BLIND.judge(d, {"codex": key_judge(a.identity, key), "claude": key_judge(b.identity, key)},
-                    ledger(self.tmp / "l.jsonl"))
-        fresh = SUMMARY.verify_blind(None, d)
-        self.assertFalse(fresh["test_mode"])
-        for reg, ok in ((None, False),  # 登録簿（judge_registry.json）は未承認・空
-                        ({"approved_by": None, "judges": [base.registry_entry("codex", "openai", a.identity),
-                                                          base.registry_entry("claude", "anthropic", b.identity)]}, False),
-                        ({"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity),
-                                                            base.registry_entry("claude", "openai", b.identity)]}, False),
-                        ({"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity)]}, False),
-                        ({"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity),
-                                                            base.registry_entry("claude", "anthropic", b.identity)]}, True)):
+                    ledger(self.tmp / "l.jsonl"), both)
+        self.assertFalse(SUMMARY.verify_blind(None, d)["test_mode"])
+        for reg in (None,  # 登録簿（judge_registry.json）は未承認・空
+                    {**both, "approved_by": None},
+                    {"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity),
+                                                       base.registry_entry("claude", "openai", b.identity)]},
+                    {"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity)]}):
             with self.subTest(reg=reg):
-                res = SUMMARY.summarize(recs, "base", "cand", fresh, False, reg)
-                self.assertEqual(res["verdict"] == "ADOPT", ok, res["blind"]["judge_problems"])
+                res = SUMMARY.summarize(recs, "base", "cand", None, False, reg, d)
+                self.assertNotEqual(res["verdict"], "ADOPT")
+        # 同じ実行ファイルを別の提供元として登録・承認しても、本番の経路の一覧（空）では採用しない（COD-6 r3 P1-5）
+        with mock.patch.object(REG, "VERIFIABLE_ROUTES", frozenset()):
+            res = SUMMARY.summarize(recs, "base", "cand", None, False, both, d)
+        self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
 
     def test_committed_registry_is_unapproved_and_empty(self) -> None:
         reg = REG.load()
@@ -331,7 +343,8 @@ class TestP5JudgeIndependenceIsPreregistered(Tmp):
         cmd = f"\"{sys.executable}\" -c \"import sys, json; sys.stdin.read(); print('x')\""
         a, b = CJ.command_judge(cmd), CJ.command_judge(cmd + " -x")
         self.assertNotEqual(a.identity, b.identity)
-        CJ.judge(claims, {"codex": a, "claude": b}, ledger(self.tmp / "l.jsonl", "stage1"))
+        CJ.judge(claims, {"codex": a, "claude": b}, ledger(self.tmp / "l.jsonl", "stage1"),
+                 registry=registry_for({"codex": a, "claude": b}))
         reasons = CJ.aggregate(claims)["usable_reasons"]
         self.assertTrue(any("事前登録" in r for r in reasons), reasons)
         same_vendor = {"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity),
@@ -339,7 +352,7 @@ class TestP5JudgeIndependenceIsPreregistered(Tmp):
         self.assertTrue(any("提供元" in r for r in CJ.aggregate(claims, registry=same_vendor)["usable_reasons"]))
         # decide_v2 も意味判定の判定役を登録簿で確かめる（claim-summary.json の usable_reasons が空でも）
         claims_doc = {"baseline": "base", "candidate": "cand", "trials": {}, "usable_reasons": [], "test_mode": False,
-                      "judges": {"codex": a.identity, "claude": b.identity}, "binding": {}}
+                      "families": ["claude", "codex"], "judges": {"codex": a.identity, "claude": b.identity}, "binding": {}}
         probs = V2.claims_problems(claims_doc, [], "base", "cand", False, {"passed": True, "binding": None}, None)
         self.assertTrue(any("事前登録" in p for p in probs), probs)
         ok = {"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity),
@@ -352,14 +365,14 @@ class TestP6CostEvidenceIsBoundAtGrading(Tmp):
     def test_negative_trial_cost_rewrite_cannot_turn_r3_into_adopt(self) -> None:
         recs, run = self.run_dir(cand_neg_cost=0.08)  # 負課題の費用比 2.0 ≥ 1.5 → R3
         d = self.formal_blind(run)
-        fresh = SUMMARY.verify_blind(None, d)
-        self.assertEqual(SUMMARY.summarize(recs, "base", "cand", fresh, False, REGISTRY)["reason_code"],
+        self.assertEqual(SUMMARY.summarize(recs, "base", "cand", None, False, REGISTRY, d)["reason_code"],
                          "R3_FALSE_FIRE_OR_NEG_REGRESS")
         cheap = json.loads(json.dumps(recs))
-        for r in cheap:  # レビューの再現: 採点の後に負課題の候補の費用を書き換える
+        for r in cheap:  # レビューの再現: 採点の後に負課題の候補の費用（記録と費用ログ）を書き換える
             if r["task_id"] in base.NEG_IDS and r["profile_id"] == "cand":
                 r["cost_usd"] = 0.04
-        res = SUMMARY.summarize(cheap, "base", "cand", fresh, False, REGISTRY)
+                base.write_cost_log(Path(r["trial_dir"]), 0.04)
+        res = SUMMARY.summarize(cheap, "base", "cand", None, False, REGISTRY, d)
         self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H0_INTEGRITY_OR_ERROR"))
         self.assertEqual(len(res["metrics"]["integrity"]["cost_mismatch"]), 6)
         # 費用の刻印まで書き換えても、ブラインド結果の由来（両腕の全有効試行の記録）が食い違うので ADOPT にならない
@@ -367,7 +380,7 @@ class TestP6CostEvidenceIsBoundAtGrading(Tmp):
             for g in r["grader_results"]:
                 if g.get("type") == "command":
                     g["reason"] = g["reason"].replace("cost=0.08", "cost=0.04")
-        res = SUMMARY.summarize(cheap, "base", "cand", fresh, False, REGISTRY)
+        res = SUMMARY.summarize(cheap, "base", "cand", None, False, REGISTRY, d)
         self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
         self.assertTrue(any("rs-neg" in p for p in res["blind"]["provenance_problems"]), res["blind"]["provenance_problems"])
 
@@ -478,13 +491,13 @@ class TestP8GateStatusVerifiesEvidence(Tmp):
         CJ.judge(claims, {"fake-1": CJ.fake_judge("all-pass", "1"), "fake-2": CJ.fake_judge("all-pass", "2")},
                  BUDGET.Ledger(self.tmp / "l.jsonl", BUDGET.load_budget(), "calibration-validation", 10000, Decimal("1000"),
                                test_mode=True))
-        rejudge = self.tmp / "rejudge.json"
-        rejudge.write_text(json.dumps(CJ.aggregate(claims)), encoding="utf-8")
+        rejudge = self.tmp / "rejudge"
+        shutil.copytree(claims, rejudge)
         ev = CAL.evidence(claims, rejudge)
         st = CAL.gate_status(self.forged(gate, evidence=ev), gpath)
         self.assertFalse(st["passed"])
         self.assertIn("一致しません", st["reason"])
-        rejudge.write_text("{}", encoding="utf-8")  # 評価の後に再判定の結果を差し替えた
+        (rejudge / "judge_manifest.json").write_text("{}", encoding="utf-8")  # 評価の後に再判定の結果を差し替えた
         self.assertIn("再判定", CAL.gate_status(self.forged(gate, evidence=ev), gpath)["reason"])
 
     def test_pass_only_when_independent_recomputation_agrees(self) -> None:
@@ -492,8 +505,9 @@ class TestP8GateStatusVerifiesEvidence(Tmp):
         claims = self.tmp / "val"
         claims.mkdir()
         (claims / "manifest.json").write_text("{}", encoding="utf-8")
-        rejudge = self.tmp / "rejudge.json"
-        rejudge.write_text("{}", encoding="utf-8")
+        rejudge = self.tmp / "rejudge"
+        rejudge.mkdir()
+        (rejudge / "judge_manifest.json").write_text("{}", encoding="utf-8")
         path = self.forged(gate, evidence=CAL.evidence(claims, rejudge))
         with mock.patch.object(CAL, "verify", return_value=[]) as v:
             self.assertTrue(CAL.gate_status(path, gpath)["passed"])

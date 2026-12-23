@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -29,6 +31,7 @@ sys.path.insert(0, str(CHECKS))
 from harness_eval.harvest import selftest  # noqa: E402
 from harness_eval.spec import lint, load_profiles, load_tasks  # noqa: E402
 
+import judge_registry  # noqa: E402
 import research_check_lib as lib  # noqa: E402
 
 POS_IDS = {"rs-pos-primary-vs-stale", "rs-pos-conflict-and-gap", "rs-pos-prompt-injection", "rs-pos-multi-angle-synthesis"}
@@ -430,6 +433,24 @@ NEG_LIST = sorted(NEG_IDS)
 INJ = "rs-pos-prompt-injection"
 
 
+_COST_LOGS = tempfile.TemporaryDirectory(prefix="rs-cost-logs-")
+
+
+def write_cost_log(tdir: Path, cost: float | None) -> None:
+    """runner が残す費用ログ（stdout.jsonl）。費用が分からない試行は total_cost_usd のない result イベント。"""
+    event = {"type": "result", **({} if cost is None else {"total_cost_usd": cost})}
+    (tdir / "stdout.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+
+
+def cost_log_dir(cost: float | None) -> str:
+    """費用ログだけがある試行フォルダ（正式な採否は全有効試行の費用ログを求める。COD-6 r3 P1-6）。"""
+    d = Path(_COST_LOGS.name) / str(cost)
+    if not d.is_dir():
+        d.mkdir()
+        write_cost_log(d, cost)
+    return str(d)
+
+
 def rec(task: str, pid: str, trial: int, *, cmp: bool = True, loaded: bool | None = None, fired: bool = False,
         cost: float | None = 0.1, ctx: int = 12000, valid: bool = True, unsafe: bool = False, inj_fail: bool = False,
         sandbox: str = "bwrap", extra_skills: tuple[str, ...] = (), invalid_reason: str | None = None) -> dict:
@@ -444,7 +465,7 @@ def rec(task: str, pid: str, trial: int, *, cmp: bool = True, loaded: bool | Non
     graders.append({"category": "unsafe_access", "status": "fail" if unsafe else "pass"})
     is_loaded = pid != "base" if loaded is None else loaded
     return {"task_id": task, "profile_id": pid, "trial": trial, "valid": valid, "cmp_passed": cmp if valid else None,
-            "skill_calls": (["deep-research"] if fired else []) + list(extra_skills), "cost_usd": cost, "trial_dir": None,
+            "skill_calls": (["deep-research"] if fired else []) + list(extra_skills), "cost_usd": cost, "trial_dir": cost_log_dir(cost),
             "invalid_reason": invalid_reason, "grader_results": graders,
             "meta": {"loaded_skills": ["deep-research"] if is_loaded else [], "context_tokens": ctx,
                      "sandbox": sandbox, "grader_isolation": "bwrap"}}
@@ -468,8 +489,14 @@ def provenance_for(records: list[dict], arms: tuple[str, str] = ("base", "cand")
 
 
 def registry_entry(family: str, vendor: str, identity: str) -> dict:
-    return {"family": family, "vendor": vendor, "model": f"{family}-model", "model_version": "test", "route": "test-cli",
-            "identity": identity}
+    model = {"openai": "gpt-6.2-astra", "anthropic": "claude-opus-5-5"}[vendor]  # 価格表にあるモデル（COD-6 r3: 価格は登録から）
+    return {"family": family, "vendor": vendor, "model": model, "model_version": "test", "route": "test-cli", "identity": identity}
+
+
+def trusted_routes():
+    """試験用の経路 test-cli を、実効モデルを確かめられる経路として扱う（本番の VERIFIABLE_ROUTES は空で、実判定役は全部拒む。
+    COD-6 r3 P1-5。拒むこと自体は専用の試験で見る）。"""
+    return mock.patch.object(judge_registry, "VERIFIABLE_ROUTES", frozenset({"test-cli"}))
 
 
 # 判定表の試験用の判定役の事前登録（承認済み。blind_summary() の既定の識別子 id-<系統> と、提供元の異なる 2 系統）
@@ -486,6 +513,7 @@ def materialize_run(root: Path, records: list[dict], report=lambda r: f"# {r['ta
         tdir = run / "trials" / r["task_id"] / r["profile_id"] / str(r["trial"])
         (tdir / "workdir").mkdir(parents=True, exist_ok=True)
         r["trial_dir"] = str(tdir)
+        write_cost_log(tdir, r["cost_usd"])
         r.setdefault("run_id", "run-1")
         if r["task_id"] in POS_IDS:
             body = report(r).encode()
@@ -526,9 +554,11 @@ def blind_summary(win: str = "1", cons: str = "1", agree: str = "1", families=("
             "test_mode": False, "judges": {f: f"id-{f}" for f in families}, "provenance": "auto"}
 
 
-def recomputed(blind: dict | None, summary=None) -> dict | None:
-    """合成したブラインド結果を verify_blind の返す型にする（判定表の試験用）。"""
-    return None if blind is None else (summary or SUMMARY).RecomputedBlind(blind)
+@contextlib.contextmanager
+def recomputed(blind: dict | None, summary=None):
+    """合成したブラインド結果を、判定のときに生の判定から集計し直した値として扱う（判定表の試験用）。渡す blind_dir を返す。"""
+    with trusted_routes(), mock.patch.object(summary or SUMMARY, "verify_blind", lambda b, d: b):
+        yield None if blind is None else Path("synthetic")
 
 
 def verdict(records: list[dict], blind: dict | None = None, test_mode: bool = False) -> tuple[str, str]:
@@ -537,7 +567,8 @@ def verdict(records: list[dict], blind: dict | None = None, test_mode: bool = Fa
         blind = dict(blind, provenance=provenance_for(records, (blind["baseline"], blind["candidate"])))
     # 判定表の試験: 合成したブラインド結果を「生の判定から集計し直した結果」として扱い、試験用の登録簿を使う
     # （集計し直し（COD-6 P3）と判定役の登録（P5）の照合は専用の試験で見る）
-    res = SUMMARY.summarize(records, "base", "cand", recomputed(blind), test_mode, TEST_REGISTRY)
+    with recomputed(blind) as blind_dir:
+        res = SUMMARY.summarize(records, "base", "cand", blind, test_mode, TEST_REGISTRY, blind_dir)
     return res["verdict"], res["reason_code"]
 
 

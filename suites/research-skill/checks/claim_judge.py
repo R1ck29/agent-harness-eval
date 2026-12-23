@@ -53,6 +53,7 @@ import yaml  # noqa: E402
 from harness_eval.judging import judge_identity  # noqa: E402
 
 import blind_pair_judge as bpj  # noqa: E402  mask・split_command・family_names を再利用する
+import fake_judges  # noqa: E402  偽判定役（データだけの型。COD-6 r3 P1-2）
 import judge_budget  # noqa: E402
 import judge_registry  # noqa: E402  判定役の事前登録（COD-6 P5）
 import summarize_research_run as summary  # noqa: E402
@@ -87,7 +88,7 @@ PROMPT = """あなたは調査レポートの採点者です。下の「正解�
 {text}
 {end}
 """
-FAKE_MODES = ("all-pass", "all-fail", "invalid", "unknown")
+FAKE_MODES = fake_judges.CLAIM_MODES
 
 
 # ---------------------------------------------------------------- 正解事実表
@@ -275,18 +276,9 @@ def _items(claims_dir: Path) -> list[dict[str, Any]]:
     return [json.loads(x) for x in (claims_dir / "items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
-def fake_judge(mode: str, tag: str = "") -> Callable[[str, dict[str, Any], dict[str, Any]], str]:
+def fake_judge(mode: str, tag: str = "") -> fake_judges.ClaimFake:
     """試験用の偽判定役（モデルを呼ばない）。引用は本文の先頭 12 字（逐語で存在する）。tag は識別子を系統ごとに分ける。"""
-    def run(prompt: str, item: dict[str, Any], answers: dict[str, Any]) -> str:
-        if mode == "invalid":
-            return "PASS"
-        quote = item["text"].strip()[:12]
-        verdict = {"all-pass": "PASS", "all-fail": "FAIL", "unknown": "UNKNOWN"}[mode]
-        return json.dumps({"rows": [{"id": r["id"], "verdict": verdict, "quote": quote} for r in answers["rows"]]},
-                          ensure_ascii=False)
-    run.identity = f"fake:{mode}:{tag}"  # type: ignore[attr-defined]
-    run.fake = True  # type: ignore[attr-defined]
-    return judge_budget.register_fake(run)  # 予算の免除は登録した偽判定役だけ（COD-6 P2）
+    return fake_judges.ClaimFake(mode, tag)
 
 
 def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[str, dict[str, Any], dict[str, Any]], str]:
@@ -337,8 +329,11 @@ def reusable_votes(prev_dir: Path, identities: dict[str, Any], test_mode: bool, 
 
 
 def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge_budget.Ledger,
-          models: dict[str, str] | None = None, answers_dir: Path = ANSWERS, reuse: list[Path] | None = None) -> dict[str, Any]:
+          models: dict[str, str] | None = None, answers_dir: Path = ANSWERS, reuse: list[Path] | None = None,
+          registry: dict[str, Any] | None = None) -> dict[str, Any]:
     """事前登録の票の手順で全項目を判定する。上限で止まったら complete: false（集計は未確定として扱う）。
+    実判定役の身元と価格は判定役の事前登録（registry。既定は judge_registry.json）で確かめ、確かめられなければ 1 回も呼ばない。
+    models（--model）は偽判定役の見積もりだけに使い、実判定役では登録のモデルと違えば拒む（COD-6 r3）。
     reuse: 前の判定のフォルダ。同じ本文・正解事実表・プロンプト・手順・判定役の票を写し、呼び出さない（Stage 2a で
     Stage 1 の判定を使う。再利用できなかった項目は判定し直し、その費用は reuse-failure などの段階で数える）。"""
     judges = dict(zip(bpj.family_names(list(judges)), judges.values(), strict=True))
@@ -346,13 +341,15 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     items = _items(claims_dir)
     answers = {t: load_answers(t, answers_dir) for t in {it["task"] for it in items}}
     sha = _sha((claims_dir / "items.jsonl").read_bytes())
+    # 試験モードは偽判定役の型から決める（自己申告の属性や --test-mode では決めない）。試験モードの台帳で実判定役を呼ぶ・
+    # 未承認の予算で実判定役を呼ぶ・身元と価格を確かめられない判定役を呼ぶのは、出力を消す前・呼び出しの前に拒む（COD-6 P2・r3）
+    test_mode = ledger.authorize(judges)
+    ledger.require_outside(claims_dir)
+    prices = _prices(judges, models or {}, registry)
     (claims_dir / "judge_manifest.json").unlink(missing_ok=True)
     for f in judges:
         (claims_dir / f"judgments-{f}.jsonl").write_text("", encoding="utf-8")
     identities = {f: getattr(j, "identity", None) for f, j in judges.items()}
-    # 試験モードは登録済みの偽判定役から決める（自己申告の属性や --test-mode では決めない）。試験モードの台帳で実判定役を
-    # 呼ぶ・未承認の予算で実判定役を呼ぶのは、呼び出しの前に拒む（COD-6 P2）
-    test_mode = ledger.authorize(judges)
     prior: dict[str, Any] = {}
     for d in reuse or []:
         prior.update(reusable_votes(d, identities, test_mode, answers_dir))
@@ -365,16 +362,16 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
             with (claims_dir / f"judgments-{f}.jsonl").open("a", encoding="utf-8") as fh:
                 for vote, parsed in sorted(hit["votes"][f].items()):
                     fh.write(json.dumps({"id": it["id"], "vote": vote, "parsed": parsed, "reused_from": hit["from"],
-                                         "items_sha256": sha}, ensure_ascii=False) + "\n")
+                                         "identity": identities[f], "items_sha256": sha}, ensure_ascii=False) + "\n")
         reused.append(it["id"])
         if hit["round2"]:
             round2.append(it)
     items_to_judge = [it for it in items if it["id"] not in set(reused)]
-    fam_kind = {f: _family_kind(f, models) for f in judges}
 
     def est(item: dict[str, Any], f: str) -> Decimal:
-        return judge_budget.call_usd(fam_kind[f], len(item["text"]) if item["focus"] == "report" else
-                                     max(len(item["text"]), judge_budget.NEG_MAX_CHARS), (models or {}).get(f))
+        kind, model = prices[f]
+        return judge_budget.call_usd(kind, len(item["text"]) if item["focus"] == "report" else
+                                     max(len(item["text"]), judge_budget.NEG_MAX_CHARS), model)
 
     worst = sum((est(it, f) for it in items_to_judge for f in judges), Decimal(0)) * judge_budget.MAX_VOTES
     stop = ledger.preflight(worst, len(items_to_judge) * len(judges) * judge_budget.MAX_VOTES)
@@ -387,14 +384,16 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
         if why:
             raise BudgetStop(why)
         a = answers[it["task"]]
-        raw = judges[f](build_prompt(it, a, nonce(key["nonce_seed"], it["id"], f, vote)), it, a)
+        prompt = build_prompt(it, a, nonce(key["nonce_seed"], it["id"], f, vote))
+        charged = ledger.charge(f, it["id"], vote, usd, identities[f])  # 呼ぶ前に費用を記録する（COD-6 r3 P1-1）
+        raw = judges[f](prompt, it, a) or ""
         parsed = parse_vote(raw, [r["id"] for r in a["rows"]])
-        ledger.record(f, it["id"], vote, usd, parsed is not None)
+        ledger.settle(charged, parsed is not None, raw)
         calls += 1
         bad += parsed is None
         with (claims_dir / f"judgments-{f}.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"id": it["id"], "vote": vote, "parsed": parsed, "raw_sha256": _sha((raw or "").encode()),
-                                 "raw_head": (raw or "")[:200], "items_sha256": sha}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"id": it["id"], "vote": vote, "parsed": parsed, "raw": raw, "call": charged,
+                                 "identity": identities[f], "items_sha256": sha}, ensure_ascii=False) + "\n")
         if calls == S4_WINDOW and Decimal(bad) / calls > S4_MAX_BAD:
             raise BudgetStop(f"S4: 最初の {S4_WINDOW} 回で形式の逸脱・失敗が {bad} 回（設定の不具合とみなして止める）")
         return vote_labels(parsed, a["rows"], it["text"])
@@ -417,16 +416,25 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
         stop = None
     round2 += new_round2  # 途中で止まった場合も、追加の票に回した項目は 3 票を期待する（欠けた票は UNKNOWN）
     manifest = {"items_sha256": sha, "families": sorted(judges), "judges": identities, "reused_items": sorted(reused),
-                "models": models or {}, "test_mode": test_mode, "protocol": PROTOCOL, "complete": stop is None,
+                "models": {f: m for f, (_, m) in prices.items() if m}, "test_mode": test_mode, "protocol": PROTOCOL, "complete": stop is None,
                 "stop_reason": stop, "calls": calls, "round2_items": sorted(it["id"] for it in round2),
-                "ledger_session": ledger.session, "stage": ledger.stage}
+                "ledger": str(ledger.path), "ledger_session": ledger.session, "stage": ledger.stage}
     (claims_dir / "judge_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
-def _family_kind(family: str, models: dict[str, str] | None) -> str:
-    """価格の系統（claude_code / codex）。系統名に claude・codex を含めるか、--model で価格表のモデルを指定する。"""
-    return judge_budget.price_family(family, (models or {}).get(family))
+def _prices(judges: dict[str, Any], models: dict[str, str], registry: dict[str, Any] | None) -> dict[str, tuple[str, str | None]]:
+    """系統 → (価格の系統, モデル)。実判定役は事前登録のモデルだけで決め、--model の申告が違えば拒む（COD-6 r3）。偽判定役は
+    名前か --model で見積もる（費用はかからない）。"""
+    out = judge_registry.pricing(judges, registry)
+    for f, m in models.items():
+        if f not in judges:
+            continue
+        if judge_budget.is_verified_fake(judges[f]):
+            out[f] = (judge_budget.price_family(f, m), m)
+        elif m != out[f][1]:
+            raise ValueError(f"{f}: --model {m} が判定役の事前登録のモデル {out[f][1]} と一致しません")
+    return out
 
 
 # ---------------------------------------------------------------- aggregate
@@ -445,6 +453,48 @@ def _votes(claims_dir: Path, family: str, sha: str) -> dict[str, dict[int, dict[
             raise ValueError(f"{f.name}: 同じ票が重複しています（{j['id']} の {j['vote']} 票目）")
         out[j["id"]][j["vote"]] = j.get("parsed")
     return out
+
+
+def _judgments(claims_dir: Path, family: str) -> list[dict[str, Any]]:
+    return [json.loads(x) for x in (claims_dir / f"judgments-{family}.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def vote_binding_problems(claims_dir: Path) -> list[str]:
+    """票が、台帳に残した実際の呼び出し（系統・判定役・項目・票・段階・セッション・応答の SHA-256）と生の応答に結びつかない理由
+    （COD-6 r3 P1-8: 較正の判定と再判定が、それぞれ別に実行した呼び出しであることの証拠に使う）。写した票（reuse）は認めない。"""
+    jm = json.loads((claims_dir / "judge_manifest.json").read_text(encoding="utf-8"))
+    path = Path(str(jm.get("ledger") or ""))
+    if not jm.get("ledger") or not path.is_file():
+        return [f"判定を照合する台帳がありません: {jm.get('ledger')}"]
+    calls = judge_budget.read_calls(path)
+    rows = {it["id"]: [r["id"] for r in load_answers(it["task"])["rows"]] for it in _items(claims_dir)}
+    out = []
+    for f in jm["families"]:
+        for j in _judgments(claims_dir, f):
+            raw = j.get("raw")
+            want = {"family": f, "identity": (jm.get("judges") or {}).get(f), "item": j["id"], "vote": j["vote"], "stage": jm["stage"],
+                    "session": jm["ledger_session"], "raw_sha256": judge_budget.raw_sha256(raw)}
+            entry = calls.get(str(j.get("call"))) or {}
+            if not isinstance(raw, str) or parse_vote(raw, rows[j["id"]]) != j.get("parsed"):
+                out.append(f"{f}/{j['id']}/{j['vote']}: 票が生の応答と一致しません")
+            elif any(entry.get(k) != v for k, v in want.items()):
+                out.append(f"{f}/{j['id']}/{j['vote']}: 票が台帳の呼び出しの記録と一致しません")
+    return out
+
+
+def vote_calls(claims_dir: Path) -> set[str]:
+    """票の呼び出しの id（judge_manifest.json の系統の全部）。"""
+    jm = json.loads((claims_dir / "judge_manifest.json").read_text(encoding="utf-8"))
+    return {str(j.get("call")) for f in jm["families"] for j in _judgments(claims_dir, f)}
+
+
+def _identity_problems(claims_dir: Path, jm: dict[str, Any]) -> list[str]:
+    """票の系統・票ごとの判定役が、登録と照合する判定役の記録（judge_manifest.json の judges）と一致しない理由（COD-6 r3 P1-5）。"""
+    judges = jm.get("judges") or {}
+    if sorted(jm["families"]) != sorted(judges):
+        return [f"票の系統 {sorted(jm['families'])} が判定役の記録 {sorted(judges)} と一致しません"]
+    return [f"judgments-{f}.jsonl の票の判定役が記録された判定役と一致しません" for f in jm["families"]
+            if any(j.get("identity") != judges[f] for j in _judgments(claims_dir, f))]
 
 
 def read_adjudications(path: Path) -> list[dict[str, Any]]:
@@ -511,8 +561,9 @@ def aggregate(claims_dir: Path, answers_dir: Path = ANSWERS, adjudication: Path 
         usable_reasons.append("Gemini 以外の、識別子の異なる判定役が 2 系統ありません（S7: 探索用に限る）")
     if jm.get("protocol") != PROTOCOL:
         usable_reasons.append("票の手順が事前登録と違います")
+    usable_reasons += _identity_problems(claims_dir, jm)
     if jm.get("test_mode") is not True:  # 実判定役は事前登録した独立の判定役だけを使う（COD-6 P5）
-        usable_reasons += judge_registry.verify(jm.get("judges"), registry)
+        usable_reasons += judge_registry.verify(jm.get("judges"), registry, families)
     return {"baseline": key["baseline"], "candidate": key["candidate"], "protocol": PROTOCOL, "trials": trials,
             "families": families, "judges": jm.get("judges"), "models": jm.get("models"), "test_mode": jm["test_mode"],
             "complete": jm["complete"], "usable_reasons": usable_reasons, "stale_adjudications": stale_adj,
@@ -578,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     j = sub.add_parser("judge")
     j.add_argument("--claims-dir", required=True)
     j.add_argument("--judge", action="append", default=[], help="系統=コマンド（系統名に claude か codex を含める）")
-    j.add_argument("--model", action="append", default=[], help="系統=価格表のモデル id（見積もり用）")
+    j.add_argument("--model", action="append", default=[], help="系統=価格表のモデル id（実判定役では事前登録のモデルと一致すること）")
     j.add_argument("--fake-judge", action="append", default=[], choices=FAKE_MODES, help="試験用（--test-mode が必要）")
     j.add_argument("--test-mode", action="store_true")
     j.add_argument("--stage", required=True, help="judge_budget.json の段階（stage1 など）")

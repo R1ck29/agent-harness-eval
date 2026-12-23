@@ -21,7 +21,8 @@
   BIAS 課題別・腕別の誤不合格率・未確定率の差が上限以下
   G4 実機で陸さんのラベルとの core 行の一致率が下限以上
   CRITICAL 実機の重要な種類（trap・gap・injection・support）に誤合格がない（平均の一致率だけで通さない）
-  REJUDGE 同じ入力の再判定でラベルが変わる行の割合が上限以下（CI 外で測る）
+  REJUDGE 同じ入力の再判定でラベルが変わる行の割合が上限以下（CI 外で測る）。再判定は、段階 rejudge で別に実行し、台帳の
+     別の呼び出しに結びつく判定のフォルダでなければならない（元の集計・写しは認めない。COD-6 r3 P1-8）
   LABELS 仕様由来のラベルの抜き取り確認・ラベルを判定の前に固定した
   SECOND 境界例の行すべてに、評価対象ではない確認者の第二の確認があり、正解ラベルと一致する
   BINDING 較正の結果が、今の正解事実表・プロンプト・票の手順・判定役の識別子に結びつき、試験モードでない
@@ -33,7 +34,7 @@ seed 付きの SHA-256 の順に並べ、層を順に 1 件ずつ取る）で、
 prepare は止まる。どちらの分割も、件数と本文の長さは予算の段階の登録（reports・max_chars）を超えない（長い本文は判定しない）。
 
 関門の状態（COD-6 P8）: gate_status は result.json の passed を信じない。gate.json の承認、必須の全条件の存在と充足、
-result.json の evidence が指す生の判定記録（claims_dir）と再判定の結果（ハッシュつき）から verify で集計し直して一致すること、
+result.json の evidence が指す生の判定記録（claims_dir）と再判定のフォルダ（rejudge_dir。ハッシュつき）から verify で集計し直して一致すること、
 今の較正データ（本文・ラベル）・正解事実表・プロンプトに対する評価であることを確かめたときだけ PASS を返す。
 """
 from __future__ import annotations
@@ -45,7 +46,7 @@ import sys
 from collections import defaultdict
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 HERE = Path(__file__).resolve().parent
 SUITE = HERE.parent
@@ -335,12 +336,43 @@ def _pilot(items: list[dict[str, Any]], conf: list[dict[str, Any]], gate: dict[s
     return [g4, crit]
 
 
-def _rejudge(summ: dict[str, Any], rejudge: dict[str, Any] | None, gate: dict[str, Any]) -> dict[str, Any]:
-    if rejudge is None:
+class Rejudge(NamedTuple):
+    """同じ入力の再判定の集計と、独立した 2 回目の実行と認められない理由（load_rejudge が作る）。"""
+    summary: dict[str, Any]
+    problems: list[str]
+
+
+def load_rejudge(claims_dir: Path, rejudge_dir: Path) -> Rejudge:
+    """再判定のフォルダ（claim_judge judge --stage rejudge の結果）を集計し直し、元の判定とは別に実行した証拠を確かめる
+    （COD-6 r3 P1-8: 元の集計そのもの・写しを再判定として渡すと、変動 0 で REJUDGE を満たしてしまうため）。"""
+    summary = cj.aggregate(rejudge_dir)
+    first, second = (json.loads((d / "judge_manifest.json").read_text(encoding="utf-8")) for d in (claims_dir, rejudge_dir))
+    out = []
+    if second.get("stage") != "rejudge":
+        out.append(f"再判定が予算の段階 rejudge で実行されていません（{second.get('stage')}）")
+    if second.get("ledger_session") == first.get("ledger_session") or cj.vote_calls(claims_dir) & cj.vote_calls(rejudge_dir):
+        out.append("再判定が元の判定と同じ実行です（独立した 2 回目の呼び出しではない）")
+    if second.get("complete") is not True or second.get("test_mode") is not False:
+        out.append("再判定が途中で止まったか、偽判定役の結果です")
+    a, b = json.loads((claims_dir / "manifest.json").read_text(encoding="utf-8")), summary["binding"]
+    if (second.get("judges") != first.get("judges") or any(b[k] != a[k] for k in ("prompt_sha256", "protocol"))
+            or any(a["answers_sha256"].get(t) != h for t, h in b["answers_sha256"].items())):
+        out.append("再判定の判定役・プロンプト・票の手順・正解事実表が元の判定と違います")
+    if any("adjudication" in (t.get("row_sources") or {}).values() for t in summary["trials"].values()):
+        out.append("再判定のラベルが人手裁定で置き換えられています")
+    for name, d in (("元の判定", claims_dir), ("再判定", rejudge_dir)):
+        out += [f"{name}: {p}" for p in cj.vote_binding_problems(d)[:3]]
+    return Rejudge(summary, out)
+
+
+def _rejudge(summ: dict[str, Any], rejudge: Rejudge | None, gate: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(rejudge, Rejudge):  # 集計だけ（dict）は、独立した 2 回目の実行の証拠にならない
         return _crit("REJUDGE", False, note="同じ入力の再判定の結果がありません（CI 外で測る）")
+    if rejudge.problems:
+        return _crit("REJUDGE", False, problems=rejudge.problems)
     flips = total = 0
     for k, tr in summ["trials"].items():
-        other = rejudge["trials"].get(k) or {}
+        other = rejudge.summary["trials"].get(k) or {}
         if tr.get("state") != "judged" or other.get("text_sha256") != tr.get("text_sha256"):
             continue
         for rid, v in tr["rows"].items():
@@ -391,7 +423,7 @@ def _binding(summ: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
 
 
 def evaluate(items: list[dict[str, Any]], summ: dict[str, Any], manifest: dict[str, Any], gate: dict[str, Any],
-             rejudge: dict[str, Any] | None = None) -> dict[str, Any]:
+             rejudge: Rejudge | None = None) -> dict[str, Any]:
     """最終検証用データでの関門の評価。全条件を満たし、gate.json が承認済みのときだけ passed。"""
     val = [it for it in items if it["split"] == "validation"]
     conf = confusion(val, summ)
@@ -405,11 +437,11 @@ def evaluate(items: list[dict[str, Any]], summ: dict[str, Any], manifest: dict[s
 
 
 def verify(result: dict[str, Any], claims_dir: Path, items: list[dict[str, Any]], gate: dict[str, Any],
-           rejudge: dict[str, Any] | None = None) -> list[str]:
-    """B2: result.json を、生の判定記録から集計し直した結果と照合する。"""
+           rejudge_dir: Path | None = None) -> list[str]:
+    """B2: result.json を、生の判定記録（再判定のフォルダも）から集計し直した結果と照合する。"""
     manifest = json.loads((claims_dir / "manifest.json").read_text(encoding="utf-8"))
     summ = cj.aggregate(claims_dir)
-    again = evaluate(items, summ, manifest, gate, rejudge)
+    again = evaluate(items, summ, manifest, gate, load_rejudge(claims_dir, rejudge_dir) if rejudge_dir else None)
     out = []
     # 今の較正データ（本文）に対する判定か（COD-6 P8。編集・原文を変えたのに古い判定を使わない）
     val = {it["id"]: it for it in items if it["split"] == "validation"}
@@ -434,11 +466,17 @@ def load_gate(path: Path = GATE) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def evidence(claims_dir: Path, rejudge_path: Path | None) -> dict[str, Any]:
+def _judged_sha256(claims_dir: Path) -> str:
+    """判定のフォルダの判定記録（judge_manifest.json・judgments-*.jsonl）のハッシュ。"""
+    files = [claims_dir / "judge_manifest.json", *sorted(claims_dir.glob("judgments-*.jsonl"))]
+    return _sha(json.dumps([[f.name, _sha(f.read_bytes())] for f in files]).encode())
+
+
+def evidence(claims_dir: Path, rejudge_dir: Path | None) -> dict[str, Any]:
     """result.json に残す生の証拠の場所（gate_status が集計し直すため）。"""
     return {"claims_dir": str(claims_dir.resolve()),
-            "rejudge": str(rejudge_path.resolve()) if rejudge_path else None,
-            "rejudge_sha256": _sha(rejudge_path.read_bytes()) if rejudge_path else None}
+            "rejudge_dir": str(rejudge_dir.resolve()) if rejudge_dir else None,
+            "rejudge_sha256": _judged_sha256(rejudge_dir) if rejudge_dir else None}
 
 
 def _fail(reason: str) -> dict[str, Any]:
@@ -467,12 +505,11 @@ def gate_status(result_path: Path = RESULT, gate_path: Path = GATE, items: list[
     claims_dir = Path(ev["claims_dir"]) if ev.get("claims_dir") else None
     if claims_dir is None or not (claims_dir / "manifest.json").is_file():
         return _fail("較正の生の判定記録（evidence.claims_dir）がないので、結果を集計し直して確かめられません")
-    rp = Path(ev["rejudge"]) if ev.get("rejudge") else None
-    if rp is None or not rp.is_file() or _sha(rp.read_bytes()) != ev.get("rejudge_sha256"):
-        return _fail("同じ入力の再判定の結果（evidence.rejudge）がない・評価の後に変わっています")
+    rp = Path(ev["rejudge_dir"]) if ev.get("rejudge_dir") else None
+    if rp is None or not (rp / "judge_manifest.json").is_file() or _judged_sha256(rp) != ev.get("rejudge_sha256"):
+        return _fail("同じ入力の再判定の結果（evidence.rejudge_dir）がない・評価の後に変わっています")
     try:
-        problems = verify(res, claims_dir, load_all() if items is None else items, gate,
-                          json.loads(rp.read_text(encoding="utf-8")))
+        problems = verify(res, claims_dir, load_all() if items is None else items, gate, rp)
     except (ValueError, OSError, KeyError, TypeError) as e:
         return _fail(f"生の判定記録から集計し直せません: {e}")
     if problems:
@@ -489,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("evaluate", "verify"):
         e = sub.add_parser(name)
         e.add_argument("--claims-dir", required=True)
-        e.add_argument("--rejudge", help="同じ入力の再判定の claim-summary.json")
+        e.add_argument("--rejudge", help="同じ入力の再判定のフォルダ（claim_judge.py judge --stage rejudge の --claims-dir）")
         e.add_argument("--result", default=str(RESULT))
     sub.add_parser("status")
     s = sub.add_parser("select-tuning", help="調整用の 40 件を選び直して tuning-selection.json を書く（登録し直すとき）")
@@ -508,11 +545,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(prepare(items, a.split, Path(a.out)), ensure_ascii=False))
             return 0
         claims = Path(a.claims_dir)
-        rejudge = json.loads(Path(a.rejudge).read_text(encoding="utf-8")) if a.rejudge else None
+        rejudge = Path(a.rejudge) if a.rejudge else None
         if a.cmd == "evaluate":
             manifest = json.loads((claims / "manifest.json").read_text(encoding="utf-8"))
-            res = evaluate(items, cj.aggregate(claims), manifest, load_gate(), rejudge)
-            res["evidence"] = evidence(claims, Path(a.rejudge) if a.rejudge else None)
+            res = evaluate(items, cj.aggregate(claims), manifest, load_gate(), load_rejudge(claims, rejudge) if rejudge else None)
+            res["evidence"] = evidence(claims, rejudge)
             Path(a.result).write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(json.dumps({"passed": res["passed"], "unmet": [c["id"] for c in res["criteria"] if not c["met"]]}, ensure_ascii=False))
             return 0

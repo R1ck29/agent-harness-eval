@@ -19,7 +19,7 @@ import test_research_skill_suite as base  # noqa: E402
 
 lib, SUITE = base.lib, base.SUITE
 CJ = base.load_check("claim_judge")
-BUDGET = CJ.judge_budget  # 偽判定役の登録（register_fake）と同じモジュール（COD-6 P2）
+BUDGET = CJ.judge_budget
 CAL = base.load_check("calibration")
 POS, NEG = base.POS_LIST, base.NEG_LIST
 ALL = POS + NEG
@@ -207,8 +207,9 @@ class TestBudget(unittest.TestCase):
         self.budget = BUDGET.load_budget()
 
     def ledger(self, stage="stage1", calls=1000, usd="1000", approved=True, test_mode=False, path=None):
-        b = {**self.budget, "approved_by": "riku" if approved else None}
-        return BUDGET.Ledger(path or self.tmp / "ledger.jsonl", b, stage, calls, Decimal(usd), test_mode=test_mode)
+        path = path or self.tmp / "ledger.jsonl"
+        b = {**self.budget, "approved_by": "riku" if approved else None, "ledger": str(path)}  # 登録した台帳（COD-6 r3）
+        return BUDGET.Ledger(path, b, stage, calls, Decimal(usd), test_mode=test_mode)
 
     def test_registered_budget_matches_the_plan_and_is_unapproved(self):
         plan = BUDGET.plan()
@@ -228,23 +229,23 @@ class TestBudget(unittest.TestCase):
     def test_caps(self):
         led = self.ledger(calls=2, usd="1")
         self.assertIsNone(led.allows(Decimal("0.5")))
-        led.record("codex", "c001", 1, Decimal("0.5"), True)
+        led.settle(led.charge("codex", "c001", 1, Decimal("0.5")), True, "raw")
         self.assertIsNotNone(led.allows(Decimal("0.6")))  # 今回の実行の上限 $1 を超える
-        led.record("codex", "c002", 1, Decimal("0.1"), False)  # 失敗した呼び出しも数える
+        led.settle(led.charge("codex", "c002", 1, Decimal("0.1")), False, None)  # 失敗した呼び出しも数える
         self.assertIn("回数", led.allows(Decimal("0.01")))
         self.assertIsNotNone(led.preflight(Decimal("0.01"), 1))
 
     def test_total_cap_spans_stages_and_sessions(self):
         path = self.tmp / "shared.jsonl"
         total = Decimal(self.budget["total_cap_usd"])
-        entries = [{"stage": s, "usd": str(Decimal(v["cap_usd"]) - Decimal("0.01")), "session": f"old-{s}"}
+        entries = [{"call": f"c-{s}", "stage": s, "usd": str(Decimal(v["cap_usd"]) - Decimal("0.01")), "session": f"old-{s}"}
                    for s, v in self.budget["stages"].items() if s != "stage1"]
         path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
         led = self.ledger(path=path)
         total_left, stage_left, _ = led.caps()
         self.assertEqual(total_left, total - sum(Decimal(e["usd"]) for e in entries))
         self.assertEqual(stage_left, Decimal(self.budget["stages"]["stage1"]["cap_usd"]))
-        path.write_text(path.read_text() + json.dumps({"stage": "stage2a", "usd": "500", "session": "x"}) + "\n")
+        path.write_text(path.read_text() + json.dumps({"call": "c-x", "stage": "stage2a", "usd": "500", "session": "x"}) + "\n")
         self.assertIn("総額", self.ledger(path=path).allows(Decimal("0.01")))  # 段階の残りがあっても総額で止める
 
 
@@ -478,7 +479,9 @@ class TestCalibration(unittest.TestCase):
         return items, summ, manifest
 
     def unmet(self, items, summ, manifest, g=None, rejudge="same"):
-        res = CAL.evaluate(items, summ, manifest, g or gate(), summ if rejudge == "same" else rejudge)
+        # 独立した 2 回目の実行と確かめた再判定として渡す（その確認 load_rejudge は cod6_r3 の試験で見る）
+        again = summ if rejudge == "same" else rejudge
+        res = CAL.evaluate(items, summ, manifest, g or gate(), CAL.Rejudge(again, []) if again else None)
         return res, [c["id"] for c in res["criteria"] if not c["met"]]
 
     def test_synthetic_gate_passes_only_when_every_condition_holds(self):

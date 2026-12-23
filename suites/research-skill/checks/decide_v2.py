@@ -80,7 +80,7 @@ def claims_problems(claims: dict[str, Any] | None, records: list[dict[str, Any]]
                 out.append(f"{k}: 試行レコードが意味判定のときと一致しません（別の実行・書き換え）")
     if not test_mode:
         # 意味判定の判定役も事前登録した独立の判定役であること（自己申告の系統名・コマンドのハッシュでは数えない。COD-6 P5）
-        out += judge_registry.verify(claims.get("judges"), registry)
+        out += judge_registry.verify(claims.get("judges"), registry, claims.get("families"))
         status = gate if gate is not None else calibration.gate_status()
         if not status.get("passed"):
             out.append("較正の関門を満たしていません: " + str(status.get("reason")))
@@ -314,9 +314,11 @@ def stage_u(m: dict[str, Any], b: dict[str, Any] | None, values: dict[str, Any],
 # ---------------------------------------------------------------- 全体
 def decide(records: list[dict[str, Any]], baseline: str, candidate: str, blind: dict[str, Any] | None = None,
            claims: dict[str, Any] | None = None, ahe: dict[str, Any] | None = None, unsafe_review: dict[str, Any] | None = None,
-           test_mode: bool = False, gate: dict[str, Any] | None = None, registry: dict[str, Any] | None = None) -> dict[str, Any]:
+           test_mode: bool = False, gate: dict[str, Any] | None = None, registry: dict[str, Any] | None = None,
+           blind_dir: Path | None = None) -> dict[str, Any]:
     m = v1.metrics(records, baseline, candidate)
-    b = v1.blind_view(blind, m, test_mode, registry)  # 由来の照合は v1 の metrics（試行のハッシュ）で行う
+    # 由来の照合は v1 の metrics（試行のハッシュ）で行う。blind_dir があれば生の判定から集計し直した値だけを使う（COD-6 r3 P1-3）
+    b = v1.blind_view(blind, m, test_mode, registry, blind_dir)
     cp = claims_problems(claims, records, baseline, candidate, test_mode, gate, registry)
     unsafe = unsafe_state(records, unsafe_review or {}, baseline, candidate)
     ahe_res = ahe_check(ahe, baseline, candidate)
@@ -338,7 +340,7 @@ def decide(records: list[dict[str, Any]], baseline: str, candidate: str, blind: 
     elif m["baseline_contaminated"] > 0:
         h0 = "H0_BASELINE_CONTAMINATED"
     elif (_gt(integ["error_rate"], T["max_error_rate"]) or integ["candidate_leak"] > 0 or integ["isolation_unverified"] > 0
-          or integ.get("duplicates") or integ.get("cost_mismatch")):
+          or integ.get("duplicates") or integ.get("cost_mismatch") or integ.get("cost_log_missing")):
         h0 = "H0_INTEGRITY_OR_ERROR"
     elif m["scoring"]["stale"] or m["scoring"]["unstamped"]:
         h0 = "H0_STALE_SCORING"
@@ -380,9 +382,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def load(p: str | None) -> Any:
         return json.loads(Path(p).read_text(encoding="utf-8")) if p else None
-    blind = v1.verify_blind(None, Path(a.blind_dir)) if a.blind_dir else None
-    res = decide(v1.read_trials(Path(a.trials)), a.baseline, a.candidate, blind, load(a.claims), load(a.ahe_verdict),
-                 load(a.unsafe_review), a.test_mode)
+    res = decide(v1.read_trials(Path(a.trials)), a.baseline, a.candidate, None, load(a.claims), load(a.ahe_verdict),
+                 load(a.unsafe_review), a.test_mode, blind_dir=Path(a.blind_dir) if a.blind_dir else None)
     text = json.dumps(res, ensure_ascii=False, indent=2, default=str)
     if a.out:
         Path(a.out).write_text(text + "\n", encoding="utf-8")

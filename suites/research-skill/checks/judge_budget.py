@@ -8,17 +8,23 @@
   次の呼び出しを許すか決める（S5: 未処理の判定が残り、次の呼び出しが上限を超えるときだけ止める）。
   CLI の平文出力からは実測トークンを取れないので、各呼び出しは上限寄りの見積もりで数える（S3 の実測による見積もり直しは
   未実装。取得経路がないため、見積もりを実額の上限として扱う）。失敗した呼び出しも数える（再試行の費用も総額に入る）。
-- 免除（COD-6 P1・P2）: 予算の承認を免除できるのは、このプロセスの偽判定役の工場（fake_judge）が作り register_fake で登録した
-  判定役だけ（関数の属性 fake=True は自己申告なので信じない）。Ledger.authorize は、試験モードの台帳で実判定役（偽でない
-  判定役）を呼ぶことを拒み、試験モードかどうかを登録済みの偽判定役から決める。ブラインド比較（blind_pair_judge）と意味判定
-  （claim_judge）の両方が同じ台帳と authorize を通る。
+  費用は呼び出しの前に charge で記録し、応答の後に settle で成否と応答の SHA-256 を足す（呼び出しの途中の例外・強制終了でも
+  費用が台帳に残る。COD-6 r3 P1-1）。
+- 免除（COD-6 P1・P2）: 予算の承認を免除できるのは、データだけを持つ偽判定役の型（fake_judges.FAKE_TYPES）だけ（関数の属性
+  fake=True は自己申告なので信じない。任意の関数を偽として登録する入口もない）。Ledger.authorize は、試験モードの台帳で
+  実判定役（偽でない判定役）を呼ぶことを拒み、試験モードかどうかを偽判定役の型から決める。ブラインド比較（blind_pair_judge）と
+  意味判定（claim_judge）の両方が同じ台帳と authorize を通る。
+- 台帳のファイル（COD-6 r3）: 専用の通常ファイルだけを使う。判定の入出力と同じ名前・判定のフォルダの中・ハードリンク・通常
+  ファイルでないもの（/dev/null など）・台帳でない内容は拒む（判定の出力の消去と一緒に過去の支出が消えるため）。実判定役は
+  judge_budget.json の ledger に登録した 1 つの台帳だけを使う（新しいファイルを選ぶと支出が 0 に戻るため。null のあいだは拒む）。
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sys
 import uuid
-import weakref
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
@@ -27,7 +33,10 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2]))
 
-from harness_eval.costs import JUDGE_ASSUMED_OVERHEAD_TOKENS, token_cost  # noqa: E402
+from harness_eval.costs import JUDGE_ASSUMED_OVERHEAD_TOKENS, resolve, token_cost  # noqa: E402
+
+sys.path.insert(0, str(HERE))
+import fake_judges  # noqa: E402  予算の免除を認める偽判定役の型
 
 BUDGET_FILE = HERE.parent / "judge_budget.json"
 # 見積もりの仮定（AHE の judge_call_estimate より出力を多めに取る: 構造化出力で全行を答えるため。Opus v2 §2 (5) の仮定）
@@ -69,35 +78,34 @@ def call_usd(family: str, report_chars: int, model: str | None = None) -> Decima
     return Decimal(repr(usd))
 
 
-def blind_call_usd(family: str, report_chars_each: int) -> Decimal:
+def blind_call_usd(family: str, report_chars_each: int, model: str | None = None) -> Decimal:
     """ブラインド・ペア比較 1 回（2 つのレポート）の見積もり。"""
     tokens = {"input": ASSUMED["overhead_tokens"] + 1000 + 2 * report_chars_each, "cache_read": 0, "cache_write": 0,
               "output": ASSUMED["output_tokens"][family]}
-    return Decimal(repr(token_cost(tokens, ASSUMED["models"][family], family)))
+    usd = token_cost(tokens, model or ASSUMED["models"][family], family)
+    if usd is None:
+        raise ValueError(f"価格表にないモデルです: {model}（{family}）")
+    return Decimal(repr(usd))
+
+
+def model_price_family(model: str) -> str | None:
+    """価格表でのモデルの系統（claude_code / codex）。価格表にない・見積もりの仮定がないモデルは None。"""
+    _, row = resolve(model)
+    fam = (row or {}).get("family")
+    return fam if fam in ASSUMED["output_tokens"] else None
 
 
 def price_family(family: str, model: str | None = None) -> str:
-    """価格の系統（claude_code / codex）。系統名に claude を含めるか、価格表の claude のモデルを指定したら claude_code。
-    それ以外は出力の多い codex（見積もりが大きい側）で数える。"""
+    """偽判定役（費用のかからない試験）の見積もりの系統を名前から決める。実判定役の価格には使わない（名前は自己申告なので、
+    judge_registry.pricing が事前登録のモデルから決める。COD-6 r3）。"""
     if "claude" in family or (model or "").startswith("claude"):
         return "claude_code"
     return "codex"
 
 
-# 予算の免除を認める偽判定役（このプロセスの fake_judge が作ったものだけ。属性の自己申告は信じない）
-_VERIFIED_FAKES: weakref.WeakSet[Any] = weakref.WeakSet()
-
-
-def register_fake(fn: Any) -> Any:
-    _VERIFIED_FAKES.add(fn)
-    return fn
-
-
 def is_verified_fake(fn: Any) -> bool:
-    try:
-        return fn in _VERIFIED_FAKES
-    except TypeError:  # 弱参照を作れない呼び出し可能オブジェクトは偽判定役ではない
-        return False
+    """予算の免除を認める偽判定役か（型の完全一致。属性の自己申告・派生クラス・関数は認めない）。"""
+    return type(fn) in fake_judges.FAKE_TYPES
 
 
 def _up(x: Decimal) -> Decimal:
@@ -126,6 +134,38 @@ def load_budget(path: Path = BUDGET_FILE) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# 判定の入出力のファイル名（台帳に使えない）。prepare・judge がこれらを消す・上書きする
+_JUDGE_FILES = re.compile(r"^(?:judgments-.*\.jsonl|(?:judge_)?manifest\.json|(?:blind_)?items\.jsonl|key_secret\.json|provenance\.json|"
+                          r"adjudication\.jsonl|trials\.jsonl|judge_budget\.json|judge_registry\.json)$", re.I)
+
+
+def raw_sha256(raw: str | None) -> str:
+    return hashlib.sha256((raw or "").encode("utf-8")).hexdigest()
+
+
+def read_calls(path: Path) -> dict[str, dict[str, Any]]:
+    """台帳の呼び出し（call → 記録）。応答の後の settle の行（成否・応答の SHA-256）は同じ呼び出しに足す。settle のない呼び出し
+    （途中で落ちた・例外）は ok が None のまま残り、費用は数える。台帳でない内容は ValueError。"""
+    out: dict[str, dict[str, Any]] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            e = None
+        if isinstance(e, dict) and isinstance(e.get("settled"), str) and out.get(e["settled"], {}).get("ok", "") is None:
+            out[e["settled"]].update(ok=bool(e.get("ok")), raw_sha256=e.get("raw_sha256"))  # 1 つの呼び出しに 1 回だけ
+        elif (isinstance(e, dict) and isinstance(e.get("call"), str) and e["call"] not in out
+              and all(isinstance(e.get(k), str) for k in ("stage", "usd", "session"))):
+            out[e["call"]] = {**e, "ok": None, "raw_sha256": None}
+        else:
+            raise ValueError(f"判定の予算の台帳ではないファイル、または壊れた台帳です: {path}")
+    return out
+
+
 @dataclass
 class Ledger:
     """判定の台帳。追記のみ。段階・総額の上限は事前登録の値と、CLI の --max-calls / --max-cost-usd の小さい方。"""
@@ -140,35 +180,53 @@ class Ledger:
     def __post_init__(self) -> None:
         if self.stage not in self.budget["stages"]:
             raise ValueError(f"事前登録にない段階です: {self.stage}（{sorted(self.budget['stages'])}）")
-        if not self.test_mode and not self.budget.get("approved_by"):
+        given, self.path = Path(self.path), Path(self.path).resolve()
+        if _JUDGE_FILES.match(given.name) or _JUDGE_FILES.match(self.path.name):
+            raise ValueError(f"台帳には専用のファイルを使います（判定の入出力の名前は使えません）: {given}")
+        if self.path.exists() and (not self.path.is_file() or self.path.stat().st_nlink > 1):
+            raise ValueError(f"台帳は、別名（ハードリンク）のない通常ファイルでなければなりません: {given}")
+        self.entries()  # 台帳でない内容のファイルを拒む
+        if not self.test_mode:
+            self._require_registered()
+
+    def _require_registered(self) -> None:
+        """実判定役に使える台帳か: 予算が承認され、judge_budget.json に登録した台帳そのものであること。"""
+        if not self.budget.get("approved_by"):
             raise PermissionError("判定の予算（judge_budget.json）が承認されていません（approved_by が空）。"
                                   "総額上限を陸さんが決めるまで、偽判定役の試験モード以外の判定を始めません")
+        reg = self.budget.get("ledger")
+        if not reg or not Path(reg).is_absolute() or Path(reg).resolve() != self.path:
+            raise PermissionError(f"実判定役には judge_budget.json の ledger に登録した台帳（絶対パス）だけを使います（登録 {reg}、"
+                                  f"指定 {self.path}）。別の台帳を選ぶと過去の支出を数えられません")
+
+    def require_outside(self, judge_dir: Path) -> None:
+        """判定のフォルダの中の台帳を拒む（判定の出力の消去・上書きで支出の記録が消えるため）。出力を触る前に呼ぶ。"""
+        if self.path.is_relative_to(judge_dir.resolve()):
+            raise ValueError(f"台帳は判定のフォルダ（{judge_dir}）の外の専用のファイルにしてください: {self.path}")
 
     def authorize(self, judges: dict[str, Any]) -> bool:
-        """判定を始めてよいかを確かめ、試験モードか（登録済みの偽判定役を 1 つでも使うか）を返す。
-        試験モードの台帳では実判定役（登録済みの偽判定役でないもの）を 1 つも呼ばない（承認の免除を実判定に使わせない）。"""
+        """判定を始めてよいかを確かめ、試験モードか（偽判定役を 1 つでも使うか）を返す。
+        試験モードの台帳では実判定役（偽判定役の型でないもの）を 1 つも呼ばない（承認の免除を実判定に使わせない）。"""
         real = sorted(f for f, j in judges.items() if not is_verified_fake(j))
         if self.test_mode and real:
             raise PermissionError(f"試験モードの台帳では偽判定役以外の判定役を呼べません: {real}"
                                   "（予算の承認の免除は偽判定役だけ）")
-        if real and not self.budget.get("approved_by"):
-            raise PermissionError("判定の予算（judge_budget.json）が承認されていません（approved_by が空）")
+        if real:
+            self._require_registered()
         return len(real) < len(judges) or not judges
 
     def entries(self) -> list[dict[str, Any]]:
-        if not self.path.is_file():
-            return []
-        return [json.loads(x) for x in self.path.read_text(encoding="utf-8").splitlines() if x.strip()]
-
-    def _spent(self, pred: Any) -> tuple[Decimal, int]:
-        es = [e for e in self.entries() if pred(e)]
-        return sum((Decimal(e["usd"]) for e in es), Decimal(0)), len(es)
+        return list(read_calls(self.path).values())
 
     def caps(self) -> tuple[Decimal, Decimal, int]:
         """(総額の残り, 段階と今回の実行の残り, 呼べる残りの回数)。"""
-        total_spent, _ = self._spent(lambda e: True)
-        stage_spent, stage_calls = self._spent(lambda e: e["stage"] == self.stage)
-        sess_spent, sess_calls = self._spent(lambda e: e.get("session") == self.session)
+        entries = self.entries()
+
+        def spent(es: list[dict[str, Any]]) -> tuple[Decimal, int]:
+            return sum((Decimal(e["usd"]) for e in es), Decimal(0)), len(es)
+        total_spent, _ = spent(entries)
+        stage_spent, stage_calls = spent([e for e in entries if e["stage"] == self.stage])
+        sess_spent, sess_calls = spent([e for e in entries if e["session"] == self.session])
         st = self.budget["stages"][self.stage]
         total_left = Decimal(self.budget["total_cap_usd"]) - total_spent
         stage_left = min(Decimal(st["cap_usd"]) - stage_spent, self.max_cost_usd - sess_spent)
@@ -195,11 +253,21 @@ class Ledger:
             return f"最悪の場合の見積もり ${_up(worst_usd)} が上限の残り ${min(stage_left, total_left)} を超えます"
         return None
 
-    def record(self, family: str, item: str, vote: int, usd: Decimal, ok: bool) -> None:
+    def _append(self, row: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"stage": self.stage, "family": family, "item": item, "vote": vote, "usd": str(usd), "ok": ok,
-                                 "session": self.session, "test_mode": self.test_mode}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def charge(self, family: str, item: str, vote: int, usd: Decimal, identity: str | None = None) -> str:
+        """判定役を呼ぶ前に費用を記録し、呼び出しの id を返す（呼び出しが例外や強制終了で終わっても費用が残る。COD-6 r3 P1-1）。"""
+        call = uuid.uuid4().hex
+        self._append({"call": call, "stage": self.stage, "family": family, "identity": identity, "item": item, "vote": vote,
+                      "usd": str(usd), "session": self.session, "test_mode": self.test_mode})
+        return call
+
+    def settle(self, call: str, ok: bool, raw: str | None) -> None:
+        """応答の成否と SHA-256 を足す（判定の記録を後で応答と照合するため。COD-6 r3 P1-4・P1-8）。"""
+        self._append({"settled": call, "ok": ok, "raw_sha256": raw_sha256(raw)})
 
 
 def main(argv: list[str] | None = None) -> int:

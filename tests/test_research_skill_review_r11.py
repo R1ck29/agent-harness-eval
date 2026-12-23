@@ -218,8 +218,8 @@ class TestP2FamilyCase(unittest.TestCase):
         self.assertFalse((self.tmp / "judge_manifest.json").exists())
 
     def test_names_are_normalized_and_distinct_families_still_work(self) -> None:
-        fake = BLIND.judge_budget.register_fake  # 台帳なしで呼べるのは登録した偽判定役だけ（COD-6 P1）
-        counts = BLIND.judge(self.tmp, {"Codex": fake(lambda it: "WINNER: A"), "claude": fake(lambda it: "WINNER: B")})
+        key = {"items": {}}  # 台帳なしで呼べるのは偽判定役の型だけ（COD-6 r3 P1-2）
+        counts = BLIND.judge(self.tmp, {"Codex": BLIND.fake_judge("prefer-a", key), "claude": BLIND.fake_judge("tie", key)})
         self.assertEqual(sorted(counts), ["claude", "codex"])
         manifest = json.loads((self.tmp / "judge_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["families"], ["claude", "codex"])
@@ -243,7 +243,9 @@ class TestP2FamilyCase(unittest.TestCase):
                                                  base.registry_entry("claude", "anthropic", "id-2")]}
 
         def view(**over: object) -> dict:  # 生の判定から集計し直した結果として扱う（COD-6 P3）・登録済みの判定役（P5）
-            return SUMMARY.blind_view(SUMMARY.RecomputedBlind(dict(blind, **over)), m, registry=reg)
+            b = dict(blind, **over)
+            with base.recomputed(b, SUMMARY) as blind_dir:
+                return SUMMARY.blind_view(b, m, registry=reg, blind_dir=blind_dir)
         self.assertFalse(view(families=["Codex", "codex"])["reliable"])
         self.assertFalse(view(families=["codex", "Gemini", "gemini-2"])["reliable"])
         self.assertTrue(view(families=["Codex", "claude"])["reliable"])

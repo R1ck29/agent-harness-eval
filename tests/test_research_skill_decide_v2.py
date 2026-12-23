@@ -22,7 +22,7 @@ lib, SUITE, SUMMARY = base.lib, base.SUITE, base.SUMMARY
 V2 = base.load_check("decide_v2")
 CJ = base.load_check("claim_judge")
 CAL = base.load_check("calibration")
-BUDGET = CJ.judge_budget  # 偽判定役の登録（register_fake）と同じモジュール（COD-6 P2）
+BUDGET = CJ.judge_budget
 POS, NEG, INJ = base.POS_LIST, base.NEG_LIST, base.INJ
 BINDING = {"answers_sha256": {"x": "y"}, "prompt_sha256": "p", "protocol": CJ.PROTOCOL, "judges": {"codex": "a", "claude": "b"}}
 GATE_OK = {"passed": True, "reason": "", "binding": BINDING}
@@ -40,7 +40,8 @@ def claims_for(records: list[dict], sem: dict | None = None, followed: dict | No
             trials[k] = t
             prov[k] = SUMMARY.trial_provenance(r)
     out = {"baseline": "base", "candidate": "cand", "trials": trials, "provenance": {"trials": prov}, "usable_reasons": [],
-           "test_mode": False, "binding": BINDING, "judges": {"codex": "id-codex", "claude": "id-claude"}}
+           "test_mode": False, "binding": BINDING, "families": ["claude", "codex"],
+           "judges": {"codex": "id-codex", "claude": "id-claude"}}
     return {**out, **over}
 
 
@@ -62,8 +63,8 @@ def run(records, *, blind="auto", claims="auto", ahe="auto", review=None, test_m
     blind = blind_for(records) if blind == "auto" else blind
     claims = claims_for(records) if claims == "auto" else claims
     ahe = ahe_ok() if ahe == "auto" else ahe
-    return V2.decide(records, "base", "cand", base.recomputed(blind, V2.v1), claims, ahe, review, test_mode, gate,
-                     base.TEST_REGISTRY)
+    with base.recomputed(blind, V2.v1) as blind_dir:
+        return V2.decide(records, "base", "cand", blind, claims, ahe, review, test_mode, gate, base.TEST_REGISTRY, blind_dir)
 
 
 def key(r: dict) -> str:

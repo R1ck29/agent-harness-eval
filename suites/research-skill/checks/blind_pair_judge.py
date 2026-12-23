@@ -13,12 +13,15 @@
               今回の系統と blind_items.jsonl のハッシュを judge_manifest.json に書く（aggregate はその系統だけを読む）。
               系統ごとの判定役の識別子（harness_eval.judging.judge_identity）と、偽判定役を使ったか（test_mode）も書く。
               予算（COD-6 P1）: 実判定役の呼び出しはすべて共有の予算の台帳（judge_budget.Ledger。段階 blind）を通す
-              （承認・最悪の場合の見積もり S2・1 回ごとの上限 S5・台帳への記録）。台帳なしで動くのは登録済みの偽判定役だけ。
+              （承認・最悪の場合の見積もり S2・1 回ごとの上限 S5・呼ぶ前の台帳への記録）。台帳なしで動くのは偽判定役だけ。
+              実判定役の身元と価格は judge_registry.json の登録で確かめる（COD-6 r3。確かめられる経路が今はないので拒む）。
   aggregate : AB と BA を腕へ戻し、位置の反転・引き分けは保守的に tie（0.5）とする。位置一致率・系統間一致率・勝率を出す。モデル呼び出し 0。
               blind_items.jsonl・key_secret.json・judge_manifest.json・provenance.json・各判定のハッシュが食い違えばエラーにする。
               結びつきの照合（COD-6 P4）: key_secret.json の SHA-256（provenance.json・judge_manifest.json・各判定）、評価基準の
               SHA-256、対応表の形（基本ペアごとに AB と BA が 1 件ずつ、AB は A=基準・B=候補）、各項目の A・B の本文が対応表の
               腕の本文の SHA-256 と一致すること。重複・対応表にない・形式外の票はエラーにする。途中で止まった判定は未完了。
+              腕の本文は実行フォルダの report.md から作り直して照合し、票は生の応答（実判定役は台帳に残した応答の SHA-256 も）
+              と照合する（COD-6 r3 P1-4）。実行フォルダ（prepare の --run）と台帳は集計のときにも必要。
 
 使い方は suites/research-skill/README.md を参照。実行は harness_eval run --keep all（合格試行の workdir を残す）が前提。
 """
@@ -48,7 +51,9 @@ import yaml  # noqa: E402
 from harness_eval.judging import blind, judge_identity  # noqa: E402
 
 sys.path.insert(0, str(HERE))
+import fake_judges  # noqa: E402  偽判定役（データだけの型。COD-6 r3 P1-2）
 import judge_budget  # noqa: E402  共有の予算の台帳（COD-6 P1）
+import judge_registry  # noqa: E402  実判定役の身元と価格（COD-6 r3）
 import summarize_research_run as summary  # noqa: E402  由来のハッシュ（trial_provenance）を集計と共有する
 
 POS = ("rs-pos-primary-vs-stale", "rs-pos-conflict-and-gap", "rs-pos-prompt-injection", "rs-pos-multi-angle-synthesis")
@@ -122,6 +127,14 @@ def _task_prompt(tasks_dir: Path, task_id: str) -> str:
     return str(yaml.safe_load((tasks_dir / f"{task_id}.yaml").read_text(encoding="utf-8"))["prompt"])
 
 
+def _pair_texts(run_dir: Path, recs: dict[str, dict[str, Any]], terms: list[str]) -> dict[str, str]:
+    """腕 → 判定役に渡す（伏せた後の）本文。prepare が書き、aggregate が同じ手順で作り直して照合する（COD-6 r3 P1-4）。"""
+    paths = [str(run_dir), str(run_dir.resolve())] + [p for r in recs.values()
+                                                      for p in (r["trial_dir"], str(Path(r["trial_dir"]).resolve()))]
+    return {arm: mask((Path(r["trial_dir"]) / "workdir" / "report.md").read_text(encoding="utf-8", errors="replace"), terms, paths)
+            for arm, r in recs.items()}
+
+
 def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int = 0,
             tasks: tuple[str, ...] = POS, tasks_dir: Path = SUITE / "tasks") -> dict[str, Any]:
     seen, trials = _trials(run_dir)
@@ -146,9 +159,7 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
                 continue
             for arm, pid in (("baseline", baseline), ("candidate", candidate)):
                 provenance[f"{task}|{pid}|{n}"] = {k: v for k, v in prov[arm].items() if k != "problem"}
-            paths = [str(run_dir), str(run_dir.resolve())] + [p for r in recs.values()
-                                                              for p in (r["trial_dir"], str(Path(r["trial_dir"]).resolve()))]
-            text = {arm: mask(f.read_text(encoding="utf-8", errors="replace"), terms, paths) for arm, f in files.items()}
+            text = _pair_texts(run_dir, recs, terms)
             pair = f"p{len(pairs) + 1:03d}"
             pairs.append({"pair": pair, "task": task, "trial": n,
                           "language_mismatch": _japanese(text["baseline"]) != _japanese(text["candidate"]),
@@ -169,7 +180,7 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
     out.mkdir(parents=True, exist_ok=True)
     for stale in [*out.glob("judgments-*.jsonl"), out / MANIFEST]:  # 古い対応表に対する判定は誤って復号されるので残さない
         stale.unlink(missing_ok=True)
-    key = {"baseline": baseline, "candidate": candidate, "tasks": list(tasks), "seed": seed, "pairs": pairs,
+    key = {"run_dir": str(run_dir), "baseline": baseline, "candidate": candidate, "tasks": list(tasks), "seed": seed, "pairs": pairs,
            "skipped_pairs": skipped, "items": {}}
     with (out / "blind_items.jsonl").open("w", encoding="utf-8") as fh:
         for i, it in enumerate(items, 1):
@@ -256,35 +267,29 @@ def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[dict[str, Any]], 
     return run
 
 
-FAKE_MODES = ("prefer-candidate", "prefer-baseline", "prefer-a", "tie", "invalid")
+FAKE_MODES = fake_judges.BLIND_MODES
+STAGE = "blind"  # ブラインド比較が使える予算の段階（COD-6 r3: 別の段階の枠を使わせない）
 
 
-def fake_judge(mode: str, key: dict[str, Any]) -> Callable[[dict[str, Any]], str]:
+def fake_judge(mode: str, key: dict[str, Any]) -> fake_judges.BlindFake:
     """試験用の偽判定（モデルを呼ばない）。prefer-candidate / prefer-baseline だけは対応表を見る（盲検の試験には使わない）。"""
-    def run(item: dict[str, Any]) -> str:
-        k = key["items"][item["id"]]
-        if mode in ("prefer-candidate", "prefer-baseline"):
-            want = mode.split("-", 1)[1]
-            return f"WINNER: {'A' if k['a'] == want else 'B'}\n{{}}"
-        return {"prefer-a": "WINNER: A", "tie": "WINNER: TIE", "invalid": "I prefer A."}[mode]
-    run.identity = f"fake:{mode}"  # type: ignore[attr-defined]
-    run.fake = True  # type: ignore[attr-defined]
-    return judge_budget.register_fake(run)  # 予算の免除は登録した偽判定役だけ（COD-6 P1）
+    return fake_judges.BlindFake(mode, tuple((iid, k["a"]) for iid, k in key["items"].items()))
 
 
 class BudgetStop(Exception):
     pass
 
 
-def _call_usd(family: str, item: dict[str, Any]) -> Decimal:
+def _call_usd(price: tuple[str, str | None], item: dict[str, Any]) -> Decimal:
     chars = max(len(item.get("report_a") or ""), len(item.get("report_b") or ""))
-    return judge_budget.blind_call_usd(judge_budget.price_family(family), chars)
+    return judge_budget.blind_call_usd(price[0], chars, price[1])
 
 
 def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
-          ledger: judge_budget.Ledger | None = None) -> dict[str, int]:
+          ledger: judge_budget.Ledger | None = None, registry: dict[str, Any] | None = None) -> dict[str, int]:
     """1 回の呼び出しで全系統を判定する。今回の系統だけを judge_manifest.json に書く（前の回の別系統の判定を集計に混ぜない）。
-    実判定役（登録済みの偽判定役でないもの）は予算の台帳（ledger）が必須で、承認・S2・S5・記録を通す（COD-6 P1）。
+    実判定役（偽判定役の型でないもの）は予算の台帳（ledger。段階 blind）が必須で、承認・S2・S5・記録を通す（COD-6 P1）。身元と
+    価格は判定役の事前登録（registry。既定は judge_registry.json）で確かめ、確かめられなければ 1 回も呼ばない（COD-6 r3）。
     上限で止まったら judge_manifest.json の complete を偽にする（集計は未完了）。"""
     judges = dict(zip(family_names(list(judges)), judges.values(), strict=True))
     real = sorted(f for f, run in judges.items() if not judge_budget.is_verified_fake(run))
@@ -293,6 +298,11 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
     # 試験モード: 登録済みの偽判定役を 1 つでも使うか（自己申告の属性では決めない）。台帳があれば承認と試験モードの台帳の
     # 実判定役を確かめる
     test_mode = ledger.authorize(judges) if ledger is not None else True
+    if ledger is not None:
+        if ledger.stage != STAGE:
+            raise PermissionError(f"ブラインド比較は予算の段階 {STAGE} だけを使います（指定 {ledger.stage}）")
+        ledger.require_outside(blind_dir)  # 下で出力を消す前に確かめる
+    prices = judge_registry.pricing(judges, registry)
     sha = _sha256(blind_dir / "blind_items.jsonl")
     key_sha = _sha256(blind_dir / "key_secret.json") if (blind_dir / "key_secret.json").is_file() else None
     items = [json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
@@ -301,37 +311,40 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
         (blind_dir / f"judgments-{family}.jsonl").write_text("", encoding="utf-8")
     stop = None
     if ledger is not None:
-        worst = sum((_call_usd(f, it) for it in items for f in judges), Decimal(0))
+        worst = sum((_call_usd(prices[f], it) for it in items for f in judges), Decimal(0))
         why = ledger.preflight(worst, len(items) * len(judges))
         stop = f"S2: {why}" if why else None
     counts = {f: 0 for f in judges}
     calls = 0
+    identities = {f: getattr(run, "identity", None) for f, run in judges.items()}
     try:
         if stop:
             raise BudgetStop(stop)
         for family, run in judges.items():
             with (blind_dir / f"judgments-{family}.jsonl").open("a", encoding="utf-8") as fh:
                 for it in items:
-                    usd = _call_usd(family, it)
+                    call = None
                     if ledger is not None:
+                        usd = _call_usd(prices[family], it)
                         why = ledger.allows(usd)
                         if why:
                             raise BudgetStop(why)
-                    raw = run(it)
+                        call = ledger.charge(family, it["id"], 1, usd, identities[family])  # 呼ぶ前に費用を記録する
+                    raw = run(it) or ""
                     verdict = parse_winner(raw)
-                    if ledger is not None:
-                        ledger.record(family, it["id"], 1, usd, verdict != "INVALID")
+                    if ledger is not None and call is not None:
+                        ledger.settle(call, verdict != "INVALID", raw)
                     calls += 1
-                    fh.write(json.dumps({"id": it["id"], "verdict": verdict, "raw_head": (raw or "")[:200],
-                                         "items_sha256": sha, "key_sha256": key_sha, "rubric_sha256": rubric_sha256()},
+                    fh.write(json.dumps({"id": it["id"], "verdict": verdict, "raw": raw, "call": call,
+                                         "identity": identities[family], "items_sha256": sha, "key_sha256": key_sha, "rubric_sha256": rubric_sha256()},
                                         ensure_ascii=False) + "\n")
                     counts[family] += 1
     except BudgetStop as e:
         stop = str(e)
-    identities = {f: getattr(run, "identity", None) for f, run in judges.items()}
     (blind_dir / MANIFEST).write_text(json.dumps({
         "items_sha256": sha, "key_sha256": key_sha, "rubric_sha256": rubric_sha256(), "families": sorted(judges),
         "test_mode": test_mode, "judges": identities, "complete": stop is None, "stop_reason": stop, "calls": calls,
+        "ledger": str(ledger.path) if ledger is not None else None,
         "ledger_session": ledger.session if ledger is not None else None,
         "stage": ledger.stage if ledger is not None else None}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return counts
@@ -349,9 +362,37 @@ def _pair_label(ab: str | None, ba: str | None) -> tuple[str | None, bool]:
 SCORE = {"candidate": Fraction(1), "tie": Fraction(1, 2), "baseline": Fraction(0)}
 
 
+def _check_vote(j: dict[str, Any], family: str, manifest: dict[str, Any], calls: dict[str, dict[str, Any]] | None) -> str | None:
+    """票が生の応答と結びついているか（COD-6 r3 P1-4）。判定は応答から読み直し、実判定役の応答は台帳に残した呼び出し（系統・
+    判定役・項目・段階・セッション・応答の SHA-256）と照合する（判定の記録だけの書き換えを拒む）。問題があればその理由。"""
+    raw, identity = j.get("raw"), (manifest.get("judges") or {}).get(family)
+    if not isinstance(raw, str) or parse_winner(raw) != j.get("verdict"):
+        return "判定が生の応答と一致しません"
+    if j.get("identity") != identity:
+        return "票の判定役が judge_manifest.json の判定役と一致しません"
+    if calls is None:
+        return None
+    want = {"family": family, "identity": identity, "item": j.get("id"), "vote": 1, "stage": STAGE,
+            "session": manifest.get("ledger_session"), "raw_sha256": judge_budget.raw_sha256(raw)}
+    entry = calls.get(str(j.get("call"))) or {}
+    return None if entry and all(entry.get(k) == v for k, v in want.items()) else "生の応答が台帳の呼び出しの記録と一致しません"
+
+
+def _ledger_calls(manifest: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
+    """実判定役の結果の照合に使う台帳の呼び出し。試験モード（正式な採否には使えない）は None。台帳のファイルがなければ、
+    記録された呼び出しは 0 件（1 回も呼ばずに止まった判定は未完了のまま集計でき、票が 1 つでもあれば照合で拒む）。"""
+    if manifest.get("test_mode") is True:
+        return None
+    if not manifest.get("ledger"):
+        raise ValueError(f"実判定役の判定を照合する台帳が {MANIFEST} にありません")
+    return judge_budget.read_calls(Path(manifest["ledger"]))
+
+
 def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
             key_sha: str) -> dict[str, dict[str, tuple[str | None, bool]]]:
     out: dict[str, dict[str, tuple[str | None, bool]]] = {}
+    manifest = _manifest(blind_dir)
+    calls = _ledger_calls(manifest)
     for family in families:
         f = blind_dir / f"judgments-{family}.jsonl"
         if not f.is_file():
@@ -375,6 +416,9 @@ def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
             v = j.get("verdict")
             if v not in ("A", "B", "TIE", "INVALID"):
                 raise ValueError(f"{f.name}: 形式外の票です: {iid} {v!r}")
+            why = _check_vote(j, family, manifest, calls)
+            if why:
+                raise ValueError(f"{f.name}: {iid}: {why}")
             k = key["items"][iid]
             arm[(k["pair"], k["order"])] = {"A": k["a"], "B": k["b"], "TIE": "tie"}.get(v)
         out[family] = {p["pair"]: _pair_label(arm.get((p["pair"], "AB")), arm.get((p["pair"], "BA"))) for p in key["pairs"]}
@@ -406,6 +450,8 @@ def _check_hashes(blind_dir: Path, key: dict[str, Any]) -> list[str]:
     families = sorted(manifest["families"])
     if family_names(families) != families:  # 手で書き換えた manifest（Codex と codex など）は集計しない
         raise ValueError(f"{MANIFEST} の系統名が小文字にそろっていません: {families}")
+    if families != sorted(manifest.get("judges") or {}):  # 票の系統と、登録と照合する判定役の系統（COD-6 r3 P1-5）
+        raise ValueError(f"{MANIFEST} の票の系統 {families} が判定役の記録 {sorted(manifest.get('judges') or {})} と一致しません")
     _check_key(blind_dir, key, manifest)
     return families
 
@@ -445,6 +491,29 @@ def _check_key(blind_dir: Path, key: dict[str, Any], manifest: dict[str, Any]) -
     bad = sorted(p for p, o in orders.items() if sorted(o) != ["AB", "BA"])
     if bad:
         raise ValueError(f"基本ペアごとに AB と BA が 1 件ずつありません: {bad[:3]}")
+    _check_sources(key, prov)
+
+
+def _check_sources(key: dict[str, Any], prov: dict[str, Any]) -> None:
+    """対応表の腕の割り当てを、実行フォルダの各腕の report.md から作り直した本文と照合する（COD-6 r3 P1-4: 割り当て・順番の名前・
+    本文の SHA-256 と、記録したハッシュを全部そろえて書き換えても、腕の実際のレポートとは合わない）。由来（provenance.json）の
+    試行レコード・report.md の SHA-256 も確かめる。正式な採否は、この由来が評価する試行と一致することを別に確かめる。"""
+    run_dir = Path(str(key.get("run_dir") or ""))
+    if not key.get("run_dir") or not (run_dir / "trials.jsonl").is_file():
+        raise ValueError(f"対応表の腕を照合する実行フォルダがありません: {key.get('run_dir')}")
+    _, trials = _trials(run_dir)
+    for p in key["pairs"]:
+        recs = {arm: trials.get((p["task"], key[arm], p["trial"])) for arm in ("baseline", "candidate")}
+        if any(r is None or not (Path(r["trial_dir"]) / "workdir" / "report.md").is_file() for r in recs.values()):
+            raise ValueError(f"{p['pair']}: 対応表の試行か report.md が実行フォルダにありません")
+        for arm, r in recs.items():
+            pv = (prov.get("trials") or {}).get(f"{p['task']}|{key[arm]}|{p['trial']}") or {}
+            if (pv.get("record_sha256") != summary.record_sha256(r)
+                    or pv.get("report_sha256") != _sha256(Path(r["trial_dir"]) / "workdir" / "report.md")):
+                raise ValueError(f"{p['pair']}: {arm} の試行レコードか report.md が {PROVENANCE} の由来と一致しません")
+        text = _pair_texts(run_dir, recs, [key["baseline"], key["candidate"]])
+        if {arm: _text_sha(t) for arm, t in text.items()} != p.get("text_sha256"):
+            raise ValueError(f"{p['pair']}: 対応表の腕の割り当てが、実行フォルダの各腕の report.md と一致しません")
 
 
 def aggregate(blind_dir: Path) -> dict[str, Any]:
@@ -515,7 +584,6 @@ def main(argv: list[str] | None = None) -> int:
     j.add_argument("--fake-judge", action="append", default=[], choices=FAKE_MODES, help="試験用の偽判定（1 つなら 2 系統に使う）")
     j.add_argument("--timeout-s", type=int, default=600)
     j.add_argument("--ledger", help="予算の台帳（JSONL。claim_judge と同じファイル）。実判定役（--judge）には必須")
-    j.add_argument("--stage", default="blind", help="judge_budget.json の段階（既定: blind）")
     j.add_argument("--max-calls", type=int)
     j.add_argument("--max-cost-usd", type=Decimal)
     g = sub.add_parser("aggregate")
@@ -556,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
         if (a.judge or a.ledger) and not (a.ledger and a.max_calls is not None and a.max_cost_usd is not None):
             ap.error("実判定役（--judge）には予算の台帳 --ledger と --max-calls・--max-cost-usd が必要です（判定の予算 N5）")
         try:
-            ledger = (judge_budget.Ledger(Path(a.ledger), judge_budget.load_budget(), a.stage, a.max_calls, a.max_cost_usd,
+            ledger = (judge_budget.Ledger(Path(a.ledger), judge_budget.load_budget(), STAGE, a.max_calls, a.max_cost_usd,
                                           test_mode=not a.judge) if a.ledger else None)
             res = judge(bd, judges, ledger)
         except (ValueError, PermissionError) as e:
