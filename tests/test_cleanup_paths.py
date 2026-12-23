@@ -14,8 +14,11 @@ import itertools
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -456,6 +459,108 @@ class RunKeepsTheOriginalError(unittest.TestCase):
 
     def test_close_failure_alone_is_raised(self):
         self.assertIn("close trials.jsonl", str(self.run_with(None)[0]))
+
+
+class InterruptWithParallelTrials(unittest.TestCase):
+    """並列の試行（jobs=2）の中断。実際のスレッドで run() を動かし、_execute と kill_running だけを偽物にする。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="he parallel "))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def run_trials(self, trials: int, execute, kill, **patches) -> tuple[BaseException | None, runner.Runner, list[int]]:
+        """execute(r, rec) を試行の本体にして run() を実行し、(出た例外, Runner, run() が戻った時点で記録済みの試行) を返す。"""
+        r = runner.Runner(load_tasks([str(EX / "tasks" / "arithmetic-no-skill.yaml")]), [load_profile(profile_file(self.tmp))],
+                          runner.RunOptions(llm=False, use_cache=False, trials=trials, jobs=2, log=lambda s: None), self.tmp / "out")
+
+        def execute_(task, profile, trial, key):
+            rec = r._record(task, profile, trial, key)
+            execute(r, rec)
+            return rec, []
+
+        raised = None
+        with mock.patch.object(r, "_execute", execute_), mock.patch.object(runner, "kill_running", kill), \
+                mock.patch.multiple(runner, **patches):
+            try:
+                r.run()
+            except BaseException as e:
+                raised = e
+            lines = (r.run_dir / "trials.jsonl").read_text(encoding="utf-8").splitlines()
+        return raised, r, sorted(json.loads(x)["trial"] for x in lines)
+
+    def test_interrupt_in_one_workers_accounting_stops_the_following_trials(self):
+        """先頭の試行の実行中に 2 番目の台帳処理が中断されたら、3 番目の solver を起動せず、先頭も止める。2 番目の残りの後始末の間に
+        先頭が終わっても（ワーカーが空いても）起動しない。"""
+        for first_ends_during_cleanup in (False, True):
+            with self.subTest(first_ends_during_cleanup=first_ends_during_cleanup):
+                self.check_interrupted_accounting(first_ends_during_cleanup)
+
+    def check_interrupted_accounting(self, first_ends_during_cleanup: bool) -> None:
+        stop, started = KeyboardInterrupt(), []
+        running, release, third = threading.Event(), threading.Event(), threading.Event()
+        kill = mock.Mock(side_effect=release.set)
+
+        def execute(r, rec):
+            started.append(rec.trial)
+            if rec.trial == 0:
+                running.set()
+                release.wait(10)
+            elif rec.trial == 1:
+                running.wait(10)
+                rec.cost_usd, rec.cost_source = COST, "cli"
+            else:
+                third.set()
+                release.set()
+
+        def cleanup_(r, rec):
+            if rec.trial == 1 and first_ends_during_cleanup:
+                release.set()
+                third.wait(0.5)
+            return []
+
+        with mock.patch.object(runner.Runner, "_cleanup", cleanup_):
+            raised, r, recorded = self.run_trials(3, execute, kill, append_spend=mock.Mock(side_effect=stop))
+        self.assertIs(raised, stop)
+        self.assertEqual(sorted(started), [0, 1])
+        self.assertTrue(r.interrupted.is_set() and kill.called)
+        self.assertTrue({0, 1} <= set(recorded), recorded)
+
+    @unittest.skipUnless(hasattr(signal, "pthread_kill"), "メインスレッドにシグナルを送れない環境")
+    def test_ctrl_c_while_waiting_for_workers_keeps_the_record_file_open(self):
+        """ある試行が例外で終わり、別の試行の終了を待つ間に Ctrl-C を（2 回）受けても、実行中の試行を止めて、その記録を書き終えてから
+        trials.jsonl を閉じ、元の例外を出す。"""
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        main, boom = threading.get_ident(), RuntimeError("boom")
+        running, waiting, release = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        kill = mock.Mock(side_effect=release.set)
+
+        class Pool(runner.ThreadPoolExecutor):
+            def shutdown(self, wait=True, **kw):
+                if wait:
+                    waiting.set()
+                super().shutdown(wait=wait, **kw)
+
+        def ctrl_c():
+            time.sleep(0.2)  # メインスレッドが待ちに入るまで
+            signal.pthread_kill(main, signal.SIGINT)
+
+        def execute(r, rec):
+            if rec.trial == 0:
+                running.wait(10)
+                raise boom
+            running.set()
+            waiting.wait(10)
+            ctrl_c()
+            release.wait(10)
+            if kill.called:  # 止められたあと、終わる前にもう一度 Ctrl-C
+                ctrl_c()
+                time.sleep(0.2)
+
+        raised, r, recorded = self.run_trials(2, execute, kill, ThreadPoolExecutor=Pool)
+        self.assertIs(raised, boom)
+        self.assertEqual(recorded, [1])
+        self.assertTrue(r.interrupted.is_set() and kill.called)
 
 
 class StepsUnit(unittest.TestCase):

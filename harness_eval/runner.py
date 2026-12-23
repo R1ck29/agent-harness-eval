@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -813,6 +813,8 @@ class Runner(JudgePhase):
             if self.interrupted.is_set():  # Ctrl-C で止めた試行は結果ではない（失敗として数えず、キャッシュもしない）
                 rec.valid, rec.passed, rec.score, rec.failure_tags = False, False, None, []
                 rec.error = {"type": "interrupted", "message": "Ctrl-C で中断"}
+            if fatal(failures):  # 残りの後始末より先に知らせる（その間に空いたほかのワーカーが、次の solver を起動しないように）
+                self.interrupted.set()
             failures += self._cleanup(rec)
             retryable = not rec.valid and (rec.error or {}).get("type") in ("rate_limit", "overloaded")
             # 後始末に失敗・中断があれば再試行しない（この試行を記録して出す）。再試行に進むのは、出すべき失敗が残っていないときだけなので、
@@ -919,22 +921,42 @@ class Runner(JudgePhase):
         jobs = schedule(self.pairs, self.opt.trials, self.opt.seed)
         if self.judge_warning:
             self.opt.log(f"注意: {self.judge_warning}")
+
+        def work(t: Task, p: Profile, i: int) -> TrialRecord:
+            try:
+                return self._one(t, p, i, sink)
+            except BaseException as e:
+                if isinstance(e, Exception):
+                    raise
+                # ワーカーの中の中断は、メインスレッドが結果を順に待つ間（先の試行が終わるまで）伝わらないので、ここで全体を止める
+                settle(run_steps([("interrupt", self.interrupted.set), ("kill", kill_running)]), e, self.opt.log)
+                raise  # settle は元の例外を出す（ここには来ない）
+
         ex = ThreadPoolExecutor(max_workers=max(1, self.opt.jobs))
+        # 中断: 未開始の試行は取り消し、実行中のエージェントは止める（トークンを使い続けない）。
+        # 実行中だった試行は後始末（一時ホームの削除）まで待つ
+        stop = [("log", lambda: self.opt.log("中断します: 未開始の試行を取り消し、実行中のエージェントを停止しています…")),
+                ("interrupt", self.interrupted.set), ("cancel", lambda: ex.shutdown(wait=False, cancel_futures=True)),
+                ("kill", kill_running)]
         original: BaseException | None = None
-        steps = []
+        failures: list[Failure] = []
+        futures: list[Future] = []
         try:
-            for f in [ex.submit(self._one, t, p, i, sink) for t, p, i in jobs]:
+            for t, p, i in jobs:
+                futures.append(ex.submit(work, t, p, i))
+            for f in futures:
                 f.result()
         except BaseException as e:
             original = e
             if isinstance(e, KeyboardInterrupt):
-                # 中断: 未開始の試行は取り消し、実行中のエージェントは止める（トークンを使い続けない）。
-                # 実行中だった試行は後始末（一時ホームの削除）まで待つ
-                steps = [("log", lambda: self.opt.log("中断します: 未開始の試行を取り消し、実行中のエージェントを停止しています…")),
-                         ("interrupt", self.interrupted.set), ("cancel", lambda: ex.shutdown(wait=False, cancel_futures=True)),
-                         ("kill", kill_running)]
+                failures += run_steps(stop)
         # ログ・close が失敗しても残りの段階を実行し、元の例外（なければ最初の中断・失敗）を出す
-        settle(run_steps([*steps, ("shutdown", lambda: ex.shutdown(wait=True)), ("close trials.jsonl", jsonl.close)]), original, self.opt.log)
+        failures += run_steps([("shutdown", lambda: ex.shutdown(wait=True))])
+        # 待つ間に Ctrl-C を受けたら、止めてから待ち直す（trials.jsonl は、実行中の試行がすべて記録を終えてから閉じる）。Thread.join は
+        # 中断されると実行中のスレッドも終了済みとして扱う（Python 3.12 以前）ので、shutdown のやり直しではなく Future で確かめる
+        while not all(f.done() for f in futures):
+            failures += run_steps([*stop, ("wait", lambda: [f.exception() for f in futures if not f.cancelled()])])
+        settle(failures + run_steps([("close trials.jsonl", jsonl.close)]), original, self.opt.log)
         try:
             self._judge_phase(records)
         except KeyboardInterrupt:
