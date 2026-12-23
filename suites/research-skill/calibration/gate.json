@@ -1,0 +1,20 @@
+{
+  "note": "PR-C への切り替えの関門（陸さんの決定 4）。G1〜G4 の数値は Opus v2 §4、追加条件は Codex v2 §4。追加条件の数値は資料に決まっていないため実装側の暫定値で、approved_by が空のあいだは関門を満たさない（値は陸さんが決める）",
+  "approved_by": null,
+  "primary_labeler": "riku",
+  "second_reviewers": [],
+  "min_fail_rows_per_kind": 30,
+  "min_pass_rows_per_kind": 20,
+  "max_false_fail_rate": "1/20",
+  "max_unknown_rate": "1/10",
+  "min_reports_per_truth": 10,
+  "max_report_false_fail_rate": "1/10",
+  "max_report_unknown_rate": "1/10",
+  "min_rows_per_group": 10,
+  "max_bias_spread": "1/10",
+  "min_pilot_reports": 8,
+  "min_pilot_core_agreement": "9/10",
+  "min_rejudge_rows": 100,
+  "max_rejudge_flip_rate": "1/20",
+  "min_spec_spot_checks": 20
+}
