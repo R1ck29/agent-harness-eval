@@ -248,7 +248,13 @@ class E2E(unittest.TestCase):
         cmd = [sys.executable, "-m", "harness_eval", "run", "--tasks", str(t), "--profiles",
                str(self.ex / "profiles" / "claude-baseline.yaml"), "--trials", "3", "--no-llm",
                "--out", str(self.out), "--cache-dir", str(self.cache)]
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # 端末の Ctrl-C と同じく、子は SIGINT を受け取れる状態で始める。非対話シェルの背景ジョブ（`pytest ... &`）では SIGINT が
+        # 無視（SIG_IGN）のまま継承され、Python も子もそれに従うため、送っても届かない。ハンドラーを置くと exec で既定に戻る
+        prev = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        finally:
+            signal.signal(signal.SIGINT, prev)
         deadline = time.monotonic() + 20
         while not (self.argv_log.exists() and self.argv_log.read_text().strip()) and time.monotonic() < deadline:
             time.sleep(0.1)
