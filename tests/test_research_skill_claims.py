@@ -487,12 +487,14 @@ class TestCalibration(unittest.TestCase):
         return {"label": label, "by": by, "text_sha256": CAL._sha(CAL.text(item).encode())}
 
     def unmet(self, items, summ, manifest, g=None, rejudge="same"):
-        # 独立した 2 回目の実行と確かめた再判定、判定の前に台帳へ残したラベルとして扱う（その確認 load_rejudge・registered_labels は
-        # cod6_r3・cod6_r4・cod6_r6 の試験で見る）
+        # 独立した 2 回目の実行と確かめた再判定、判定の前に台帳へ残したラベル・モデルとして扱う（その確認 load_rejudge・
+        # registered_labels・registered_models は cod6_r3・cod6_r4・cod6_r6・cod6_r7 の試験で見る）
         again = summ if rejudge == "same" else rejudge
         tuning = [it["id"] for it in items if it["split"] == "tuning"]  # 調整用の事前登録の照合は cod6 の P7 の試験で見る
+        models = {"codex": "gpt-6.2-astra", "claude": "claude-opus-5-5"}
         with mock.patch.object(CAL, "load_rejudge", return_value=CAL.Rejudge(again, [])), \
                 mock.patch.object(CAL, "tuning_selection", return_value=tuning), \
+                mock.patch.object(CAL.cj, "registered_models", return_value=models), \
                 mock.patch.object(CAL.cj, "registered_labels", return_value=manifest["labels_sha256"]):
             res = CAL.evaluate(items, summ, manifest, g or gate(), self.tmp, self.tmp if again else None)
         return res, [c["id"] for c in res["criteria"] if not c["met"]]

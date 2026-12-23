@@ -412,11 +412,11 @@ def _ledger_calls(manifest: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
 
 
 def _labels(blind_dir: Path, key: dict[str, Any], families: list[str],
-            key_sha: str) -> dict[str, dict[str, tuple[str | None, bool]]]:
+            key_sha: str, prov_sha: str) -> dict[str, dict[str, tuple[str | None, bool]]]:
     out: dict[str, dict[str, tuple[str | None, bool]]] = {}
     manifest = _manifest(blind_dir)
     calls = _ledger_calls(manifest)
-    start = _prepared(blind_dir, manifest.get("judges") or {})
+    start = {**_prepared(blind_dir, manifest.get("judges") or {}), PROVENANCE: prov_sha}  # 集計に使う内容を照合する（COD-6 r7）
     prompts = {it["id"]: judge_prompt(it) for it in
                (json.loads(x) for x in (blind_dir / "blind_items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip())}
     for family in families:
@@ -569,8 +569,10 @@ def _check_sources(key: dict[str, Any], prov: dict[str, Any]) -> None:
 
 def aggregate(blind_dir: Path) -> dict[str, Any]:
     key = _read_key(blind_dir)
+    prov_raw = (blind_dir / PROVENANCE).read_bytes()  # 1 回だけ読み、台帳と照合した内容をそのまま結果に使う（COD-6 r7）
+    prov_sha = hashlib.sha256(prov_raw).hexdigest()
     families = _check_hashes(blind_dir, key)
-    labels = _labels(blind_dir, key, families, _sha256(blind_dir / "key_secret.json"))
+    labels = _labels(blind_dir, key, families, _sha256(blind_dir / "key_secret.json"), prov_sha)
     cells = [(fam, p, lab, flip) for fam in families for p, (lab, flip) in labels[fam].items()]
     valid = [c for c in cells if c[2] is not None]
     both = [p["pair"] for p in key["pairs"] if families and all(labels[f][p["pair"]][0] is not None for f in families)]
@@ -590,8 +592,6 @@ def aggregate(blind_dir: Path) -> dict[str, Any]:
     ignored = sorted(f.stem[len("judgments-"):] for f in blind_dir.glob("judgments-*.jsonl")
                      if f.stem[len("judgments-"):] not in families)
     manifest = _manifest(blind_dir)
-    prov_path = blind_dir / PROVENANCE
-    prov = json.loads(prov_path.read_text(encoding="utf-8"))  # _check_key で存在と結びつきを確かめた
 
     res: dict[str, Any] = {"families": families, "ignored_families": ignored, "baseline": key["baseline"],
                            "candidate": key["candidate"], "tasks": key.get("tasks"), "items_sha256": key["items_sha256"],
@@ -605,8 +605,8 @@ def aggregate(blind_dir: Path) -> dict[str, Any]:
                            "stop_reason": manifest.get("stop_reason"),
                            "cohen_kappa": kappa, "cohen_kappa_pairs": kappas,
                            "test_mode": manifest.get("test_mode", True), "judges": manifest.get("judges") or {},
-                           "provenance": prov,
-                           "provenance_sha256": _sha256(prov_path),
+                           "provenance": json.loads(prov_raw),
+                           "provenance_sha256": prov_sha,
                            "per_task_win_rate": {t: float(sum(v, Fraction(0)) / len(v)) for t, v in sorted(by_task.items())}}
     for name, v in (("blind_win_rate", win), ("pos_consistency", cons), ("inter_family_agreement", agreement)):
         res[name] = None if v is None else float(v)

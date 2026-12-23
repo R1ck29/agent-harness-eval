@@ -423,6 +423,9 @@ def load_rejudge(claims_dir: Path, rejudge_dir: Path, items: list[dict[str, Any]
     if (second.get("judges") != first.get("judges") or any(b[k] != a[k] for k in ("prompt_sha256", "protocol"))
             or any(a["answers_sha256"].get(t) != h for t, h in b["answers_sha256"].items())):
         out.append("再判定の判定役・プロンプト・票の手順・正解事実表が元の判定と違います")
+    labels = [cj.registered_labels(d) for d in (claims_dir, rejudge_dir)]
+    if labels[0] is None or labels[0] != labels[1]:  # ラベルを固定する前の再判定は使わない（COD-6 r7）
+        out.append("再判定の前に台帳へ残したラベルが、元の判定のものと一致しません")
     if any("adjudication" in (t.get("row_sources") or {}).values() for t in summary["trials"].values()):
         out.append("再判定のラベルが人手裁定で置き換えられています")
     sample = rejudge_selection(items)
@@ -470,12 +473,16 @@ def _labels(items: list[dict[str, Any]], used: list[dict[str, Any]], claims_dir:
                  threshold={"min_spec_spot_checks": gate["min_spec_spot_checks"]})
 
 
-def _second(used: list[dict[str, Any]], summ: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:
+def _second(used: list[dict[str, Any]], summ: dict[str, Any], gate: dict[str, Any], claims_dir: Path | None) -> dict[str, Any]:
     """N6: 較正に使う境界例の、独立した第二の確認。確認者は gate.json に登録し（関門と一緒に陸さんが承認する）、記録は確認した本文の
-    SHA-256 を持つ。記録は labels_sha256 に入るので、判定の後に足すと LABELS を満たさない（COD-6 r6）。"""
+    SHA-256 を持つ。記録は labels_sha256 に入るので、判定の後に足すと LABELS を満たさない（COD-6 r6）。評価対象のモデルは
+    台帳の記録で決め、全系統ぶんなければ誰も確認者と認めない（COD-6 r7）。"""
     judges = summ.get("judges") or {}
-    barred = {str(x).lower() for x in (*judges, *judges.values(), *(summ.get("models") or {}).values(), gate.get("primary_labeler"))}
+    models = cj.registered_models(claims_dir) if isinstance(claims_dir, Path) else summ.get("models") or {}
+    barred = {str(x).lower() for x in (*judges, *judges.values(), *models.values(), gate.get("primary_labeler"))}
     reviewers = {str(x).lower() for x in gate.get("second_reviewers") or []} - barred
+    if isinstance(claims_dir, Path) and set(models) != set(judges):
+        reviewers = set()
     missing, conflict, checked = [], [], 0
     for it in used:
         for rid in it.get("boundary") or []:
@@ -516,7 +523,7 @@ def evaluate(items: list[dict[str, Any]], summ: dict[str, Any], manifest: dict[s
     sp = split_problems(items)
     crits = [_crit("G0", not sp, problems=sp), *_row_criteria(conf, gate), _report_criteria(val, summ, gate), _bias(conf, gate),
              *_pilot(val, conf, gate), _rejudge(items, summ, claims_dir, rejudge_dir, gate),
-             _labels(val, used, claims_dir, gate), _second(used, summ, gate), _binding(summ, manifest)]
+             _labels(val, used, claims_dir, gate), _second(used, summ, gate, claims_dir), _binding(summ, manifest)]
     approved = bool(gate.get("approved_by"))
     return {"passed": approved and all(c["met"] for c in crits), "gate_approved": approved, "criteria": crits,
             "confusion": conf, "binding": summ.get("binding"), "gate_sha256": _sha(json.dumps(gate, sort_keys=True).encode()),

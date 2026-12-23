@@ -155,11 +155,11 @@ def clear_outputs(out: Path) -> None:
         stale.unlink(missing_ok=True)
 
 
-def prepared(claims_dir: Path, judges: dict[str, Any]) -> dict[str, Any]:
-    """台帳の呼び出しに残す、判定を始めたときの準備（prepare の出力・ラベルの SHA-256 と、系統 → 判定役。COD-6 r6）。"""
+def prepared(claims_dir: Path, judges: dict[str, Any], models: dict[str, str]) -> dict[str, Any]:
+    """台帳の呼び出しに残す、判定を始めたときの準備（prepare の出力・ラベルの SHA-256 と、系統 → 判定役・モデル。COD-6 r6・r7）。"""
     shas = {name: _sha((claims_dir / name).read_bytes()) for name in PREPARED}
     manifest = json.loads((claims_dir / "manifest.json").read_text(encoding="utf-8"))
-    return {**shas, "labels_sha256": manifest.get("labels_sha256"), "judges": judges}
+    return {**shas, "labels_sha256": manifest.get("labels_sha256"), "judges": judges, "models": models}
 
 
 def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int = 0, tasks: tuple[str, ...] = POS + NEG,
@@ -368,7 +368,8 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     for f in judges:
         (claims_dir / f"judgments-{f}.jsonl").write_text("", encoding="utf-8")
     identities = {f: getattr(j, "identity", None) for f, j in judges.items()}
-    start = prepared(claims_dir, identities)
+    used_models = {f: m for f, (_, m) in prices.items() if m}
+    start = prepared(claims_dir, identities, used_models)
     prior: dict[str, Any] = {}
     for d in reuse or []:
         prior.update(reusable_votes(d, identities, test_mode, answers_dir))
@@ -432,7 +433,7 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
         stop = None
     round2 += new_round2  # 途中で止まった場合も、追加の票に回した項目は 3 票を期待する（欠けた票は UNKNOWN）
     manifest = {"items_sha256": sha, "families": sorted(judges), "judges": identities, "reused_items": sorted(reused),
-                "models": {f: m for f, (_, m) in prices.items() if m}, "test_mode": test_mode, "protocol": PROTOCOL, "complete": stop is None,
+                "models": used_models, "test_mode": test_mode, "protocol": PROTOCOL, "complete": stop is None,
                 "stop_reason": stop, "calls": calls, "round2_items": sorted(it["id"] for it in round2),
                 "ledger": str(ledger.path), "ledger_session": ledger.session, "stage": ledger.stage}
     (claims_dir / "judge_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -508,7 +509,7 @@ def vote_binding_problems(claims_dir: Path) -> list[str]:
     items = {it["id"]: it for it in _items(claims_dir)}
     answers = {t: load_answers(t) for t in {it["task"] for it in items.values()}}
     out = _coverage_problems(claims_dir, jm, items, answers)
-    start = prepared(claims_dir, jm.get("judges") or {})
+    start = prepared(claims_dir, jm.get("judges") or {}, jm.get("models") or {})
     for f in jm["families"]:
         for j in _judgments(claims_dir, f):
             raw, it = j.get("raw"), items[j["id"]]
@@ -535,6 +536,18 @@ def registered_labels(claims_dir: Path) -> str | None:
         return None
     shas = {((calls.get(c) or {}).get("prepared") or {}).get("labels_sha256") for c in vote_calls(claims_dir)}
     return shas.pop() if len(shas) == 1 else None
+
+
+def registered_models(claims_dir: Path) -> dict[str, str]:
+    """登録した台帳の全部の票の呼び出しに残した、系統 → モデル。1 つに決まらなければ空（COD-6 r7: judge_manifest.json の models は
+    判定の後に書き換えられる）。"""
+    jm = json.loads((claims_dir / "judge_manifest.json").read_text(encoding="utf-8"))
+    try:
+        calls = judge_budget.registered_calls(jm.get("ledger"))
+    except ValueError:
+        return {}
+    found = [((calls.get(c) or {}).get("prepared") or {}).get("models") or {} for c in vote_calls(claims_dir)]
+    return found[0] if found and all(m == found[0] for m in found) else {}
 
 
 def vote_calls(claims_dir: Path) -> set[str]:
