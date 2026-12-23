@@ -953,9 +953,11 @@ class Runner(JudgePhase):
         # ログ・close が失敗しても残りの段階を実行し、元の例外（なければ最初の中断・失敗）を出す
         failures += run_steps([("shutdown", lambda: ex.shutdown(wait=True))])
         # 待つ間に Ctrl-C を受けたら、止めてから待ち直す（trials.jsonl は、実行中の試行がすべて記録を終えてから閉じる）。Thread.join は
-        # 中断されると実行中のスレッドも終了済みとして扱う（Python 3.12 以前）ので、shutdown のやり直しではなく Future で確かめる
+        # 中断されると実行中のスレッドも終了済みとして扱う（Python 3.12 以前）ので、shutdown のやり直しではなく Future で確かめる。
+        # 未開始の Future は個別に取り消し、実行中のものだけを待つ（shutdown がキューから取り出して取り消す前に中断されると、
+        # その Future は誰も実行せず、待っても終わらない）
         while not all(f.done() for f in futures):
-            failures += run_steps([*stop, ("wait", lambda: [f.exception() for f in futures if not f.cancelled()])])
+            failures += run_steps([*stop, ("wait", lambda: [f.exception() for f in futures if not f.cancel()])])
         settle(failures + run_steps([("close trials.jsonl", jsonl.close)]), original, self.opt.log)
         try:
             self._judge_phase(records)

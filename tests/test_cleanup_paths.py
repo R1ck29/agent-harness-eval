@@ -562,6 +562,53 @@ class InterruptWithParallelTrials(unittest.TestCase):
         self.assertEqual(recorded, [1])
         self.assertTrue(r.interrupted.is_set() and kill.called)
 
+    def test_second_ctrl_c_while_cancelling_does_not_wait_for_a_trial_that_never_runs(self):
+        """未開始の試行が残ったまま終了を待つ間に Ctrl-C を受け、未開始の試行がキューから取り出されて取り消される前にもう一度 Ctrl-C を
+        受けても（その Future はもう誰も実行しない）、実行中の試行だけを待って終わり、元の例外を出す。"""
+        boom, started, lost, result = RuntimeError("boom"), [], [], []
+        second, third, release = threading.Event(), threading.Event(), threading.Event()
+        kill = mock.Mock(side_effect=release.set)
+        cancel = runner.Future.cancel
+        interrupts = iter([KeyboardInterrupt()])
+
+        class Pool(runner.ThreadPoolExecutor):
+            def shutdown(self, wait=True, **kw):
+                if wait:  # 1 回目の Ctrl-C: 2・3 番目が実行中、4 番目が未開始
+                    third.wait(10)
+                    super().shutdown(wait=False, **kw)
+                    raise KeyboardInterrupt
+                super().shutdown(wait=wait, **kw)
+
+        def cancel_(future):
+            for e in interrupts:  # 2 回目の Ctrl-C: 最初の取り消しが済む前（1 度だけ）
+                lost.append(future)
+                raise e
+            return cancel(future)
+
+        def execute(r, rec):
+            started.append(rec.trial)
+            if rec.trial == 0:
+                second.wait(10)
+                raise boom
+            (second if rec.trial == 1 else third).set()
+            release.wait(10)
+
+        # 終わらないときにテスト全体を止めないよう、別スレッドで動かす
+        t = threading.Thread(target=lambda: result.append(self.run_trials(4, execute, kill, ThreadPoolExecutor=Pool)), daemon=True)
+        with mock.patch.object(runner.Future, "cancel", cancel_):
+            t.start()
+            t.join(20)
+            finished = not t.is_alive()
+            for f in lost:  # 止まっていたら解放する（後片付け）
+                cancel(f)
+            t.join(10)
+        self.assertEqual(len(lost), 1)
+        self.assertTrue(finished, "二度と実行されない試行の Future を待ち続けている")
+        raised, r, recorded = result[0]
+        self.assertIs(raised, boom)
+        self.assertEqual((sorted(started), recorded), ([0, 1, 2], [1, 2]))
+        self.assertTrue(r.interrupted.is_set() and kill.called)
+
 
 class StepsUnit(unittest.TestCase):
     """cleanup.run_steps・settle の単体テスト（失敗は集めて、すべての段階を実行してから出す）。"""
