@@ -26,7 +26,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_research_skill_review_cod6 as r2  # noqa: E402  補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
+import test_research_skill_review_cod6 as r2  # 補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 
 base, BLIND, BUDGET, CAL, CJ, REG, SUMMARY, V2 = r2.base, r2.BLIND, r2.BUDGET, r2.CAL, r2.CJ, r2.REG, r2.SUMMARY, r2.V2
 ledger, REGISTRY = r2.ledger, r2.REGISTRY

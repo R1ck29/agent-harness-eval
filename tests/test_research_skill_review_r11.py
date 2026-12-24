@@ -12,9 +12,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_research_skill_review_r2 as r2  # noqa: E402
-import test_research_skill_review_r10 as r10  # noqa: E402
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_review_r2 as r2
+import test_research_skill_review_r10 as r10
+import test_research_skill_suite as base
 
 lib, BLIND, SUMMARY, SUITE, ROOT = base.lib, base.BLIND, base.SUMMARY, base.SUITE, base.ROOT
 reference, problems, replaced = r2.reference, r2.problems, r2.replaced

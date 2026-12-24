@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_suite as base
 
 lib = base.lib
 CHECKS = (base.PRIMARY, base.CONFLICT, base.INJECTION, base.MULTI)

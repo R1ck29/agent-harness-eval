@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_research_skill_review_cod6_r6 as r6  # noqa: E402  補助（一時フォルダ・承認済みの台帳・較正の実行）を共有する
+import test_research_skill_review_cod6_r6 as r6  # 補助（一時フォルダ・承認済みの台帳・較正の実行）を共有する
 
 base, BLIND, CJ = r6.base, r6.BLIND, r6.CJ
 

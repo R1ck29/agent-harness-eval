@@ -25,7 +25,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_research_skill_review_cod6_r5 as r5  # noqa: E402  補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
+import test_research_skill_review_cod6_r5 as r5  # 補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 
 base, BLIND, BUDGET, CAL, CJ, SUMMARY, V2 = r5.base, r5.BLIND, r5.BUDGET, r5.CAL, r5.CJ, r5.SUMMARY, r5.V2
 ledger, REGISTRY, rows_of, write_rows, edit_json, r3 = r5.ledger, r5.REGISTRY, r5.rows_of, r5.write_rows, r5.edit_json, r5.r3
@@ -373,7 +373,7 @@ class TestP7ReservationIsAtomic(r3.Tmp):
         refused = None
         try:
             b.charge("codex", "item_001", 1, usd)
-        except Exception as e:  # noqa: BLE001  例外の型は下で確かめる
+        except Exception as e:  # 例外の型は下で確かめる
             refused = e
         self.assertEqual(sum(Decimal(e["usd"]) for e in a.entries()), usd)  # 以前は残額が −$0.440
         self.assertIsInstance(refused, BUDGET.BudgetExceeded)

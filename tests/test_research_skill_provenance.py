@@ -24,7 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_suite as base
 
 BLIND, SUMMARY, lib = base.BLIND, base.SUMMARY, base.lib
 SAME = tuple(base.POS_LIST[:2])  # d_cmp_pos = 0（ADOPT にはブラインドの A2 が要る）

@@ -23,16 +23,16 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_suite as base
 
 sys.path.insert(0, str(base.CHECKS))
-import blind_pair_judge as BLIND  # noqa: E402
-import calibration as CAL  # noqa: E402
-import claim_judge as CJ  # noqa: E402
-import decide_v2 as V2  # noqa: E402
-import judge_budget as BUDGET  # noqa: E402
-import judge_registry as REG  # noqa: E402
-import summarize_research_run as SUMMARY  # noqa: E402
+import blind_pair_judge as BLIND
+import calibration as CAL
+import claim_judge as CJ
+import decide_v2 as V2
+import judge_budget as BUDGET
+import judge_registry as REG
+import summarize_research_run as SUMMARY
 
 REGISTRY = base.TEST_REGISTRY  # 承認済み: codex（openai, id-codex）・claude（anthropic, id-claude）
 
