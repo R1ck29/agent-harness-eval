@@ -13,7 +13,7 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_suite as base
 
 lib, SUITE, SUMMARY = base.lib, base.SUITE, base.SUMMARY
 V2 = base.load_check("decide_v2")

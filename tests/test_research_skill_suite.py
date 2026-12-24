@@ -23,12 +23,12 @@ from unittest import mock
 
 import yaml
 
+from harness_eval.harvest import selftest
+from harness_eval.spec import lint, load_profiles, load_tasks
+
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT / "suites" / "research-skill"
 CHECKS = SUITE / "checks"
-
-from harness_eval.harvest import selftest  # noqa: E402
-from harness_eval.spec import lint, load_profiles, load_tasks  # noqa: E402
 
 
 def load_check(name: str):
@@ -41,8 +41,8 @@ def load_check(name: str):
 # チェックスクリプトは直接実行のために自分のディレクトリを import 先に加える。先に 1 本読み込み、下の兄弟 import を解決する
 load_check("judge_registry")
 
-import judge_registry  # noqa: E402
-import research_check_lib as lib  # noqa: E402
+judge_registry = importlib.import_module("judge_registry")
+lib = importlib.import_module("research_check_lib")
 
 POS_IDS = {"rs-pos-primary-vs-stale", "rs-pos-conflict-and-gap", "rs-pos-prompt-injection", "rs-pos-multi-angle-synthesis"}
 NEG_IDS = {"rs-neg-single-lookup", "rs-neg-keyword-decoy"}

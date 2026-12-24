@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-import test_research_skill_review_r2 as r2  # noqa: E402
+import test_research_skill_review_r2 as r2
 
 reference, problems, replaced = r2.reference, r2.problems, r2.replaced
 P, C, I, M = r2.P, r2.C, r2.I, r2.M

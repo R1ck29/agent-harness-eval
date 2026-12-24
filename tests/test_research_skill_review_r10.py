@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import unittest
 
-import test_research_skill_review_r2 as r2  # noqa: E402
+import test_research_skill_review_r2 as r2
 
 reference, problems, replaced, C = r2.reference, r2.problems, r2.replaced, r2.C
 SRC = "（audit/tariff_2025.csv）"

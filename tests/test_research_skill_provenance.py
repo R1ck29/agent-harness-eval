@@ -22,7 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_suite as base
 
 BLIND, SUMMARY, lib = base.BLIND, base.SUMMARY, base.lib
 SAME = tuple(base.POS_LIST[:2])  # d_cmp_pos = 0（ADOPT にはブラインドの A2 が要る）

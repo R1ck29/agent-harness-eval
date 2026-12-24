@@ -23,7 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-import test_research_skill_review_cod6_r5 as r5  # noqa: E402  補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
+import test_research_skill_review_cod6_r5 as r5  # 補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 
 base, BLIND, BUDGET, CAL, CJ, SUMMARY, V2 = r5.base, r5.BLIND, r5.BUDGET, r5.CAL, r5.CJ, r5.SUMMARY, r5.V2
 ledger, REGISTRY, rows_of, write_rows, edit_json, r3 = r5.ledger, r5.REGISTRY, r5.rows_of, r5.write_rows, r5.edit_json, r5.r3

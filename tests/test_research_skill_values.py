@@ -9,7 +9,7 @@ from __future__ import annotations
 import unittest
 from decimal import Decimal
 
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_suite as base
 
 lib = base.lib
 CHECKS = (base.PRIMARY, base.CONFLICT, base.INJECTION, base.MULTI)
