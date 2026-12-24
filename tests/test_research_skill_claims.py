@@ -13,10 +13,8 @@ from unittest import mock
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import test_research_skill_review_r10 as r10  # noqa: E402
-import test_research_skill_suite as base  # noqa: E402
+import test_research_skill_review_r10 as r10
+import test_research_skill_suite as base
 
 lib, SUITE = base.lib, base.SUITE
 CJ = base.load_check("claim_judge")

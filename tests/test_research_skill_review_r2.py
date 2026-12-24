@@ -13,9 +13,7 @@ from unittest import mock
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import test_research_skill_suite as base  # noqa: E402  （TestCase を名前空間に入れないようモジュールごと読む）
+import test_research_skill_suite as base  # （TestCase を名前空間に入れないようモジュールごと読む）
 
 lib, SUITE, CHECKS = base.lib, base.SUITE, base.CHECKS
 PRIMARY, CONFLICT, INJECTION, MULTI = base.PRIMARY, base.CONFLICT, base.INJECTION, base.MULTI

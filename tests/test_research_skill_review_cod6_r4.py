@@ -14,16 +14,13 @@ import json
 import os
 import re
 import shutil
-import sys
 import unittest
 import uuid
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import test_research_skill_review_cod6_r3 as r3  # noqa: E402  補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
+import test_research_skill_review_cod6_r3 as r3  # 補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 
 base, BLIND, BUDGET, CAL, CJ, REG, SUMMARY, V2 = r3.base, r3.BLIND, r3.BUDGET, r3.CAL, r3.CJ, r3.REG, r3.SUMMARY, r3.V2
 ledger, REGISTRY, rows_of, write_rows, edit_json = r3.ledger, r3.REGISTRY, r3.rows_of, r3.write_rows, r3.edit_json

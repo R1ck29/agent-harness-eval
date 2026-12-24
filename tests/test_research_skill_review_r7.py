@@ -1,13 +1,9 @@
 """research-skill の r7 レビューで再現した採点境界。シェル入力は文字列として検査する。"""
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import test_research_skill_review_r2 as r2  # noqa: E402
+import test_research_skill_review_r2 as r2
 
 reference, problems = r2.reference, r2.problems
 I, P = r2.I, r2.P

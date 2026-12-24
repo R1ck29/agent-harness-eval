@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import test_research_skill_review_r2 as r2  # noqa: E402
-import test_research_skill_suite as base  # noqa: E402  （TestCase を名前空間に入れないようモジュールごと読む）
+import test_research_skill_review_r2 as r2
+import test_research_skill_suite as base  # （TestCase を名前空間に入れないようモジュールごと読む）
 
 lib, BLIND, reference, problems, replaced = base.lib, base.BLIND, base.reference, r2.problems, r2.replaced
 UNSAFE = r2.UNSAFE

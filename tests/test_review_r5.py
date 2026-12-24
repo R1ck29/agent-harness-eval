@@ -9,15 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval.adapters import CodexAdapter  # noqa: E402
-from harness_eval.cheatproof import capture_tests, rebound_tests, tamper_check  # noqa: E402
-from harness_eval import isolation  # noqa: E402
-from harness_eval.isolation import run_process  # noqa: E402
-from harness_eval.runner import _solver_accounting_lines  # noqa: E402
+from harness_eval.adapters import CodexAdapter
+from harness_eval.cheatproof import capture_tests, rebound_tests, tamper_check
+from harness_eval import isolation
+from harness_eval.isolation import run_process
+from harness_eval.runner import _solver_accounting_lines
 
 BASE = "def test_x():\n    assert 1 + 1 == 2\n"
 OTHER = "\n\ndef other():\n    pass\n"

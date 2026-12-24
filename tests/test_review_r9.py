@@ -13,16 +13,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval import cheatproof  # noqa: E402
-from harness_eval.cheatproof import capture_tests, rebound_report, tamper_check  # noqa: E402
-from harness_eval.isolation import ProcResult, build_env, make_trial_paths  # noqa: E402
-from harness_eval.judge_phase import JudgePhase  # noqa: E402
-from harness_eval.runner import RunOptions  # noqa: E402
-from harness_eval.spec import Profile  # noqa: E402
+from harness_eval import cheatproof
+from harness_eval.cheatproof import capture_tests, rebound_report, tamper_check
+from harness_eval.isolation import ProcResult, build_env, make_trial_paths
+from harness_eval.judge_phase import JudgePhase
+from harness_eval.runner import RunOptions
+from harness_eval.spec import Profile
 
 BASE = "def test_x():\n    assert 1 + 1 == 3\n"
 UNITTEST_BASE = (

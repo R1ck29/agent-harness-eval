@@ -14,16 +14,13 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+from harness_eval.adapters import ClaudeAdapter, CodexAdapter
+from harness_eval.cli import main
+from harness_eval.soundness import Rules
+from harness_eval.spec import SpecError, load_profile, load_task
+from fake_env import SUFFIX
+
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
-from harness_eval.cli import main  # noqa: E402
-from harness_eval.soundness import Rules  # noqa: E402
-from harness_eval.spec import SpecError, load_profile, load_task  # noqa: E402
-from fake_env import SUFFIX  # noqa: E402
-
 FAKE = ROOT / "tests" / "fake_agents"
 PY = sys.executable
 EX = ROOT / "examples"

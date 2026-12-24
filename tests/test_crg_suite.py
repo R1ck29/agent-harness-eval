@@ -21,11 +21,10 @@ from io import StringIO
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from harness_eval.harvest import selftest
+from harness_eval.spec import PROCESS_GRADERS, lint, load_profiles, load_tasks
 
-from harness_eval.harvest import selftest  # noqa: E402
-from harness_eval.spec import PROCESS_GRADERS, lint, load_profiles, load_tasks  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 SUITE = ROOT / "suites" / "code-review-graph"
 CHECKS = SUITE / "checks"
@@ -256,7 +255,6 @@ class TestContextRecall(unittest.TestCase):
     def test_cli_failure_is_an_error(self):
         with self.assertRaises(RuntimeError):
             recall.graph_context("stub", REPO, ["app/pricing.py"], 2, run=lambda cmd: (1, "", "boom"))
-
 
 
 class TestContextRecallItem4Extensions(unittest.TestCase):

@@ -19,15 +19,13 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
+from harness_eval.harvest import selftest
+from harness_eval.judging import dedupe_calibration, pick_calibration
+from harness_eval.soundness import Rules, verdict
+from harness_eval.spec import PROCESS_GRADERS, lint, load_profiles, load_tasks
+from test_soundness import STRONG_JUDGE, runs, summary
 
-from harness_eval.harvest import selftest  # noqa: E402
-from harness_eval.judging import dedupe_calibration, pick_calibration  # noqa: E402
-from harness_eval.soundness import Rules, verdict  # noqa: E402
-from harness_eval.spec import PROCESS_GRADERS, lint, load_profiles, load_tasks  # noqa: E402
-from test_soundness import STRONG_JUDGE, runs, summary  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 SUITE = ROOT / "suites" / "gate-v1"
 TASK_IDS = {
