@@ -86,7 +86,8 @@ class JudgePhase:
         return out
 
     def _judge_history(self) -> dict[tuple[str, str], dict[str, Any]]:
-        """判定キャッシュの実測から、系統・モデルごとの 1 回あたりの平均トークン。"""
+        """判定キャッシュの実測から、系統・モデルごとの 1 回あたりの平均トークン（見積もり用）。--no-cache・holdout でも読む
+        （判定の結果は再利用しないが、トークンの履歴は使う）。"""
         acc: dict[tuple[str, str], list[dict[str, Any]]] = {}
         d = self.opt.cache_dir / "judge"
         if d.is_dir():

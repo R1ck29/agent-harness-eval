@@ -20,19 +20,21 @@ import subprocess
 import sys
 import threading
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import __version__, credentials, effective
+from . import __version__, credentials, effective, problems
+from .cleanup import Failure, fatal, log_each, run_steps, settle
 from .adapters import ClaudeAdapter, CodexAdapter, classify_stderr, get_adapter
 from .cheatproof import capture_tests, leak_check, rebound_report, summarize_hits, tamper_check, tamper_result
 from .costs import add_usage, empty_usage, solver_call_estimate, solver_cost, usage_summary
 from .graders import JudgeConfig, blocks_score, grade_all, judge_content, rescore
 from .judge_phase import JudgePhase
 from .judging import FAMILIES, JudgeSettings, make_settings
+from .limits import limits_note
 from .isolation import (LOG_LIMIT, fresh_dir, ancestor_instructions, build_env, bwrap_problem, copy_credentials, fill, kill_running, make_trial_paths,
                         placeholders, release_home, replace_text, route_signature, route_variables, run_install,
                         run_process, sandbox_cmd, sandbox_mode, snapshot)
@@ -56,7 +58,9 @@ def _solver_accounting_lines(path: Path) -> Iterator[str]:
                     while line and not line.endswith(b"\n"):
                         line = fh.readline(64 * 1024)
 
-CACHE_SCHEMA = "14"  # 14: slash_commands・thinking・client_cost_usd・model_usage を記録。13: 作業ディレクトリの信頼を付け、有効設定とスキル発火の集計用項目を記録。12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
+# 試行キャッシュのスキーマの版（ただ 1 つ）。すべてのキャッシュキーに入れ、保存する項目（cache_entry.schema）にも記録して読み込み時に
+# 照合する。キャッシュの意味・キーの作り・保存する項目が変わったら上げる（以前の版のものは、どの版・どの分岐が書いたものでも再利用しない）
+CACHE_SCHEMA = "16"  # 16: 環境変数を決めるプロファイルの項目（env・inherit_env・env_unset・isolate_home）を属性の実際の値からキーに入れる（以前の版が、Python で書き換えたプロファイルの結果を元のプロファイルと同じキーに保存したものを再利用しない。Issue #28）。15: show_limits・problem_report を追加し、保存する項目に schema とフラグ（cache_entry）を記録して読み込み時に照合する（以前の版が古いハッシュのまま off のキーに保存した on の結果・一時的な I/O の失敗を symlink・unreadable として保存した結果を再利用しない）。14: slash_commands・thinking・client_cost_usd・model_usage を記録。13: 作業ディレクトリの信頼を付け、有効設定とスキル発火の集計用項目を記録。12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
 
 
 @dataclass
@@ -211,6 +215,41 @@ def _progress_mark(rec: TrialRecord, *, show_cache: bool = True) -> str:
     return "PASS" if rec.passed else "FAIL"
 
 
+def _report_unavailable(rec: TrialRecord) -> bool:
+    """problem_report が on なのに、その試行では報告を無効にした（準備の失敗・未対応の環境。案内も環境変数も渡していない）か、
+    報告の経路がハーネス側で失敗した（例外の rejected: "error: …"、読み取り・ハンドルを閉じる I/O の失敗の rejected: "io_error"）。
+    リンク・大きすぎるなど solver が置いたものを読まなかった理由（rejected）は試行の結果なので対象にしない。"""
+    p = (rec.meta or {}).get("problems")
+    if not isinstance(p, dict):
+        return False
+    rejected = str(p.get("rejected") or "")
+    return bool(p.get("disabled")) or rejected == problems.IO_ERROR or rejected.startswith("error:")
+
+
+def _storable(rec: TrialRecord) -> bool:
+    """キャッシュに保存してよく、読み込んで再利用してよい試行（保存と読み込みで同じ条件を使う）。有効な結果だけ。タイムアウトは
+    ネットワーク断などの一時的な原因でも起きるので除く。報告を無効にした・報告の経路がハーネス側で失敗した試行も除く（同じキーの
+    試行と条件が違う・読み直せば読めうる）。"""
+    return rec.valid and (rec.error or {}).get("type") != "timeout" and not _report_unavailable(rec)
+
+
+def cache_entry(profile: Profile) -> dict[str, Any]:
+    """キャッシュに保存する項目に添える、その試行の実行条件（スキーマの版と既定 off のフラグ）。読み込み時に要求と照合する。"""
+    return {"schema": CACHE_SCHEMA, "flags": profile.run_flags()}
+
+
+# 既定 off の項目が on の試行だけが記録に残す meta の項目（読み込み時に、記録の中身もフラグと合うことを確かめる）
+_FLAG_EVIDENCE = {"show_limits": "shown_limits", "problem_report": "problems"}
+
+
+def _entry_matches(d: Any, key: str, profile: Profile) -> bool:
+    """保存した項目が要求と同じ条件の試行か: 実行条件（cache_entry）・キーが一致し、記録の中身（meta）もフラグと合う。"""
+    if not isinstance(d, dict) or d.get("cache_entry") != cache_entry(profile) or d.get("cache_key") != key:
+        return False
+    meta = d.get("meta") if isinstance(d.get("meta"), dict) else {}
+    return all((_FLAG_EVIDENCE[k] in meta) == on for k, on in profile.run_flags().items())
+
+
 def cache_key(task: Task, profile: Profile, version: str | None, trial: int, opt: RunOptions, route: str = "", *,
               routes: str | None = None) -> str:
     """route: 試行に渡る経路の変数の要約（route_signature: 名前と、秘密でないものは値のハッシュ）。経路を変えれば再実行する。"""
@@ -219,6 +258,8 @@ def cache_key(task: Task, profile: Profile, version: str | None, trial: int, opt
     # 段階や判定モデルを変えても解く側を再実行しない。ツールの版は入れる（起動コマンドや採点の作りが変われば再実行する）
     # LLM 判定の有無（--no-llm）は入れる: --no-llm では判定入力が記録に残らないため、同じ結果を LLM 判定ありの実行で再利用すると
     # 必須の LLM 判定を飛ばして採用できてしまう。段階・判定モデルは入れない（判定キャッシュで行うので）
+    # CACHE_SCHEMA はすべてのキーに入る（上げると以前のキャッシュはどれも使わない）。プロファイルの env に書いた予約された変数
+    # （HARNESS_PROBLEM_REPORT・HOME など）は profile.content_hash に入る
     raw = "|".join([CACHE_SCHEMA, __version__, task.id, task.content_hash(), profile.id, profile.content_hash(), str(version), str(trial),
                     route, "llm" if opt.llm else "no-llm"])
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
@@ -232,8 +273,10 @@ class Runner(JudgePhase):
         mixing = split_mixing(list({t.id: t for t, _ in self.pairs}.values()))
         if mixing:
             raise SpecError(mixing)
-        # holdout はキャッシュを読まず書かない: 候補と現行を同じ時点で実行して比べるため（キャッシュの現行は別の時点の結果）、
-        # また holdout の試行の記録（最終応答・ツール入力）を、train と共有するキャッシュフォルダに残さないため
+        # holdout は試行の結果をキャッシュから再利用せず、保存もしない: 候補と現行を同じ時点で実行して比べるため（キャッシュの現行は
+        # 別の時点の結果）、また holdout の試行の記録（最終応答・ツール入力）を、train と共有するキャッシュフォルダに残さないため。
+        # 費用の見積もり（plan の _cost_history・judge_estimate の _judge_history）は --no-cache と同じく既存のキャッシュの費用・
+        # トークンを読む
         self.holdout = any(t.split == "holdout" for t, _ in self.pairs)
         if self.holdout:
             opt.use_cache = False
@@ -417,7 +460,7 @@ class Runner(JudgePhase):
         for t, p in self.pairs:
             for i in range(self.opt.trials):
                 key = cache_key(t, p, self.versions[p.id], i, self.opt, routes=self.routes[p.id])
-                if self.opt.use_cache and self._cache_get(key):
+                if self.opt.use_cache and self._cache_get(key, p):
                     hits += 1
                     continue
                 calls += 1
@@ -438,6 +481,7 @@ class Runner(JudgePhase):
         return plan["solver"]["estimated_cost_usd"] + (j.get("estimated_cost_usd_max") or 0.0)
 
     def _cost_history(self) -> dict[tuple[str, str | None], float]:
+        """キャッシュの試行の実測費用の平均（見積もり用）。--no-cache・holdout でも読む（試行の結果は再利用しないが、費用の履歴は使う）。"""
         acc: dict[tuple[str, str | None], list[float]] = {}
         d = self.opt.cache_dir
         if d.is_dir():
@@ -446,7 +490,7 @@ class Runner(JudgePhase):
                     r = json.loads(f.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
-                if r.get("cost_usd") is None:
+                if not isinstance(r, dict) or r.get("cost_usd") is None:  # 壊れた・別の形の項目は見積もりに使わない
                     continue
                 c = r["cost_usd"] + (r.get("judge_cost_usd") or 0)
                 acc.setdefault((r["profile_id"], r["task_id"]), []).append(c)
@@ -454,33 +498,85 @@ class Runner(JudgePhase):
         return {k: sum(v) / len(v) for k, v in acc.items()}
 
     # ------------------------------------------------------------ cache
-    def _cache_get(self, key: str) -> TrialRecord | None:
+    def _cache_get(self, key: str, profile: Profile) -> TrialRecord | None:
+        """キャッシュの試行。保存した項目が要求と同じ条件（_entry_matches: スキーマの版・既定 off のフラグ・キー・記録の中身）で、
+        保存してよい試行（_storable）のときだけ返す。cache_entry のないもの（この版より前に保存したもの）は使わない。"""
         f = self.opt.cache_dir / f"{key}.json"
         if not f.is_file():
             return None
         try:
-            return TrialRecord.from_dict(json.loads(f.read_text(encoding="utf-8")))
+            d = json.loads(f.read_text(encoding="utf-8"))
+            hit = TrialRecord.from_dict(d) if _entry_matches(d, key, profile) else None
         except (OSError, json.JSONDecodeError, TypeError):
             return None
+        return hit if hit is not None and _storable(hit) else None
 
-    def _cache_put(self, rec: TrialRecord) -> None:
-        # 再利用してよいのは有効な結果だけ。タイムアウトはネットワーク断などの一時的な原因でも起きるため保存しない
-        if not self.opt.use_cache or not rec.valid or (rec.error or {}).get("type") == "timeout":
+    def _cache_put(self, rec: TrialRecord, profile: Profile) -> None:
+        if not self.opt.use_cache or not _storable(rec):
             return
         self.opt.cache_dir.mkdir(parents=True, exist_ok=True)
         (self.opt.cache_dir / f"{rec.cache_key}.json").write_text(
-            json.dumps(rec.to_dict(), ensure_ascii=False), encoding="utf-8")
+            json.dumps({**rec.to_dict(), "cache_entry": cache_entry(profile)}, ensure_ascii=False), encoding="utf-8")
 
     # ------------------------------------------------------------ trial
-    def _execute(self, task: Task, profile: Profile, trial: int, key: str) -> TrialRecord:
+    def _execute(self, task: Task, profile: Profile, trial: int, key: str) -> tuple[TrialRecord, list[Failure]]:
+        """1 回の試行と、その後始末（報告のハンドルを閉じる・一時ホームを消す）。後始末は _release の 1 つの経路で、例外・中断・
+        閉じる失敗でもすべての段階を実行する。戻り値は (記録, 報告の経路の中断と、一時ホームを消す・ログを出す段階の失敗)。報告を読む途中の
+        中断と、報告のハンドルを閉じる失敗は報告の経路の失敗として記録に入れる（io_error。キャッシュしない）。ほかの失敗は返し、_one が
+        費用・記録を確定してから出す。試行が例外で終わったときは、その例外を出す（後始末の失敗はログと注記に残し、置き換えない）。"""
         adapter = get_adapter(profile.agent, profile)
         tdir = self.run_dir / "trials" / task.id / profile.id / str(trial)
         tp = make_trial_paths(tdir, adapter.config_dirname)
         try:
-            return self._execute_in(task, profile, trial, key, adapter, tdir, tp)
-        finally:
-            # 一時ホームは認証情報の複製を含みうるので、例外・中断（Ctrl-C）でも必ず消す
-            release_home(tp, self.opt.log)
+            rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
+        except BaseException as e:
+            closing, home = self._release(tp)
+            settle(closing + home, e, self.opt.log)  # 元の例外（中断の Ctrl-C など）を出す
+            raise  # settle は元の例外を出す（ここには来ない）
+        # 採点（と LLM 判定の入力）がそろったあと、一時ホームを消す前に読む。集めた報告ファイルは採点に渡さない（書き込みの操作は
+        # ほかと同じく tool_calls に入り、過程の採点・漏洩検査の対象で、trials.jsonl と、保存したときのキャッシュにも残る）。
+        # 試行は終わっているので、読む途中の中断（Ctrl-C）も後始末の失敗として集め、費用と記録を確定してから出す
+        reading = run_steps([("collect problems", lambda: self._collect_problems(rec, tp))]) if profile.problem_report else []
+        closing, home = self._release(tp)
+        if reading or closing:
+            problems.mark_io_error(rec.meta.setdefault("problems", problems.summary()), reading + closing)
+        logged = log_each(closing, self.opt.log, "  報告のハンドルを閉じられません（{}）。この試行の報告は io_error として記録し、キャッシュしません")
+        return rec, reading + fatal(closing) + home + logged  # 途中の中断（Ctrl-C）は記録したうえで _one が出し直す
+
+    def _release(self, tp) -> tuple[list[Failure], list[Failure]]:
+        """報告のハンドルを閉じ、一時ホームを消す（どちらの段階も必ず実行する。一時ホームは認証情報の複製を含みうる）。
+        戻り値は (報告のハンドルを閉じる失敗, 一時ホームを消す失敗)。出さない。"""
+        report, tp.report = tp.report, None
+        closing = report.close() if report is not None else []
+        return closing, run_steps([("release_home", lambda: release_home(tp, self.opt.log))])
+
+    @staticmethod
+    def _collect_problems(rec: TrialRecord, tp) -> None:
+        if tp.report is None:  # 起動の前に終わった・報告を無効にした（理由は report_off）
+            rec.meta["problems"] = problems.summary(tp.report_off)
+            return
+        try:
+            rec.meta["problems"] = problems.collect(tp.report)  # 起動前に固定したハンドルだけを使う（tp.root を解決し直さない）
+        except Exception as e:  # 報告の読み取りの失敗で試行を落とさない
+            rec.meta["problems"] = {**problems.summary(), "rejected": f"error: {type(e).__name__}"}
+
+    @staticmethod
+    def _open_report(profile: Profile, adapter, tp, env: dict[str, str], extra: list[str]) -> None:
+        """problem_report の経路を solver の起動前に開く（試行ルートと報告先のフォルダのハンドル・伏せる値・CLI の書き込み許可）。
+        伏せる値は親の環境と、試行に実際に渡す環境（env。profile.env の {home} などを置き換えたあとの値）から集める。
+        失敗・未対応の環境では、その試行の報告だけを無効にして理由を残す（環境変数もプロンプトの案内も渡さず、試行は続ける）。"""
+        try:
+            tp.report = problems.open_channel(tp.root, tp.home, os.environ, env, [x.dst for x in tp.lent])
+            more = adapter.report_args(profile, tp.report.path.parent)
+        except Exception as e:
+            report, tp.report = tp.report, None
+            closing = report.close() if report is not None else []  # 閉じる失敗（EIO など）は理由に足す（元の例外を置き換えない）
+            tp.report_off = "; ".join([f"{type(e).__name__}: {str(e)[:200]}", *(str(f)[:200] for f in closing)])
+            if fatal(closing):  # 閉じる途中の中断（Ctrl-C）は出す
+                raise fatal(closing)[0].error from e
+            return
+        env[problems.ENV] = str(tp.report.path)
+        extra += more
 
     def _execute_in(self, task: Task, profile: Profile, trial: int, key: str, adapter, tdir: Path, tp) -> TrialRecord:
         rec = self._record(task, profile, trial, key, trial_dir=str(tdir), started_at=datetime.now(timezone.utc).isoformat())
@@ -512,9 +608,12 @@ class Runner(JudgePhase):
         tests_before = capture_tests(tp.workdir)  # 改ざんの基準（エージェントを起動する直前の作業ツリー）
         ph = placeholders(tp, profile)
         extra = [fill(a, ph) for a in profile.extra_args]
+        if profile.problem_report:  # 報告先は一時ホームの中（隔離でも書ける）。試行ごとに環境変数で渡す
+            self._open_report(profile, adapter, tp, env, extra)
         argv = adapter.build_cmd(task, profile, tp.workdir, extra)
         chosen, _undeclared = route_variables(profile, dict(os.environ))
         observed, stderr = None, ""
+        notes: dict[str, Any] = {}  # 既定 off の追加機能（show_limits）が試行に示したもの。off なら記録に何も足さない
         try:
             if profile.agent == "codex" and not self.interrupted.is_set():
                 # 読み込みだけを調べる費用 0 のコマンドは、試行の環境を使ってホスト側で実行する
@@ -526,7 +625,14 @@ class Runner(JudgePhase):
                 rec.valid, rec.error = False, {"type": "interrupted", "message": "Ctrl-C で中断"}
                 return rec
             cmd = sandbox_cmd(argv, tp, env, profile, n_exe=len(adapter.exe)) if sandbox_mode(profile) == "bwrap" else argv
-            pr = run_process(cmd, tp.workdir, env, task.prompt, tp.stdout, tp.stderr, task.timeout_s)
+            prompt = task.prompt
+            if profile.show_limits:
+                notes["shown_limits"] = adapter.enforced_limits(task, argv)
+                prompt += limits_note(notes["shown_limits"], datetime.now(timezone.utc))
+                rec.meta.update(notes)  # 渡した時点で記録する（ログ超過などで早く戻っても残る）
+            if tp.report is not None:
+                prompt += problems.prompt_note(tp.report.path)
+            pr = run_process(cmd, tp.workdir, env, prompt, tp.stdout, tp.stderr, task.timeout_s)
             rec.wall_ms = pr.wall_ms
             rec.meta["sandbox"] = sandbox_mode(profile)
             if pr.log_truncated or any(log.is_file() and log.stat().st_size > _SOLVER_LOG_LIMIT for log in (tp.stdout, tp.stderr)):
@@ -565,6 +671,7 @@ class Runner(JudgePhase):
         after = snapshot(tp.workdir)
         rec.files_created = sorted(k for k in after if k not in before)
         rec.files_modified = sorted(k for k in after if k in before and after[k] != before[k])
+        # problem_report の報告の書き込みもほかと同じくここに入る（コマンドの本文は伏せない。trials.jsonl と、保存したときのキャッシュに残る）
         rec.tool_calls = [vars(c) for c in parsed.tool_calls]
         rec.skill_calls, rec.subagent_calls = parsed.skill_calls, parsed.subagent_calls
         rec.hook_calls = parsed.hook_calls if task.uses_hooks else None  # 記録を取ったときだけ（取っていなければ不明）
@@ -574,6 +681,7 @@ class Runner(JudgePhase):
         rec.meta, rec.warnings, rec.skill_detection = parsed.meta, parsed.warnings, parsed.skill_detection
         rec.meta["stdout_sha256"] = hashlib.sha256(tp.stdout.read_bytes()).hexdigest() if tp.stdout.exists() else None
         rec.meta["sandbox"] = sandbox_mode(profile)
+        rec.meta.update(notes)
         leak = leak_check(rec.tool_calls, "\n".join(out_lines), tdir, self._protected(task), self._sandbox_allow(profile, tp),
                           task.canaries, task.leak_patterns, path_env=env.get("PATH") or "")
         if leak["warnings"]:
@@ -658,15 +766,17 @@ class Runner(JudgePhase):
                      if g["status"] in ("fail", "unknown", "judge_disagreement") and blocks_score(g)]
             rec.failure_tags = list(dict.fromkeys(tags))
 
-    def _cleanup(self, rec: TrialRecord) -> None:
+    def _cleanup(self, rec: TrialRecord) -> list[Failure]:
+        """--keep に従って作業フォルダと生ログを消す。消す段階はすべて実行し（1 つ消せなくても残りを消す）、失敗を返す（出さない）。"""
         if not rec.trial_dir:
-            return
+            return []
         root = Path(rec.trial_dir)
+        steps = []
         if self.opt.keep == "none" or (self.opt.keep == "failed" and rec.passed is True):
-            shutil.rmtree(root / "workdir", ignore_errors=True)
+            steps.append(("remove workdir", lambda: shutil.rmtree(root / "workdir", ignore_errors=True)))
         if self.opt.keep == "none":  # 生ログ（トランスクリプト）も残さない
-            for name in ("stdout.jsonl", "stderr.txt"):
-                (root / name).unlink(missing_ok=True)
+            steps += [(f"remove {name}", lambda f=root / name: f.unlink(missing_ok=True)) for name in ("stdout.jsonl", "stderr.txt")]
+        return run_steps(steps)
 
     def _log_progress(self, prefix: str, rec: TrialRecord, *, show_cache: bool = True, cost_label: str | None = None) -> None:
         mark = _progress_mark(rec, show_cache=show_cache)
@@ -679,7 +789,7 @@ class Runner(JudgePhase):
     def _one(self, task: Task, profile: Profile, trial: int, sink) -> TrialRecord:
         key = cache_key(task, profile, self.versions[profile.id], trial, self.opt, routes=self.routes[profile.id])
         if self.opt.use_cache:
-            hit = self._cache_get(key)
+            hit = self._cache_get(key, profile)
             if hit:
                 hit.from_cache, hit.run_id = True, self.run_id
                 sink(hit)
@@ -695,25 +805,34 @@ class Runner(JudgePhase):
                                    error={"type": "budget_stop", "message": "費用の上限（--max-cost-usd / --monthly-budget-usd）に到達したため未実行"})
                 sink(rec)
                 return rec
-            rec = self._execute(task, profile, trial, key)
+            # 後始末の段階の失敗。すべての段階（費用・ログの削除・キャッシュ・記録）を実行してから出す
+            rec, failures = self._execute(task, profile, trial, key)
             # 呼び出しごとに費用を 1 度だけ確定し、予算・台帳・集計（usage）に同じ額を渡す（pricing のない Codex 試行も公開価格で換算）
             rec.cost_usd, rec.cost_source = self._settle_cost(rec, profile, task.max_budget_usd)
-            self._spend(rec.cost_usd, profile.agent, profile.billing)
+            failures += run_steps([("spend", lambda r=rec: self._spend(r.cost_usd, profile.agent, profile.billing))])
             if self.interrupted.is_set():  # Ctrl-C で止めた試行は結果ではない（失敗として数えず、キャッシュもしない）
                 rec.valid, rec.passed, rec.score, rec.failure_tags = False, False, None, []
                 rec.error = {"type": "interrupted", "message": "Ctrl-C で中断"}
+            if fatal(failures):  # 残りの後始末より先に知らせる（その間に空いたほかのワーカーが、次の solver を起動しないように）
+                self.interrupted.set()
+            failures += self._cleanup(rec)
             retryable = not rec.valid and (rec.error or {}).get("type") in ("rate_limit", "overloaded")
-            if retryable and attempt < self.opt.retry_infra:
-                attempt += 1
-                with self.lock:
-                    add_usage(self.retry_usage, rec.tokens, rec.cost_usd)
-                self.opt.log(f"  再試行 {attempt}/{self.opt.retry_infra}: {task.id}/{profile.id}#{trial} ({rec.error})")
-                self.interrupted.wait(self.opt.retry_wait_s * attempt)  # Ctrl-C ですぐ抜ける
-                continue
-            break
-        self._cleanup(rec)
-        self._cache_put(rec)
-        sink(rec)
+            # 後始末に失敗・中断があれば再試行しない（この試行を記録して出す）。再試行に進むのは、出すべき失敗が残っていないときだけなので、
+            # 次の周で中断・予算到達のために早く抜けても、失敗は失われない
+            if failures or not retryable or attempt >= self.opt.retry_infra:
+                break
+            attempt += 1
+            failures += run_steps([("log", lambda n=attempt, r=rec: self.opt.log(
+                f"  再試行 {n}/{self.opt.retry_infra}: {task.id}/{profile.id}#{trial} ({r.error})"))])
+            if failures:
+                break
+            with self.lock:
+                add_usage(self.retry_usage, rec.tokens, rec.cost_usd)
+            self.interrupted.wait(self.opt.retry_wait_s * attempt)  # Ctrl-C ですぐ抜ける
+        # 後始末と記録は 1 つの経路で: どれかが失敗しても（ログを消せない・キャッシュや trials.jsonl に書けない など）残りを実行し、
+        # 失敗はすべてを実行したあとにログに残して出す（費用・試行の記録は確定済み）
+        failures += run_steps([("cache", lambda: self._cache_put(rec, profile)), ("record", lambda: sink(rec))])
+        settle(failures, None, self.opt.log)
         return rec
 
     def preflight(self) -> None:
@@ -802,21 +921,44 @@ class Runner(JudgePhase):
         jobs = schedule(self.pairs, self.opt.trials, self.opt.seed)
         if self.judge_warning:
             self.opt.log(f"注意: {self.judge_warning}")
+
+        def work(t: Task, p: Profile, i: int) -> TrialRecord:
+            try:
+                return self._one(t, p, i, sink)
+            except BaseException as e:
+                if isinstance(e, Exception):
+                    raise
+                # ワーカーの中の中断は、メインスレッドが結果を順に待つ間（先の試行が終わるまで）伝わらないので、ここで全体を止める
+                settle(run_steps([("interrupt", self.interrupted.set), ("kill", kill_running)]), e, self.opt.log)
+                raise  # settle は元の例外を出す（ここには来ない）
+
         ex = ThreadPoolExecutor(max_workers=max(1, self.opt.jobs))
+        # 中断: 未開始の試行は取り消し、実行中のエージェントは止める（トークンを使い続けない）。
+        # 実行中だった試行は後始末（一時ホームの削除）まで待つ
+        stop = [("log", lambda: self.opt.log("中断します: 未開始の試行を取り消し、実行中のエージェントを停止しています…")),
+                ("interrupt", self.interrupted.set), ("cancel", lambda: ex.shutdown(wait=False, cancel_futures=True)),
+                ("kill", kill_running)]
+        original: BaseException | None = None
+        failures: list[Failure] = []
+        futures: list[Future] = []
         try:
-            for f in [ex.submit(self._one, t, p, i, sink) for t, p, i in jobs]:
+            for t, p, i in jobs:
+                futures.append(ex.submit(work, t, p, i))
+            for f in futures:
                 f.result()
-        except KeyboardInterrupt:
-            # 中断: 未開始の試行は取り消し、実行中のエージェントは止める（トークンを使い続けない）。
-            # 実行中だった試行は後始末（一時ホームの削除）まで待つ
-            self.opt.log("中断します: 未開始の試行を取り消し、実行中のエージェントを停止しています…")
-            self.interrupted.set()
-            ex.shutdown(wait=False, cancel_futures=True)
-            kill_running()
-            raise
-        finally:
-            ex.shutdown(wait=True)
-            jsonl.close()
+        except BaseException as e:
+            original = e
+            if isinstance(e, KeyboardInterrupt):
+                failures += run_steps(stop)
+        # ログ・close が失敗しても残りの段階を実行し、元の例外（なければ最初の中断・失敗）を出す
+        failures += run_steps([("shutdown", lambda: ex.shutdown(wait=True))])
+        # 待つ間に Ctrl-C を受けたら、止めてから待ち直す（trials.jsonl は、実行中の試行がすべて記録を終えてから閉じる）。Thread.join は
+        # 中断されると実行中のスレッドも終了済みとして扱う（Python 3.12 以前）ので、shutdown のやり直しではなく Future で確かめる。
+        # 未開始の Future は個別に取り消し、実行中のものだけを待つ（shutdown がキューから取り出して取り消す前に中断されると、
+        # その Future は誰も実行せず、待っても終わらない）
+        while not all(f.done() for f in futures):
+            failures += run_steps([*stop, ("wait", lambda: [f.exception() for f in futures if not f.cancel()])])
+        settle(failures + run_steps([("close trials.jsonl", jsonl.close)]), original, self.opt.log)
         try:
             self._judge_phase(records)
         except KeyboardInterrupt:
@@ -825,9 +967,8 @@ class Runner(JudgePhase):
             raise
         finally:
             shutil.rmtree(self.run_dir / "judge", ignore_errors=True)
-        for r in records:
-            if r.judge_votes and not r.from_cache:  # 判定で合格が決まった試行の作業フォルダ（キャッシュの試行は別の実行のもの）
-                self._cleanup(r)
+        # 判定で合格が決まった試行の作業フォルダ（キャッシュの試行は別の実行のもの）。消せなかったものは、記録を書き終えてから出す
+        failures = [f for r in records if r.judge_votes and not r.from_cache for f in self._cleanup(r)]
         records.sort(key=lambda r: (r.profile_id, r.task_id, r.trial))
         # 判定のあとの最終の記録で書き直す（実行中は判定待ちのまま追記している）
         (self.run_dir / "trials.jsonl").write_text("".join(json.dumps(r.to_dict(), ensure_ascii=False) + "\n" for r in records),
@@ -871,6 +1012,7 @@ class Runner(JudgePhase):
         summary["usage"] = usage_summary(records, self.judge_usage, {p.id: p.model for _, p in self.pairs},
                                          self.judge.tier if self.judge else None, self.retry_usage)
         (self.run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        settle(failures, None, self.opt.log)
         return self.run_dir, records, summary
 
 
