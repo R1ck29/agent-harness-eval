@@ -2,16 +2,11 @@
 import への名前の追加・モジュール直下途中への新しい test 関数）は、行単位の検査（changed / inserted before the end）に引っかかっても
 AST で再判定して改ざんにしない。既存の定義の本体・順序・内容が変わるもの、既存のテストを弱められる追加は改ざんのまま。"""
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval.cheatproof import capture_tests, rebound_tests, tamper_check  # noqa: E402
+from harness_eval.cheatproof import capture_tests, rebound_tests, tamper_check
 
 CLASS_BASE = (
     "import unittest\n\n\n"

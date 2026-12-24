@@ -1,11 +1,7 @@
 """research-skill の r6 レビューで再現した採点境界。入力コマンドは文字列として検査する。"""
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_research_skill_review_r2 as r2
 

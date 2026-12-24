@@ -22,8 +22,6 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import test_research_skill_suite as base
 
 BLIND, SUMMARY, lib = base.BLIND, base.SUMMARY, base.lib

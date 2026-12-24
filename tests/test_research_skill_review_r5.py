@@ -2,11 +2,7 @@
 誤合格側（罠の採用は引き続き落とす）の両方を確かめる。モデルは呼ばない。"""
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_research_skill_review_r2 as r2
 import test_research_skill_suite as base  # （TestCase を名前空間に入れないようモジュールごと読む）

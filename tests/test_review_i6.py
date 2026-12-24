@@ -5,16 +5,11 @@ rebound_report == ([], None) で素通りする想定。実装後は test_body_m
 で検出する。正当パターンは実装前後とも誤検出しない。
 """
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval.cheatproof import _baseline_skips, capture_tests, rebound_report, tamper_check  # noqa: E402
+from harness_eval.cheatproof import _baseline_skips, capture_tests, rebound_report, tamper_check
 
 PATCHED_BASE = (
     "import unittest.mock\n\n\n"
@@ -1066,7 +1061,6 @@ class ReviewAstraPR11R5(I6Base):
             with self.subTest(rel=rel):
                 self._start_exec_helper(rel, "self.fail('skipped')", 0o644)
                 self.assertEqual(self.dynamic_report(), ([], None), rel)
-
 
 
 BIG_FIXTURE = (

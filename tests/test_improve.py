@@ -8,16 +8,15 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval.candidate import (apply_deltas, changed_skills, materialize, prechecks, target_problem,  # noqa: E402
+from harness_eval.candidate import (apply_deltas, changed_skills, materialize, prechecks, target_problem,
                                     write_skill_variants)
-from harness_eval.mockapi import (_rule_path, deny_rules, mock_env, probe_verdict, read_isolation_check,  # noqa: E402
+from harness_eval.mockapi import (_rule_path, deny_rules, mock_env, probe_verdict, read_isolation_check,
                                   special_chars, unusable_path)
-from harness_eval.improve import check_predictions, deny_targets  # noqa: E402
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.spec import SpecError, load_profile, load_profiles, load_task  # noqa: E402
+from harness_eval.improve import check_predictions, deny_targets
+from harness_eval.record import TrialRecord
+from harness_eval.spec import SpecError, load_profile, load_profiles, load_task
+
+ROOT = Path(__file__).resolve().parents[1]
 
 FAKE = ROOT / "tests" / "fake_agents"
 FAKE_CLAUDE = [sys.executable, str(FAKE / "fake_claude.py")]

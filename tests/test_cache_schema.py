@@ -19,14 +19,12 @@ from pathlib import Path
 
 import yaml
 
+from harness_eval import __version__, problems, runner
+from harness_eval.adapters import get_adapter
+from harness_eval.record import TrialRecord
+from harness_eval.spec import OPT_IN_KEYS, Profile, load_profile, load_task, load_tasks
+
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval import __version__, problems, runner  # noqa: E402
-from harness_eval.adapters import get_adapter  # noqa: E402
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.spec import OPT_IN_KEYS, Profile, load_profile, load_task, load_tasks  # noqa: E402
-
 EX = ROOT / "examples"
 FAKE = ROOT / "tests" / "fake_agents"
 GOLDEN = {"claude-baseline": "f13dc562215a72b8", "codex-baseline": "1ac4e0b532aa70a2"}  # main で計算した既定 off のハッシュ

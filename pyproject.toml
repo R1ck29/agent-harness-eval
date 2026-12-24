@@ -35,6 +35,8 @@ dev = [
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"
 testpaths = ["tests"]
+# tests import harness_eval and the helpers in tests/ (fake_env, fake_agents) without sys.path edits
+pythonpath = [".", "tests"]
 
 [tool.coverage.run]
 source = ["harness_eval"]

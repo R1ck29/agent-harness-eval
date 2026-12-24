@@ -12,14 +12,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
+from harness_eval.cli import main
+from harness_eval.spec import SpecError, load_profile
+from fake_env import SUFFIX
+from test_cheatproof import jwt
 
-from harness_eval.cli import main  # noqa: E402
-from harness_eval.spec import SpecError, load_profile  # noqa: E402
-from fake_env import SUFFIX  # noqa: E402
-from test_cheatproof import jwt  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 FAKE = ROOT / "tests" / "fake_agents"
 PY = sys.executable

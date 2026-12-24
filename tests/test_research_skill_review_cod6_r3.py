@@ -18,13 +18,10 @@ import dataclasses
 import json
 import os
 import shutil
-import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_research_skill_review_cod6 as r2  # 補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 

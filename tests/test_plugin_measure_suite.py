@@ -31,16 +31,15 @@ from typing import Any
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from harness_eval.adapters import ClaudeAdapter
+from harness_eval.cli import main as cli_main
+from harness_eval.harvest import selftest
+from harness_eval.metrics import summarize
+from harness_eval.record import TrialRecord
+from harness_eval.soundness import Rules
+from harness_eval.spec import PROCESS_GRADERS, lint, load_profiles, load_tasks
 
-from harness_eval.adapters import ClaudeAdapter  # noqa: E402
-from harness_eval.cli import main as cli_main  # noqa: E402
-from harness_eval.harvest import selftest  # noqa: E402
-from harness_eval.metrics import summarize  # noqa: E402
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.soundness import Rules  # noqa: E402
-from harness_eval.spec import PROCESS_GRADERS, lint, load_profiles, load_tasks  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 SUITE = ROOT / "suites" / "plugin-measure"
 CHECKS = SUITE / "checks"

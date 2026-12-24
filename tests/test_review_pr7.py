@@ -1,21 +1,19 @@
 """PR #7 のレビュー指摘（判定モデルの実 ID・系統の推定・判定待ちの合否・--no-llm の確定・価格表の前置き付き ID・予算超過の費用）。"""
 import json
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from harness_eval.adapters import ClaudeAdapter, CodexAdapter
+from harness_eval.costs import resolve
+from harness_eval.judging import infer_family
+from harness_eval.metrics import summarize
+from harness_eval.record import TrialRecord
+from harness_eval.runner import RunOptions, Runner
+from harness_eval.spec import load_profile, load_profiles, load_tasks
 
-from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
-from harness_eval.costs import resolve  # noqa: E402
-from harness_eval.judging import infer_family  # noqa: E402
-from harness_eval.metrics import summarize  # noqa: E402
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.runner import RunOptions, Runner  # noqa: E402
-from harness_eval.spec import load_profile, load_profiles, load_tasks  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def rec(**kw) -> TrialRecord:

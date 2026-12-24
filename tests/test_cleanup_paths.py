@@ -23,12 +23,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from harness_eval import cleanup, isolation, problems, runner
+from harness_eval.spec import load_profile, load_tasks
+
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval import cleanup, isolation, problems, runner  # noqa: E402
-from harness_eval.spec import load_profile, load_tasks  # noqa: E402
-
 EX = ROOT / "examples"
 FAKE = ROOT / "tests" / "fake_agents"
 POSIX_FD = problems._DIR_FD and os.name != "nt" and os.path.isdir("/proc/self/fd")

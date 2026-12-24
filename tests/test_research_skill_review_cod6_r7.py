@@ -7,12 +7,9 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
 from pathlib import Path
 from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_research_skill_review_cod6_r6 as r6  # 補助（一時フォルダ・承認済みの台帳・較正の実行）を共有する
 

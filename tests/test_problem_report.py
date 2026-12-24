@@ -24,20 +24,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from harness_eval import credentials, problems, report, runner
+from harness_eval.adapters import ClaudeAdapter, CodexAdapter
+from harness_eval.cheatproof import leak_check
+from harness_eval.cli import main
+from harness_eval.isolation import bwrap_problem
+from harness_eval.record import TrialRecord
+from harness_eval.spec import OPT_IN_KEYS, PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks
+from fake_env import FAKE_VARS, SUFFIX
+from fake_agents.fake_report import FLAG_SECRET, SECRET, SHORT_SECRET
+
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
-
-from harness_eval import credentials, problems, report, runner  # noqa: E402
-from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
-from harness_eval.cheatproof import leak_check  # noqa: E402
-from harness_eval.cli import main  # noqa: E402
-from harness_eval.isolation import bwrap_problem  # noqa: E402
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.spec import OPT_IN_KEYS, PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks  # noqa: E402
-from fake_env import FAKE_VARS, SUFFIX  # noqa: E402
-from fake_agents.fake_report import FLAG_SECRET, SECRET, SHORT_SECRET  # noqa: E402
-
 FAKE = ROOT / "tests" / "fake_agents"
 PY = sys.executable
 EX = ROOT / "examples"

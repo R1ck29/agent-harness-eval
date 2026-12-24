@@ -21,11 +21,8 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import test_research_skill_suite as base
 
-sys.path.insert(0, str(base.CHECKS))
 import blind_pair_judge as BLIND
 import calibration as CAL
 import claim_judge as CJ

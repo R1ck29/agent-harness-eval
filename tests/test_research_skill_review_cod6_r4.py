@@ -14,14 +14,11 @@ import json
 import os
 import re
 import shutil
-import sys
 import unittest
 import uuid
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_research_skill_review_cod6_r3 as r3  # 補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 
