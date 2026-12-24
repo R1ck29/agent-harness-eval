@@ -12,7 +12,7 @@
 |---|---|---|
 | 入力 | `spec.py` | YAML の未知のキーはエラーにする（書き間違いを「設定したつもり」にしない） |
 | 実行 | `runner.py`・`isolation.py`・`credentials.py`・`cleanup.py` | 試行の順序・予算・記録は `runner.py`、プロセスと隔離は `isolation.py` に置く |
-| CLI の差 | `adapters.py` | Claude Code と Codex の出力を、`record.py` の同じ形に変換する。取れない値は `None` のままにする |
+| CLI の差 | `adapters.py` | Claude Code と Codex の出力を、`record.py` の同じ形に変換する。取れない値は `None` のままにする。例外: Codex の `turn.completed` に `usage` がないと、トークン数は 0 になる |
 | 採点 | `graders.py`・`cheatproof.py`・`judge_phase.py`・`judging.py` | モデルを呼ばない検査を先に、LLM 判定は最後に行う |
 | 集計・結論 | `metrics.py`・`soundness.py`・`costs.py`・`report.py` | 記録だけから計算し、モデルを呼ばない |
 | 改善・タスク作り | `improve.py`・`candidate.py`・`mockapi.py`・`harvest.py` | 評価の本体とは別の経路にする |
@@ -37,8 +37,9 @@
 ## 採点と判定
 
 - 試行の合格は、異常終了がなく、合否に使う判定がすべて通ること（スコア 1.0）です。`weight: 0` と `report_only` は合否に使いません。
-- スキル・サブエージェント・hook の使用を求める判定は、配布物がなければ通りません。基準との差では、両側とも外します。
-- LLM 判定に渡すのは、評価観点と、最終応答かファイル 1 つだけです。会話の記録は渡さず、条件が分かる語は伏せます（`judging.blind`）。
+- スキル・サブエージェント・hook の使用を求める判定は、基準との差では、両側とも外します。
+- LLM 判定に渡すのは、評価観点と、最終応答かファイル 1 つだけです。会話の記録は渡しません。
+  条件が分かる語を伏せる（`judging.blind`）のは、対象の名前（`focus`）と中身（`content`）だけです。評価観点（`criteria`）はそのまま渡るので、プロファイル名などを書かないでください。
 - LLM 判定が `UNKNOWN` のとき、または 2 系統で割れたときは、合格にしません。
 - 比較の単位は試行ではなくタスクです。区間は、タスクを復元抽出するブートストラップで出します。
 - 結論の既定値は `soundness.Rules` にまとめてあります。タスク 5 件以上、1 タスク・1 条件あたり有効な試行 2 回以上、
