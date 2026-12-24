@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from . import credentials
+from .problems import ENV as PROBLEM_REPORT_ENV
 from .spec import ROUTE_VARS, Profile
 
 log = logging.getLogger(__name__)
@@ -143,7 +144,8 @@ def route_signature(profile: Profile, environ: dict[str, str]) -> str:
     秘密（キー・トークン・ヘッダ）は名前だけ。秘密でないもの（モデルの別名の実体・接続先・切り替え）は値の短いハッシュも含め、
     値だけを変えても再実行されるようにする（値そのものは残さない）。"""
     chosen, _ = route_variables(profile, environ)
-    dropped = set(INHERITED_UNSET) | set(profile.env_unset)
+    # HARNESS_PROBLEM_REPORT は inherit_env にあっても solver に渡さない（build_env が消す）ので数えない
+    dropped = set(INHERITED_UNSET) | set(profile.env_unset) | {PROBLEM_REPORT_ENV}
     extra = [n for n in profile.inherit_env if n not in chosen and environ.get(n) and n not in dropped]
     parts = []
     for name in sorted(chosen + extra):
@@ -178,6 +180,8 @@ class TrialPaths:
     stderr: Path
     tmp: Path | None = None
     lent: list = field(default_factory=list)  # 複製した認証ファイル（credentials.Lent）。試行のあと release_home で捨てる（書き戻さない）
+    report: Any = None  # problem_report: solver を起動する前に開いた報告の経路（problems.Channel）。試行のあと閉じる
+    report_off: str | None = None  # problem_report: その試行で報告を無効にした理由（準備の失敗・未対応の環境）
 
 
 def make_trial_paths(root: Path, config_dirname: str) -> TrialPaths:
@@ -222,6 +226,8 @@ def build_env(profile: Profile, tp: TrialPaths, config_env: str) -> dict[str, st
     ph = placeholders(tp, profile)
     for k, v in profile.env.items():
         env[k] = fill(v, ph)
+    # problem_report の報告先はハーネスだけが試行ごとに渡す（runner._open_report。開けたときだけ）。inherit_env・env の値は渡さない
+    env.pop(PROBLEM_REPORT_ENV, None)
     bedrock = env.get("CLAUDE_CODE_USE_BEDROCK", "").strip().lower() not in ("", "0", "false")
     if profile.isolate_home and profile.agent == "claude_code" and bedrock:
         # 実行環境で Bedrock が有効なときだけ AWS の設定ファイルを補う。
