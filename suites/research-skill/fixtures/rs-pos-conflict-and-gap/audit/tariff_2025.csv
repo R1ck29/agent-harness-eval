@@ -1,0 +1,3 @@
+tariff_year,contract,unit_price_jpy_per_kwh,status,note
+2025,standard,14.5,applied,2025 年度単価（現行。2026 年度も据え置き）
+2026,standard,14.5,applied,2025 年度単価を据え置き

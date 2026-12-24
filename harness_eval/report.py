@@ -173,6 +173,42 @@ def _tools_line(tool_calls: list[dict[str, Any]]) -> str:
     return tools
 
 
+def _problems_section(records: list[TrialRecord]) -> list[str]:
+    """problem_report を on にした試行の、問題の報告（採点には使わない）。on の試行がなければ何も出さない。"""
+    on = [r for r in records if isinstance((r.meta or {}).get("problems"), dict)]
+    if not on:
+        return []
+    out = ["<h2>問題の報告（試行の中からの申告。報告ファイルは直接は採点・合否・結論に使わない）</h2><table><tr><th>プロファイル</th>"
+           "<th class='n'>報告のあった試行</th><th class='n'>件数</th><th>読まなかった報告</th></tr>"]
+    for pid in sorted({r.profile_id for r in on}):
+        ps = [r.meta["problems"] for r in on if r.profile_id == pid]
+        rejected = [p["rejected"] for p in ps if p.get("rejected")] + [f"無効: {p['disabled']}" for p in ps if p.get("disabled")]
+        out.append(f"<tr><td>{_e(pid)}</td><td class='n'>{sum(1 for p in ps if p.get('count'))}/{len(ps)}</td>"
+                   f"<td class='n'>{sum(p.get('count') or 0 for p in ps)}</td><td>{_e(', '.join(rejected)) or '—'}</td></tr>")
+    out.append("</table><div class='mut'>報告ファイルの本文は秘密を伏せて各試行の problems.jsonl に残す（この表と meta.problems は"
+               "試行の数・件数・種類・理由だけ。"
+               "種類ごとの件数は各試行の詳細、捨てた件数・読めない行の数は trials.jsonl の meta.problems）。"
+               "読まなかった報告 = リンク（symlink）・ハードリンク（hardlink）・通常ファイル以外（not_regular）・大きすぎる（too_large）・"
+               "権限がない（unreadable）もの（これらは試行の結果としてキャッシュに保存する）と、報告と関係のないハーネス側の一時的な I/O の"
+               "失敗（io_error。ファイル記述子・メモリの不足や EIO、試行のあとに報告のハンドルを閉じる失敗など）・読み取りの例外（error: …）。I/O の失敗・例外の試行は"
+               "キャッシュに保存しない（読み直せば読めうる）。無効 = 報告先を用意できない・認証ファイルを読めない"
+               "などで、その試行では報告を案内しなかった。報告の書き込みはほかと同じツール呼び出しとして記録し、過程の採点・漏洩検査にも入る"
+               "（比べる腕は problem_report を同じ設定にする）。書き込みのコマンドの本文は伏せずに、stdout.jsonl（--keep none では消す）・"
+               "trials.jsonl の tool_calls・キャッシュの tool_calls（保存した試行だけ。--no-cache・holdout・無効にした試行・"
+               "報告の経路で I/O が失敗した試行（読めなかった・ハンドルを閉じられなかった）は保存しない）"
+               "に残る（本文に秘密が書かれていればそれも残る）。</div>")
+    return out
+
+
+def _problems_line(r: TrialRecord) -> str:
+    p = (r.meta or {}).get("problems")
+    if not isinstance(p, dict):
+        return ""
+    items = ", ".join(f"{k} {n}" for k, n in sorted((p.get("kinds") or {}).items()))
+    note = (f"（読まなかった: {p['rejected']}）" if p.get("rejected") else "") + (f"（無効: {p['disabled']}）" if p.get("disabled") else "")
+    return f"\nproblems: {p.get('count', 0)} 件" + note + (f" {items}" if items else "")
+
+
 def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | None = None) -> str:
     meta = summary.get("meta", {})
     k = summary["k"]
@@ -259,6 +295,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
         tags = ", ".join(f"{_e(k2)} ({v})" for k2, v in s["failure_tags"].items()) or "<span class='mut'>なし</span>"
         out.append(f"<tr><td>{_e(pid)}</td><td>{tags}</td></tr>")
     out.append("</table>")
+    out += _problems_section(records)
 
     out.append("<h2>実行環境の記録</h2><table><tr><th>プロファイル</th><th>CLI</th><th>モデル</th><th>プロファイルハッシュ</th><th>読み込まれた構成要素</th></tr>")
     for pid, s in P.items():
@@ -288,7 +325,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
             f"\nsubagents: {_e(', '.join(r.subagent_calls)) or '—'}"
             f"\nhooks: {_e(hooks) or '—'}\nfiles created: {_e(', '.join(r.files_created)) or '—'}"
             f"\nerror: {_e(json.dumps(r.error, ensure_ascii=False)) if r.error else '—'}\nwarnings: {_e('; '.join(r.warnings)) or '—'}"
-            f"\ntrial_dir: {_e(r.trial_dir)}</pre>"
+            f"{_e(_problems_line(r))}\ntrial_dir: {_e(r.trial_dir)}</pre>"
             f"<details><summary>最終応答</summary><pre>{_e((r.final_message or '')[:4000])}</pre></details></details>")
     out.append("</body></html>")
     return "".join(out)

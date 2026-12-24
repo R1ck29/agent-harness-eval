@@ -249,8 +249,9 @@ class EffectiveRunnerTest(unittest.TestCase):
     def test_codex_observation_and_solver_bwrap_both_run(self) -> None:
         runner, task, profile = self._runner("codex", sandbox="bwrap")
         with mock.patch("harness_eval.runner.effective.observe_codex", wraps=effective.observe_codex) as observe:
-            rec = runner._execute(task, profile, 1, "key")
+            rec, failures = runner._execute(task, profile, 1, "key")
 
+        self.assertEqual(failures, [])
         self.assertTrue(rec.passed, rec.error)
         self.assertEqual(rec.meta["sandbox"], "bwrap")
         self.assertEqual(observe.call_args.args[0], profile.executable)
@@ -260,8 +261,9 @@ class EffectiveRunnerTest(unittest.TestCase):
     def test_log_overflow_keeps_effective_record_and_trust_opt_out(self) -> None:
         runner, task, profile = self._runner("claude_code", sandbox="off", trust_workdir=False)
         with mock.patch("harness_eval.runner._SOLVER_LOG_LIMIT", 1):
-            rec = runner._execute(task, profile, 1, "key")
+            rec, failures = runner._execute(task, profile, 1, "key")
 
+        self.assertEqual(failures, [])
         self.assertEqual(rec.error["type"], "log_overflow")
         self.assertEqual(rec.effective["trust"], {"enabled": False, "paths": []})
         self.assertEqual(json.loads((Path(rec.trial_dir) / "effective_config.json").read_text(encoding="utf-8")), rec.effective)

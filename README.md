@@ -267,7 +267,7 @@ dry-run は `（--dry-run: 書き換え・書き出しはしていません。�
 
 ```bash
 uv sync --frozen --group dev
-uv run --frozen pytest --cov                         # カバレッジが pyproject.toml の fail_under 未満なら失敗。件数は書かない（pytest が表示する）
+uv run --frozen pytest --cov                         # カバレッジが pyproject.toml の fail_under 未満なら失敗。件数は書かない（pytest が表示する）。Ctrl-C のテストは、bgjob など SIGINT を無視して起動した環境でも、子プロセスの SIGINT を既定に戻すので通る
 uv run --frozen ruff check .
 uv run --frozen harness-eval validate --tasks examples/tasks --profiles examples/profiles --selftest
 uv run --frozen python -m unittest discover -s tests        # 偽 CLI を使い、トークンは使わない

@@ -1,0 +1,1 @@
+v4.2.0 のリリース予定日は 2026-11-18、担当者は K. Morita です（release_calendar.md・owners.csv）。
