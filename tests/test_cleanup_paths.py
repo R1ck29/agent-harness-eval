@@ -24,7 +24,6 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
 
 from harness_eval import cleanup, isolation, problems, runner  # noqa: E402
 from harness_eval.spec import load_profile, load_tasks  # noqa: E402

@@ -6,12 +6,8 @@
 """
 from __future__ import annotations
 
-import sys
 import unittest
 from decimal import Decimal
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_research_skill_suite as base  # noqa: E402
 

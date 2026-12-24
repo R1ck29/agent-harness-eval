@@ -24,13 +24,22 @@ from unittest import mock
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
 SUITE = ROOT / "suites" / "research-skill"
 CHECKS = SUITE / "checks"
-sys.path.insert(0, str(CHECKS))
 
 from harness_eval.harvest import selftest  # noqa: E402
 from harness_eval.spec import lint, load_profiles, load_tasks  # noqa: E402
+
+
+def load_check(name: str):
+    spec = importlib.util.spec_from_file_location(name, CHECKS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# チェックスクリプトは直接実行のために自分のディレクトリを import 先に加える。先に 1 本読み込み、下の兄弟 import を解決する
+load_check("judge_registry")
 
 import judge_registry  # noqa: E402
 import research_check_lib as lib  # noqa: E402
@@ -82,13 +91,6 @@ def clean_tmpdir(prefix: str) -> Path | None:
         except OSError:
             continue
     return None
-
-
-def load_check(name: str):
-    spec = importlib.util.spec_from_file_location(name, CHECKS / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 PRIMARY = load_check("check_primary_vs_stale")

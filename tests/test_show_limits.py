@@ -15,8 +15,6 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
 
 from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
 from harness_eval.cli import main  # noqa: E402

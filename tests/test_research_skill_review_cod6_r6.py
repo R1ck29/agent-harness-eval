@@ -23,8 +23,6 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import test_research_skill_review_cod6_r5 as r5  # noqa: E402  補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 
 base, BLIND, BUDGET, CAL, CJ, SUMMARY, V2 = r5.base, r5.BLIND, r5.BUDGET, r5.CAL, r5.CJ, r5.SUMMARY, r5.V2

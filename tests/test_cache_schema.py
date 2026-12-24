@@ -20,7 +20,6 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
 
 from harness_eval import __version__, problems, runner  # noqa: E402
 from harness_eval.adapters import get_adapter  # noqa: E402

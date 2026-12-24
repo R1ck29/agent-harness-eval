@@ -16,8 +16,6 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import test_research_skill_review_cod6_r4 as r4  # noqa: E402  補助（一時フォルダ・承認済みの台帳・登録簿）を共有する
 
 base, BLIND, BUDGET, CAL, CJ, REG, SUMMARY, V2 = r4.base, r4.BLIND, r4.BUDGET, r4.CAL, r4.CJ, r4.REG, r4.SUMMARY, r4.V2

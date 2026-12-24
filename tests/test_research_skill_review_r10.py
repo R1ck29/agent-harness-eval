@@ -10,11 +10,7 @@ README の「限界」）。罠の本質（2027 年度の値として 14.5 を�
 """
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_research_skill_review_r2 as r2  # noqa: E402
 
