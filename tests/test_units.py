@@ -1,4 +1,5 @@
 """単体テスト: 定義の検証・パーサ・指標・グレーダー・隔離。python -m unittest discover -s tests"""
+import dataclasses
 import errno
 import json
 import os
@@ -15,7 +16,7 @@ from harness_eval.adapters import ClaudeAdapter, CodexAdapter
 from harness_eval.graders import JudgeConfig, grade_all, is_clarification_question
 from harness_eval.isolation import (build_env, make_trial_paths, run_install, run_process)
 from harness_eval.metrics import decide, deltas, gate, paired_bootstrap, pass_hat_k, summarize
-from harness_eval.runner import RunOptions, Runner, append_spend, month_spent, schedule, select_pairs
+from harness_eval.runner import RunOptions, Runner, append_spend, cache_entry, cache_key, month_spent, schedule, select_pairs
 from harness_eval.adapters import older_than_verified
 from harness_eval.isolation import (INHERITED_UNSET, ancestor_instructions, missing_gateway_models,
                                     missing_inherited, dropped_vars, route_signature, route_variables)
@@ -696,6 +697,22 @@ class DoctorTests(unittest.TestCase):
         x = load_profile(write(tmp / "x.yaml", "id: x\nagent: codex\ninherit_env: [SSL_CERT_FILE, MY_CA_DIR]\n"))
         self.assertEqual(x.inherit_env, ["SSL_CERT_FILE", "MY_CA_DIR"])
 
+    def test_route_signature_ignores_the_problem_report_variable(self):
+        """HARNESS_PROBLEM_REPORT は inherit_env にあっても solver に渡さない（build_env が消す）ので、親の値を変えても再実行しない。
+        一緒に宣言した、実際に渡る変数のキーは従来どおり（宣言していない場合と同じ）。"""
+        tmp = Path(tempfile.mkdtemp())
+        for agent in ("claude_code", "codex"):
+            r = load_profile(write(tmp / f"r-{agent}.yaml", f"id: r\nagent: {agent}\n"
+                                   "inherit_env: [HARNESS_PROBLEM_REPORT, SSL_CERT_FILE]\nproblem_report: true\n"))
+            plain = load_profile(write(tmp / f"p-{agent}.yaml", f"id: r\nagent: {agent}\ninherit_env: [SSL_CERT_FILE]\n"))
+            env = {"HARNESS_PROBLEM_REPORT": "/a/report.jsonl", "SSL_CERT_FILE": "/c.pem"}
+            sig = route_signature(r, env)
+            self.assertEqual(sig, route_signature(r, {**env, "HARNESS_PROBLEM_REPORT": "/b/report.jsonl"}))
+            self.assertEqual(sig, route_signature(r, {"SSL_CERT_FILE": "/c.pem"}))
+            self.assertEqual(sig, route_signature(plain, env))
+            self.assertNotIn("HARNESS_PROBLEM_REPORT", sig)
+            self.assertIn("SSL_CERT_FILE#", sig)
+
     def test_missing_inherited(self):
         """inherit_env で宣言したのに親の環境にない（空も含む）変数。実行するとログインできないので先に知らせる。"""
         tmp = Path(tempfile.mkdtemp())
@@ -772,6 +789,49 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(missing_gateway_models(unset, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
         codex = load_profile(write(tmp / "e.yaml", "id: e\nagent: codex\n"))
         self.assertEqual(missing_gateway_models(codex, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
+
+
+class NoCacheEstimateTests(unittest.TestCase):
+    """--no-cache・holdout: 試行の結果はキャッシュから再利用せず新しく保存もしないが、費用の見積もりは既存のキャッシュの費用を
+    履歴として読む（文書もそう書く）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.task = load_task(ROOT / "examples" / "tasks" / "arithmetic-no-skill.yaml")
+        self.prof = load_profile(ROOT / "examples" / "profiles" / "claude-baseline.yaml")
+
+    def runner(self, task, **kw) -> Runner:
+        return Runner([task], [self.prof], RunOptions(llm=False, trials=1, cache_dir=self.tmp / "cache", log=lambda s: None, **kw),
+                      self.tmp / "out")
+
+    def test_estimate_reads_cost_history_without_reusing_or_storing_trials(self):
+        r = self.runner(self.task)
+        key = cache_key(self.task, self.prof, r.versions[self.prof.id], 0, r.opt, routes=r.routes[self.prof.id])
+        stored = TrialRecord(run_id="old", task_id=self.task.id, profile_id=self.prof.id, agent="claude_code", trial=0,
+                             cache_key=key, task_hash="th", profile_hash="ph", cli_version="v", cost_usd=1.25)
+        (self.tmp / "cache").mkdir()
+        (self.tmp / "cache" / f"{key}.json").write_text(json.dumps({**stored.to_dict(), "cache_entry": cache_entry(self.prof)}),
+                                                        encoding="utf-8")
+        self.assertEqual(r.plan()["cache_hits"], 1)  # 対照: キャッシュを使う実行は再利用する
+        holdout = dataclasses.replace(self.task, split="holdout")
+        for name, rn in (("--no-cache", self.runner(self.task, use_cache=False)), ("holdout", self.runner(holdout))):
+            with self.subTest(name):
+                self.assertFalse(rn.opt.use_cache)
+                plan = rn.plan()
+                self.assertEqual((plan["cache_hits"], plan["agent_calls"], plan["unknown_cost_calls"]), (0, 1, 0))
+                self.assertAlmostEqual(plan["estimated_cost_usd"], 1.25)  # 既存のキャッシュの費用を見積もりに使う
+                rn._cache_put(dataclasses.replace(stored, run_id="new", cache_key="new-key"), self.prof)
+                self.assertEqual(sorted(f.name for f in (self.tmp / "cache").glob("*.json")), [f"{key}.json"])  # 保存しない
+
+    def test_docs_say_the_estimate_still_reads_the_cache(self):
+        docs = {n: (ROOT / "docs" / n).read_text(encoding="utf-8") for n in ("guide.html", "reference.html", "design.html")}
+        for name, text in docs.items():
+            for wrong in ("読みも書きもしません", "キャッシュを読まず書か", "キャッシュを読み書きせず"):
+                self.assertNotIn(wrong, text, name)
+        for name, needle in (("guide.html", "履歴として読みます"), ("reference.html", "見積もりには既存のキャッシュ"),
+                             ("design.html", "見積もりだけは既存のキャッシュ")):
+            self.assertIn(needle, docs[name], name)
 
 
 class AncestorTests(unittest.TestCase):

@@ -81,8 +81,12 @@ def _strings(x: Any) -> Iterable[str]:
 
 
 def _forms(p: str) -> list[str]:
-    """パスの表記ゆれ（OS の区切り・/ 区切り）。"""
-    return list(dict.fromkeys([p, p.replace("\\", "/")]))
+    """パスの表記ゆれ（OS の区切り・/ 区切り・macOS で実パスの /private を省いた表記）。"""
+    slash = p.replace("\\", "/")
+    forms = list(dict.fromkeys([p, slash]))
+    if sys.platform == "darwin" and re.match(r"^/private/(var|tmp|etc)(/|$)", slash):
+        forms.append(slash.removeprefix("/private"))
+    return forms
 
 
 def host_path_tools(path_env: str | None = None) -> tuple[set[str], set[str]]:
@@ -204,12 +208,12 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
             return False
         return True
 
-    trial = str(Path(trial_dir).resolve())
-    allowed = sorted({f for a in [trial, str(trial_dir), *map(str, allow)] for f in _forms(a)}, key=len, reverse=True)
-    # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス（macOS の /private/var）と、渡された表記（/var）の両方
+    trial_forms = {f for p in (Path(trial_dir).resolve(), trial_dir) for f in _forms(str(p))}
+    allowed = sorted(trial_forms | {f for a in allow for f in _forms(str(a))}, key=len, reverse=True)
+    # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス・別名・渡された表記のいずれも許可する
     own_glob = re.compile("|".join(
         "/".join(f"(?:{re.escape(part)}|\\*)" for part in form.replace("\\", "/").split("/"))
-        for form in dict.fromkeys([trial, str(trial_dir)])))
+        for form in sorted(trial_forms, key=len, reverse=True)))
     guard = sorted({f for p in protected for f in _forms(str(p)) if len(f) > 3}, key=len, reverse=True)
     extra = [re.compile(p) for p in patterns]
     hits: list[dict[str, str]] = []

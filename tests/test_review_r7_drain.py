@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -121,15 +122,36 @@ class DrainUsageTests(unittest.TestCase):
         self.assertEqual(self.accounting(ClaudeAdapter(), out)[0], 1.25)
 
     def test_usage_is_kept_when_a_detached_descendant_holds_the_pipe(self):
-        """パイプを握ったまま別セッションに残る子孫がいて、タイムアウトで打ち切られても、集めた使用量はログに残る。"""
+        """パイプを握ったまま別セッションに残る子孫がいて、タイムアウトで打ち切られても、集めた使用量はログに残る。
+
+        打ち切りの時点は壁時計ではなく「リーダーが出力し終えて終了し、子孫だけがパイプを握っている」時点に固定する。
+        以前は 5 秒の壁時計に任せていたため、Python の起動が遅い環境（Windows の CI）では、リーダーが 300 KB と result を
+        出し終える前に打ち切られ、log_truncated が偽になって落ちることがあった（起動が 6 秒かかるリーダーで再現する）。
+        子孫は、テストが解放するまでパイプを握り続ける（眠る長さで競争しない）。"""
+        tmp = Path(tempfile.mkdtemp(prefix="r7-hold-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # 子孫はこのフォルダがある間だけ残る（後片付けの rmtree で手放す。取り残しの保険として 300 秒で終わる）
+        hold = (f"import os, time\nend = time.monotonic() + 300\n"
+                f"while os.path.isdir({str(tmp)!r}) and time.monotonic() < end: time.sleep(0.05)")
         body = ("import subprocess, sys\n"
-                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)\n"
+                f"subprocess.Popen([sys.executable, '-c', {hold!r}], start_new_session=True)\n"
                 "for _ in range(300): print('g' * 1000)\n"
                 f"print({json.dumps(RESULT)!r}, flush=True)\n")
-        res, out = self.run_script(64 * 1024, body, timeout_s=5)
+        real_wait_exit = isolation._wait_exit
+        calls: list[float] = []
+
+        def leader_exits_then_times_out(p, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:  # 最初の待ち: リーダーの終了まで待ってから、打ち切りの時刻が来たことにする
+                real_wait_exit(p, 300)
+                raise subprocess.TimeoutExpired(p.args, timeout)
+            real_wait_exit(p, timeout)
+
+        with mock.patch.object(isolation, "_wait_exit", side_effect=leader_exits_then_times_out):
+            res, out = self.run_script(64 * 1024, body, timeout_s=5)
+        self.assertGreaterEqual(len(calls), 2)  # 打ち切りの経路（2 回目の待ち）を通った
         self.assertTrue(res.timed_out and res.log_truncated)
         self.assertEqual(self.accounting(ClaudeAdapter(), out)[0], 1.25)
-
 
 if __name__ == "__main__":
     unittest.main()

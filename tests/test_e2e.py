@@ -4,7 +4,10 @@ import io
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from datetime import datetime
@@ -20,11 +23,256 @@ ROOT = Path(__file__).resolve().parents[1]
 FAKE = ROOT / "tests" / "fake_agents"
 
 
+_STOPPED_STATES = ("Z", "X", "x")  # /proc/<pid>/stat の状態: ゾンビ（回収待ち）・回収中（X。古いカーネルは x）
+
+
+def _alive(pid: int) -> bool:
+    """pid のプロセスが動いている（終わって回収待ち・回収中のものは止まったとみなす）。
+    止まったプロセスは Z → X（回収中）→ 消える と進み、回収は親（孤児なら init）がいつしてもよい。どの時点で見ても「止まった」と
+    答えるように、/proc の状態を先に読み（Z・X は止まった）、読めないとき（/proc がない macOS・読む前や読む途中で回収された）
+    だけ、そのあとに送るシグナル 0 で決める（先にシグナル 0 で確かめてから /proc を読むと、間に回収されたとき読み取りが失敗し、
+    止まったものを「生きている」と誤る）。"""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in _STOPPED_STATES
+    except (OSError, IndexError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _killpg(pgid) -> None:
+    try:
+        os.killpg(int(pgid), signal.SIGKILL)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _logged_pids(pid_log: Path) -> list:
+    """pid_log の各行の pid。読めない行（書きかけの末尾・JSON のオブジェクトでない）は飛ばす（ほかの行の後始末を止めない）。"""
+    try:
+        lines = pid_log.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row.get("pid"))
+    return out
+
+
+@contextlib.contextmanager
+def reap_on_failure(proc, pid_log: Path):
+    """本体（アサーションを含む）が失敗したら、ハーネス（proc。別セッションで起動したもの）のプロセスグループと、pid_log
+    （偽 CLI が 1 行 1 件の JSON で pid を残す）に記録された偽 CLI（別セッションのリーダー）のプロセスグループを止めてから失敗を
+    伝える。ハーネスを先に止め（ログへの書き込みも止まる）、ログは行ごとに読む（書きかけの行があっても残りを止め、元の失敗を伝える）。
+    成功したときは止めない（止まったことを確かめた pid が再利用されていても、別のプロセスを止めないため）。"""
+    try:
+        yield
+    except BaseException:
+        _killpg(proc.pid)
+        for pgid in _logged_pids(pid_log):
+            _killpg(pgid)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=10)
+        raise
+
+
 def run_cli(*args: str) -> tuple[int, str]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
         code = main(list(args))
     return code, buf.getvalue()
+
+
+# reap_on_failure の確認用の「ハーネス」: 別セッションの偽 CLI（pid を記録）と、同じグループの子を起動し、偽 CLI を止めずに
+# 抜ける（exit）か、動き続ける（stay）
+_FAKE_HARNESS = """
+import json, subprocess, sys, time
+log, child_file, mode = sys.argv[1:]
+sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+fake = subprocess.Popen(sleep, start_new_session=True)
+child = subprocess.Popen(sleep)
+open(log, "a").write(json.dumps({"pid": fake.pid}) + "\\n")
+open(child_file, "w").write(str(child.pid))
+if mode.startswith("tail:"):  # ログの末尾に読めない行（書きかけの行など）を残して動き続ける
+    open(log, "a").write(mode[5:])
+if mode == "stay" or mode.startswith("tail:"):
+    time.sleep(60)
+"""
+
+
+# /proc でゾンビを見分けられ、ゾンビを回収せずに作れる（waitid の WNOWAIT）環境（Linux。macOS は /proc も waitid もない）
+_PROC_ZOMBIES = os.path.isdir("/proc/self") and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
+
+
+@unittest.skipIf(os.name == "nt", "シグナル 0 で生存を確かめるため POSIX のみ")
+class Alive(unittest.TestCase):
+    """_alive の判定。ゾンビは親（孤児なら init）がいつ回収してもよいので、回収が観測と観測の間に起きても「生きている」と言わない
+    （CI の ReapOnFailure のフレーク: 回収済みの pid を「残っている」と報告した）。回収の時点を各すき間に固定して決定的に確かめる。"""
+
+    def zombie(self) -> subprocess.Popen:
+        """終わったが回収していない子（ゾンビ）。回収は p.wait() で、テストが選んだ時点に行う。_PROC_ZOMBIES の環境でだけ使う。"""
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(p.wait)
+        os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)  # 終わるまで待つ（回収はしない）
+        return p
+
+    def live(self) -> subprocess.Popen:
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    @staticmethod
+    def reaped() -> int:
+        """終わって回収済みの子の pid。"""
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        return p.pid
+
+    @unittest.skipUnless(_PROC_ZOMBIES, "/proc でゾンビを見分ける環境（Linux）のみ")
+    def test_zombie_reaped_between_observations_is_not_alive(self):
+        """_alive が使う観測（os.kill(pid, 0) と /proc/<pid>/stat の読み取り）の、前・間・途中・後のどこで回収されても False。"""
+        real_kill, real_read = os.kill, Path.read_text
+        for point in ("before", "after_kill", "after_open", "after_read"):
+            with self.subTest(reaped=point):
+                p = self.zombie()
+                stat = f"/proc/{p.pid}/stat"
+
+                def kill(pid, sig, p=p, point=point):
+                    real_kill(pid, sig)
+                    if point == "after_kill" and pid == p.pid:
+                        p.wait()
+
+                def read_text(path, *args, p=p, point=point, stat=stat, **kwargs):
+                    if str(path) == stat and point == "after_open":
+                        with open(path) as f:  # 開いたあと、読む前に回収される（読み取りは ESRCH）
+                            p.wait()
+                            return f.read()
+                    text = real_read(path, *args, **kwargs)
+                    if str(path) == stat and point == "after_read":
+                        p.wait()
+                    return text
+
+                if point == "before":
+                    p.wait()
+                with mock.patch.object(os, "kill", kill), mock.patch.object(Path, "read_text", read_text):
+                    self.assertFalse(_alive(p.pid))
+                if point != "after_kill":  # /proc で答えが出るならシグナル 0 は送らなくてよい（そのフックは呼ばれない）
+                    self.assertIsNotNone(p.returncode)  # /proc の読み取りの途中・後の回収は本当に起きた（フックが空振りしていない）
+
+    @unittest.skipUnless(_PROC_ZOMBIES, "/proc でゾンビを見分ける環境（Linux）のみ")
+    def test_process_being_reaped_is_not_alive(self):
+        """回収中（状態 X）の一瞬はシグナル 0 も届くが、止まっている。X の行を読んだときに回収が終わっていなくても False。
+        （カーネルをこの状態で止めることはできないので、ゾンビの本物の stat の状態だけを X に置き換えて確かめる）"""
+        real_read = Path.read_text
+        p = self.zombie()
+        stat = f"/proc/{p.pid}/stat"
+
+        def being_reaped(path, *args, **kwargs):
+            text = real_read(path, *args, **kwargs)
+            if str(path) != stat:
+                return text
+            head, tail = text.rsplit(")", 1)
+            self.assertEqual(tail.split()[0], "Z")
+            return head + ")" + tail.replace(" Z ", " X ", 1)
+
+        with mock.patch.object(Path, "read_text", being_reaped):
+            self.assertFalse(_alive(p.pid))
+
+    @unittest.skipUnless(_PROC_ZOMBIES, "/proc でゾンビを見分ける環境（Linux）のみ")
+    def test_zombie_is_not_alive(self):
+        self.assertFalse(_alive(self.zombie().pid))
+
+    def test_live_process_is_alive_and_reaped_one_is_not(self):
+        self.assertTrue(_alive(self.live().pid))
+        self.assertFalse(_alive(self.reaped()))
+
+    def test_without_procfs_falls_back_to_the_signal(self):
+        """/proc がない環境（macOS）: 読み取りが FileNotFoundError なら、シグナル 0 が届くかで決める。"""
+        def no_procfs(path, *args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+
+        live, gone = self.live(), self.reaped()
+        with mock.patch.object(Path, "read_text", no_procfs):
+            self.assertTrue(_alive(live.pid))
+            self.assertFalse(_alive(gone))
+
+
+@unittest.skipIf(os.name == "nt", "プロセスグループを使うため POSIX のみ")
+class ReapOnFailure(unittest.TestCase):
+    """Ctrl-C のテストの後始末: 検証のアサーションで失敗しても、ハーネスと偽 CLI のプロセスを残さない。"""
+
+    def start(self, mode: str) -> tuple[subprocess.Popen, Path, list[int]]:
+        tmp = Path(tempfile.mkdtemp(prefix="he reap "))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log, child = tmp / "argv.jsonl", tmp / "child.pid"
+        proc = subprocess.Popen([sys.executable, "-c", _FAKE_HARNESS, str(log), str(child), mode],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        deadline = time.monotonic() + 20
+        while not (log.exists() and child.exists() and child.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        pids = [json.loads(log.read_text().splitlines()[0])["pid"], int(child.read_text())]
+        if mode == "exit":
+            proc.wait(timeout=10)  # ハーネスは偽 CLI を止めずに先に抜けた
+        return proc, log, pids
+
+    @staticmethod
+    def kill_groups(proc: subprocess.Popen, pgids: list[int]) -> None:
+        for pgid in pgids:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        proc.communicate()
+
+    def assert_gone(self, pids: list[int]) -> None:
+        deadline = time.monotonic() + 5  # 親が抜けたあと init が回収するまで少し待つ
+        while any(map(_alive, pids)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([p for p in pids if _alive(p)], [])
+
+    def test_assertion_failure_kills_the_harness_and_fake_cli_groups(self):
+        for mode in ("exit", "stay"):
+            with self.subTest(mode=mode):
+                proc, log, pids = self.start(mode)
+                self.assertTrue(all(map(_alive, pids)))
+                with self.assertRaises(AssertionError):
+                    with reap_on_failure(proc, log):
+                        self.assertEqual(proc.returncode, 130)  # 検証の失敗（communicate のあとのアサーション）
+                self.assert_gone(pids + ([proc.pid] if mode == "stay" else []))
+                self.assertIsNotNone(proc.returncode)
+
+    def test_truncated_pid_log_still_kills_everything_and_keeps_the_failure(self):
+        """pid のログの末尾に書きかけの行（または JSON のオブジェクトでない行）があっても、ハーネスと記録できた偽 CLI を止め、
+        元のアサーションの失敗を伝える（JSONDecodeError などで置き換えない）。"""
+        for tail in ('{"pid": ', '7\n'):
+            with self.subTest(tail=tail):
+                proc, log, pids = self.start("tail:" + tail)
+                deadline = time.monotonic() + 20
+                while not log.read_text().endswith(tail) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(log.read_text().endswith(tail))
+                self.assertTrue(all(map(_alive, [proc.pid, *pids])))
+                with self.assertRaises(AssertionError):
+                    with reap_on_failure(proc, log):
+                        self.assertEqual(proc.returncode, 130)
+                self.assert_gone([proc.pid, *pids])
+                self.assertIsNotNone(proc.returncode)
+
+    def test_success_leaves_processes_alone(self):
+        proc, log, pids = self.start("stay")
+        self.addCleanup(self.kill_groups, proc, [proc.pid, pids[0]])
+        with reap_on_failure(proc, log):
+            pass
+        self.assertTrue(all(map(_alive, [proc.pid, *pids])))
 
 
 class E2E(unittest.TestCase):
@@ -234,31 +482,55 @@ class E2E(unittest.TestCase):
         self.assertEqual(rec["error"]["type"], "not_graded")
         self.assertFalse(rec["valid"])
 
-    @unittest.skipIf(os.name == "nt", "SIGINT の送り方が異なるため POSIX のみ")
-    def test_ctrl_c_stops_quickly_and_cleans_up(self):
-        """Ctrl-C で未開始の試行は始めず、実行中のエージェントは止め、一時ホームを残さない。"""
-        import signal
-        import subprocess
-        import time
+    # SIGINT の扱いを指定してから python を exec し直す小さなラッパー（preexec_fn は親にスレッドがあると止まりうるので使わない）。
+    # 使い方: python -c SIGINT_WRAPPER SIG_DFL|SIG_IGN <python の引数...>。入れ子にすれば「無視した親から起動」も作れる
+    SIGINT_WRAPPER = ("import os, signal, sys; signal.signal(signal.SIGINT, getattr(signal, sys.argv[1])); "
+                      "os.execv(sys.executable, [sys.executable, *sys.argv[2:]])")
+
+    def _ctrl_c_run(self, launch: list[str]) -> None:
+        """Ctrl-C で未開始の試行は始めず、実行中のエージェントは止め、一時ホームを残さない。launch は harness_eval の前に付ける起動のしかた。"""
         t = self.ex / "tasks" / "slow.yaml"
         t.write_text("id: slow\ntargets: [claude_code]\nprompt: FAKE_TIMEOUT\nlimits: {timeout_s: 120}\nallow_tools: [Read]\n"
                      "graders: [{type: regex, pattern: ok}, {type: tool_used, tool: Bash, max: 0}]\n", encoding="utf-8")
-        cmd = [sys.executable, "-m", "harness_eval", "run", "--tasks", str(t), "--profiles",
+        # 偽 CLI の sleep は、止めずに自然に終わると下の 15 秒の条件を満たせない長さ（止めたことを確かめられる）で、かつ失敗時に
+        # 待つ 30 秒より短くする（別セッションの偽 CLI がテストのあとまで残らない）
+        os.environ["FAKE_TIMEOUT_SECONDS"] = "20"
+        self.addCleanup(os.environ.pop, "FAKE_TIMEOUT_SECONDS", None)
+        cmd = [*launch, "-m", "harness_eval", "run", "--tasks", str(t), "--profiles",
                str(self.ex / "profiles" / "claude-baseline.yaml"), "--trials", "3", "--no-llm",
                "--out", str(self.out), "--cache-dir", str(self.cache)]
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        deadline = time.monotonic() + 20
-        while not (self.argv_log.exists() and self.argv_log.read_text().strip()) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        time.sleep(0.5)
-        t0 = time.monotonic()
-        proc.send_signal(signal.SIGINT)
-        out, _ = proc.communicate(timeout=30)
-        self.assertLess(time.monotonic() - t0, 15, out)
-        self.assertEqual(proc.returncode, 130, out)
-        self.assertEqual(len(self.argv_log.read_text().splitlines()), 1, out)  # 2・3 試行目は始まらない
-        self.assertEqual(list(self.out.rglob("home")), [])
-        self.assertEqual(list(self.cache.glob("*.json")) if self.cache.exists() else [], [])  # 中断した試行はキャッシュしない
+        # ハーネスは別セッションで起動する（失敗時にハーネスとその子をプロセスグループごと止められるように。SIGINT は pid に送る）
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        with reap_on_failure(proc, self.argv_log):  # 検証（アサーション）の失敗でも、ハーネスと偽 CLI を置き土産にしない
+            deadline = time.monotonic() + 20
+            while not (self.argv_log.exists() and self.argv_log.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(0.5)
+            fake_pid = json.loads(self.argv_log.read_text().splitlines()[0])["pid"]  # 偽 CLI（別セッションのリーダー）
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            out, _ = proc.communicate(timeout=30)
+            self.assertLess(time.monotonic() - t0, 15, out)
+            self.assertEqual(proc.returncode, 130, out)
+            self.assertEqual(len(self.argv_log.read_text().splitlines()), 1, out)  # 2・3 試行目は始まらない
+            self.assertEqual(list(self.out.rglob("home")), [])
+            self.assertEqual(list(self.cache.glob("*.json")) if self.cache.exists() else [], [])  # 中断した試行はキャッシュしない
+            deadline = time.monotonic() + 5  # 実行中だった偽 CLI も止まっている（親が抜けたあと init が回収するまで少し待つ）
+            while _alive(fake_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(_alive(fake_pid), f"偽 CLI（pid {fake_pid}）が残っている\n{out}")
+
+    @unittest.skipIf(os.name == "nt", "SIGINT の送り方が異なるため POSIX のみ")
+    def test_ctrl_c_stops_quickly_and_cleans_up(self):
+        # バックグラウンド起動（bgjob・nohup など）では呼び出し元が SIGINT を無視しており、子もそれを引き継ぐ。
+        # 端末からの Ctrl-C と同じ条件にするため、ラッパーで SIGINT を既定の動作に戻してから起動する
+        self._ctrl_c_run([sys.executable, "-c", self.SIGINT_WRAPPER, "SIG_DFL"])
+
+    @unittest.skipIf(os.name == "nt", "SIGINT の送り方が異なるため POSIX のみ")
+    def test_ctrl_c_from_sigint_ignoring_parent(self):
+        """SIGINT を無視した親（バックグラウンド起動）から起動しても、既定に戻すラッパーを通せば同じく止まる。"""
+        self._ctrl_c_run([sys.executable, "-c", self.SIGINT_WRAPPER, "SIG_IGN",
+                          "-c", self.SIGINT_WRAPPER, "SIG_DFL"])
 
     def test_hook_used_end_to_end(self):
         (self.ex / "harnesses" / "hooked").mkdir()

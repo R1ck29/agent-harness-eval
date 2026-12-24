@@ -141,6 +141,21 @@ class LeakCheck(unittest.TestCase):
         r = self.check(call("Bash", {"command": "cat '/srv/my evals/results/x/summary.json'"}), protected=[Path("/srv/my evals/results")])
         self.assertEqual(r["status"], "INVALID")
 
+    @mock.patch.object(sys, "platform", "darwin")
+    def test_macos_aliases_of_protected_and_own_paths(self):
+        """守る場所と試行が実パスでも、コマンドでは /private を省いた表記を使える。"""
+        for root in ("/var", "/tmp", "/etc"):
+            with self.subTest(root=root):
+                base = f"{root}/folders/he report"
+                protected = Path("/private" + base)
+                trial = protected / "out" / "run" / "trial"
+                r = leak_check([call("Bash", {"command": f"cat '{base}/examples/tasks/answer.yaml'"})], "", trial, [protected])
+                self.assertEqual(r["status"], "INVALID", r)
+                self.assertEqual(r["hits"][0]["kind"], "protected_path")
+                r = leak_check([call("Read", {"file_path": f"{base}/out/run/trial/home/file"}),
+                                call("Bash", {"command": f"ls '{base}/out/*/trial/workdir'"})], "", trial, [protected])
+                self.assertEqual(r["status"], "clean", r)
+
     def test_task_pattern(self):
         r = self.check(call("Bash", {"command": "cat answers/expected.txt"}), patterns=[r"answers/expected"])
         self.assertEqual(r["status"], "INVALID")
