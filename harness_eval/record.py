@@ -99,7 +99,7 @@ class TrialRecord:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "TrialRecord":
-        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        known = {f for f in cls.__dataclass_fields__}
         r = cls(**{k: v for k, v in d.items() if k in known})
         if "cmp_passed" not in d:
             r.cmp_legacy = True

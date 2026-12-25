@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scoring import MATCH, matched_finding  # noqa: E402
+from scoring import MATCH, matched_finding
 
 
 def review_text() -> str:

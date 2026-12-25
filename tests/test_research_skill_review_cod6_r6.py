@@ -371,7 +371,7 @@ class TestP7ReservationIsAtomic(r3.Tmp):
         refused = None
         try:
             b.charge("codex", "item_001", 1, usd)
-        except Exception as e:  # noqa: BLE001  例外の型は下で確かめる
+        except Exception as e:  # 例外の型は下で確かめる
             refused = e
         self.assertEqual(sum(Decimal(e["usd"]) for e in a.entries()), usd)  # 以前は残額が −$0.440
         self.assertIsInstance(refused, BUDGET.BudgetExceeded)

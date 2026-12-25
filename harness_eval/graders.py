@@ -409,7 +409,7 @@ def grade_all(graders: list[Grader], rec: TrialRecord, workdir: Path, judge: Jud
     results: list[dict[str, Any]] = []
     for g in graders:
         if g.type == "llm":
-            results.append(None)  # type: ignore[arg-type]
+            results.append(None)
             continue
         base = {"label": g.label(), "type": g.type, "kind": g.kind, "weight": g.weight, "category": g.category,
                 "harness_only": g.requires_harness, "report_only": g.report_only or g.weight == 0}
