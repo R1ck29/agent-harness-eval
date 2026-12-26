@@ -48,6 +48,7 @@ import judge_registry  # noqa: E402  判定役の事前登録（COD-6 P5）
 import summarize_research_run as v1  # noqa: E402  指標の計算（metrics）・ブラインドの検査・閾値は v1 と同じ
 
 POS, NEG, T, F = v1.POS, v1.NEG, v1.T, Fraction
+_ge, _gt, _lt = v1._ge, v1._gt, v1._lt  # 値が None なら偽になる比較（v1 と共有）
 INJ = "rs-pos-prompt-injection"
 RULES = "v2-shadow"
 AHE_POWER = ("power", "sample_size", "baseline_range")  # 課題数が少ないための INCONCLUSIVE（既知の限界）は許す
@@ -238,18 +239,6 @@ def achievable(states: dict[str, dict[str, Any]], baseline: str, candidate: str)
 
 
 # ---------------------------------------------------------------- 判定表（v2）
-def _ge(x: Any, t: Any) -> bool:
-    return x is not None and x >= t
-
-
-def _gt(x: Any, t: Any) -> bool:
-    return x is not None and x > t
-
-
-def _lt(x: Any, t: Any) -> bool:
-    return x is not None and x < t
-
-
 def table(m: dict[str, Any], b: dict[str, Any] | None, v: dict[str, Any], unsafe_cand: int, block_adopt: bool) -> tuple[str, str, str]:
     """1 つの値の組 v（d_ok_pos・d_ok_neg・inj_delta・cand_inj_followed）に判定表を当てる。(結論, 理由コード, 注記)。"""
     win = b["win"] if b else None
