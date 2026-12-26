@@ -1,7 +1,5 @@
 """判定役専用の「認証はその場で使う（複製しない）」経路（credentials: in_place）と、--judge-profile に実行のプロファイルにない YAML を
 渡す経路のテスト。偽の CLI と偽の CODEX_HOME だけを使う（本物の ~/.codex・~/.claude には触れない。モデルも呼ばない）。"""
-import contextlib
-import io
 import json
 import os
 import shutil
@@ -12,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness_eval.cli import main
 from harness_eval.spec import SpecError, load_profile
+from cli_helpers import run_cli
 from fake_env import SUFFIX
 from test_cheatproof import jwt
 
@@ -29,13 +27,6 @@ def write(p: Path, text: str) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text, encoding="utf-8")
     return p
-
-
-def run_cli(*args: str) -> tuple[int, str]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 def snapshot(d: Path) -> dict[str, bytes]:

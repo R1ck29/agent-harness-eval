@@ -1,7 +1,5 @@
 """判定役の接続（段階・別系統・盲検・最小の入力・順序・多数決・判定キャッシュ・校正・見積もり・予算・費用の分離・事前登録・verdict）の
 E2E テスト。偽の claude / codex CLI を使う（モデルは呼ばない）。"""
-import contextlib
-import io
 import json
 import os
 import shutil
@@ -10,9 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness_eval.cli import main
 from harness_eval.costs import resolve, token_cost
 from harness_eval.record import TrialRecord
+from cli_helpers import run_cli
 from fake_env import SUFFIX
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,13 +19,6 @@ FAKE = ROOT / "tests" / "fake_agents"
 PY = sys.executable
 CLAUDE_J = ["--judge-executable", PY, str(FAKE / "fake_claude.py")]
 CODEX_J = ["--judge-codex-executable", PY, str(FAKE / "fake_codex.py")]
-
-
-def run_cli(*args: str) -> tuple[int, str]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 class JudgePipeline(unittest.TestCase):

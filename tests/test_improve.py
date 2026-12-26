@@ -15,6 +15,7 @@ from harness_eval.mockapi import (_rule_path, deny_rules, mock_env, probe_verdic
 from harness_eval.improve import check_predictions, deny_targets
 from harness_eval.record import TrialRecord
 from harness_eval.spec import SpecError, load_profile, load_profiles, load_task
+from cli_helpers import run_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -516,16 +517,6 @@ class ImproveUnitTests(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", env)
         self.assertIn("127.0.0.1", env["NO_PROXY"])
         self.assertEqual(env["PATH"], "/bin")
-
-
-def run_cli(*args: str) -> tuple[int, str]:
-    import contextlib
-    import io
-    from harness_eval.cli import main
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 @unittest.skipIf(os.name == "nt", "fake CLI uses POSIX paths in this test")
