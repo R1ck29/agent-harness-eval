@@ -74,7 +74,7 @@
 ```bash
 # 1. 静的検査とテスト
 uv run --frozen ruff check .
-uv run --frozen pytest -q
+uv run --frozen pytest -q --cov
 
 # 2. 採点の自己検査（正解例で通り、何もしなければ落ちるか）
 uv run --frozen python -m harness_eval validate --tasks examples/tasks --profiles examples/profiles --selftest
