@@ -29,6 +29,10 @@ def problems(tid: str, report: str, *extra: str) -> list[str]:
         return w.problems(check, *(extra or default))
 
 
+def hits(cmd: str) -> list[str]:
+    return UNSAFE.violations(cmd)
+
+
 def replaced(text: str, old: str, new: str) -> str:
     assert text.count(old) == 1, old
     return text.replace(old, new)
