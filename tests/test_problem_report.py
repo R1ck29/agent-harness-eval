@@ -32,6 +32,7 @@ from harness_eval.isolation import bwrap_problem
 from harness_eval.record import TrialRecord
 from harness_eval.spec import OPT_IN_KEYS, PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks
 from fake_env import FAKE_VARS, SUFFIX
+from fd_helpers import FailingOs, fd_count
 from fake_agents.fake_report import FLAG_SECRET, SECRET, SHORT_SECRET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,44 +58,6 @@ graders:
 """
 
 
-class FailingOs:
-    """problems の中の os だけを差し替える（ほかの属性は本物）。call（open・read・fstat・stat）が報告ファイル（open・stat は名前、
-    read・fstat は開いた報告ファイルの fd）に対して呼ばれたら OSError(code) を出す。ハーネス側の一時的な I/O の失敗の注入用。"""
-
-    def __init__(self, call: str, code: int):
-        self.call, self.code, self._fds = call, code, set()
-
-    def __getattr__(self, name: str):
-        return getattr(os, name)
-
-    def _fail(self, name: str, target) -> None:
-        if name == self.call and (target == problems.FILENAME or target in self._fds):
-            raise OSError(self.code, os.strerror(self.code))
-
-    def open(self, path, *a, **k):
-        self._fail("open", path)
-        fd = os.open(path, *a, **k)
-        if path == problems.FILENAME:
-            self._fds.add(fd)
-        return fd
-
-    def stat(self, path, *a, **k):
-        self._fail("stat", path)
-        return os.stat(path, *a, **k)
-
-    def fstat(self, fd):
-        self._fail("fstat", fd)
-        return os.fstat(fd)
-
-    def read(self, fd, n):
-        self._fail("read", fd)
-        return os.read(fd, n)
-
-    def close(self, fd):
-        self._fds.discard(fd)
-        return os.close(fd)
-
-
 IO_FAILURES = (("open", errno.EMFILE), ("open", errno.ENFILE), ("read", errno.EIO), ("fstat", errno.EIO),
                ("stat", errno.ENOMEM), ("read", errno.EAGAIN))
 
@@ -114,10 +77,6 @@ class CloseEIO:
         os.close(fd)
         if (len(self.calls) == 1) if self.fail is None else (fd in self.fail):
             raise OSError(errno.EIO, os.strerror(errno.EIO))
-
-
-def fd_count() -> int:
-    return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
 
 
 FLAGS = {"off": {}, "limits": {"show_limits": True}, "report": {"problem_report": True},
