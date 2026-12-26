@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from fd_helpers import FaultOs, fd_count
 from harness_eval import cleanup, isolation, problems, runner
 from harness_eval.spec import load_profile, load_tasks
 
@@ -40,10 +41,6 @@ POINTS = REPORT_POINTS + OTHER_POINTS
 CODES = (errno.EIO, errno.EMFILE, errno.ENOSPC)
 
 
-def fd_count() -> int:
-    return len(os.listdir("/proc/self/fd"))
-
-
 def fault(point: str, code: int = errno.EIO) -> OSError:
     return OSError(code, f"{os.strerror(code)} ({point})")
 
@@ -54,54 +51,6 @@ def profile_file(tmp: Path) -> Path:
                     + f"\nexecutable: [{json.dumps(sys.executable)}, {json.dumps(str(FAKE / 'fake_claude.py'))}]\n"
                     + "sandbox: off\nproblem_report: true\n", encoding="utf-8")
     return prof
-
-
-class FaultOs:
-    """problems の中の os だけを差し替え、指定した段階だけを失敗させる（ほかは本物）。close は fd を閉じてから失敗する（Linux と同じく、
-    close が失敗しても fd は解放される）。channel は {段階: 報告の経路の fd}。"""
-
-    def __init__(self, faults: dict[str, BaseException]):
-        self.faults, self.report_fds, self.channel = faults, set(), {}
-
-    def __getattr__(self, name: str):
-        return getattr(os, name)
-
-    def _fail(self, point: str) -> None:
-        if point in self.faults:
-            raise self.faults[point]
-
-    def stat(self, path, *a, **k):
-        if path == problems.FILENAME:
-            self._fail("stat")
-        return os.stat(path, *a, **k)
-
-    def open(self, path, *a, **k):
-        if path == problems.FILENAME:
-            self._fail("open")
-        fd = os.open(path, *a, **k)
-        if path == problems.FILENAME:
-            self.report_fds.add(fd)
-        return fd
-
-    def fstat(self, fd):
-        if fd in self.report_fds:
-            self._fail("fstat")
-        return os.fstat(fd)
-
-    def read(self, fd, n):
-        if fd in self.report_fds:
-            self._fail("read")
-        return os.read(fd, n)
-
-    def close(self, fd):
-        os.close(fd)
-        if fd in self.report_fds:
-            self.report_fds.discard(fd)
-            self._fail("close report file")
-        for point, channel_fd in list(self.channel.items()):
-            if fd == channel_fd:
-                del self.channel[point]
-                self._fail(point)
 
 
 @unittest.skipUnless(POSIX_FD, "dir_fd でフォルダを固定できない環境・/proc/self/fd がない環境")

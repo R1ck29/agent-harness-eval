@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
+SHARED_HELPERS = TESTS / "fd_helpers.py"
+SHARED_NAMES = {"fd_count", "FaultOs", "FailingOs"}
 MUTATORS = {"insert", "append", "extend", "clear", "pop", "remove", "reverse", "sort", "__setitem__", "__delitem__", "__iadd__", "__imul__"}
 
 
@@ -34,6 +36,45 @@ def sys_path_edits(path):
         if call or target or augmented:
             edits.append(node.lineno)
     return [f"{path.name}:{line}" for line in sorted(set(edits))]
+
+
+def shared_helper_copies(path):
+    """モジュール直下の共有ヘルパーと同じ名前の def・class の行（if・for・match などの文の中も含む）。代入や内包表記の変数は数えない。"""
+    found, stack = [], list(ast.parse(path.read_text(encoding="utf-8")).body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in SHARED_NAMES:
+                found.append((node.lineno, node.name))
+        else:
+            # 式には def も class も書けないので辿らない
+            stack.extend(c for c in ast.iter_child_nodes(node) if not isinstance(c, ast.expr))
+    return [f"{path.relative_to(TESTS) if path.is_relative_to(TESTS) else path.name}:{line} {name}" for line, name in sorted(found)]
+
+
+class SharedHelperTests(unittest.TestCase):
+    def test_shared_helpers_are_defined_only_in_fd_helpers(self):
+        found = [e for p in sorted(TESTS.rglob("*.py")) if p != SHARED_HELPERS for e in shared_helper_copies(p)]
+        self.assertEqual(found, [], "delete the copy and import it: from fd_helpers import fd_count, FaultOs, FailingOs "
+                                    "(shared test helpers live in tests/fd_helpers.py)")
+
+    def test_detector_sees_a_module_level_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "sample.py"
+            # import・代入・内包表記の変数と、関数・クラスの中の定義は、モジュール直下の複製ではない
+            lines = ["from fd_helpers import FaultOs", "def fd_count(): pass", "if True:", "    class FailingOs: pass",
+                     "try:", "    pass", "except OSError:", "    class FaultOs: pass",
+                     "with open('x'):", "    async def fd_count(): pass",
+                     "FaultOs = None", "[fd_count for fd_count in []]",
+                     "def f():", "    def fd_count(): pass", "class C:", "    class FaultOs: pass",
+                     "for _ in []:", "    def fd_count(): pass", "else:", "    class FaultOs: pass",
+                     "while False:", "    class FailingOs: pass",
+                     "match 0:", "    case 0:", "        def fd_count(): pass"]
+            sample.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.assertEqual(shared_helper_copies(sample), ["sample.py:2 fd_count", "sample.py:4 FailingOs",
+                                                            "sample.py:8 FaultOs", "sample.py:10 fd_count",
+                                                            "sample.py:18 fd_count", "sample.py:20 FaultOs",
+                                                            "sample.py:22 FailingOs", "sample.py:25 fd_count"])
 
 
 class SysPathTests(unittest.TestCase):
