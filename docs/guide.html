@@ -441,7 +441,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <li>タスク定義・フィクスチャ・採点スクリプトの中身（グレーダーを直すと、そのタスクは全プロファイルで再実行）</li>
 <li>プロファイル定義・配布物（copy 元・<code>hash_paths</code>）の中身</li>
 <li>CLI のバージョン・試行番号・harness-eval の版と記録の形式（ツールを更新すると全試行を再実行。<code>trust_workdir</code> を変えても再実行）</li>
-<li>試行キャッシュのスキーマの版（<code>CACHE_SCHEMA</code>。<code>problem_report</code> の報告の読み取りの版もこれで表す。15 で <code>show_limits</code>・<code>problem_report</code> を足したので、以前の版のキャッシュはすべて一度だけ再実行。保存する項目にも版と既定 off の項目の値を記録し、読み込み時に照合する）</li>
+<li>試行キャッシュのスキーマの版（<code>CACHE_SCHEMA</code>。<code>problem_report</code> の報告の読み取りの版もこれで表す。15 で <code>show_limits</code>・<code>problem_report</code> を足し、16 で <code>env</code>・<code>inherit_env</code>・<code>env_unset</code>・<code>isolate_home</code> を属性の実際の値からキーに入れるようにしたので、以前の版のキャッシュはすべて一度だけ再実行。保存する項目にも版と既定 off の項目の値を記録し、読み込み時に照合する）</li>
 <li>既定 off の <code>show_limits</code>・<code>problem_report</code> の値（プロファイルのハッシュに入る。off ではハッシュは以前と同じ）と、プロファイルの <code>env</code>・<code>inherit_env</code> に書いた予約された変数（<code>HARNESS_PROBLEM_REPORT</code>・<code>HOME</code> など）</li>
 <li>経路の変数の名前（秘密でないものは値のハッシュも。キー・トークン・ヘッダの値は使わない）</li>
 <li>LLM 判定の有無（<code>--no-llm</code>）</li>
