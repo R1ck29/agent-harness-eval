@@ -1,8 +1,6 @@
 """show_limits（プロファイル、既定 off）のテスト。偽の CLI だけを使う（モデルは呼ばない）。
 - off: プロンプトはタスクの prompt とバイト単位で同じ。タスク・プロファイル・判定規則のハッシュは変更前の値のまま
 - on: 実際に強制している制限だけを示す（Claude Code: 制限時間・--max-turns・--max-budget-usd ／ Codex: 制限時間だけ）と時刻の目安"""
-import contextlib
-import io
 import json
 import os
 import re
@@ -15,9 +13,9 @@ from pathlib import Path
 from unittest import mock
 
 from harness_eval.adapters import ClaudeAdapter, CodexAdapter
-from harness_eval.cli import main
 from harness_eval.soundness import Rules
 from harness_eval.spec import SpecError, load_profile, load_task
+from cli_helpers import run_cli
 from fake_env import SUFFIX
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,13 +26,6 @@ EX = ROOT / "examples"
 GOLDEN = {"claude-baseline": ("f13dc562215a72b8", "a91e689b6e57092d"), "codex-baseline": ("1ac4e0b532aa70a2", "845d886fa5b6a025")}
 GOLDEN_TASK = ("arithmetic-no-skill", "8b1c9100bacc6f3d")
 GOLDEN_RULES = "25becf774cd20fcd"
-
-
-def run_cli(*args: str) -> tuple[int, str]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 class HashCompat(unittest.TestCase):

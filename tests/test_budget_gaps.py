@@ -1,8 +1,6 @@
 """費用上限の穴（レビューで出た 2 件）のテスト。偽の CLI だけを使う（モデルは呼ばない）。
 1. 開始前の費用上限: 履歴のない解く側の呼び出しを $0 と数えない（タスクの max_budget_usd、なければ既定の見積もり）
 2. 実行中に上限へ達したら、判定は呼ばずに budget_stop として除外する（JudgeBudgetStop の直接テスト）"""
-import contextlib
-import io
 import json
 import os
 import shutil
@@ -14,23 +12,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from harness_eval.cli import main
 from harness_eval.costs import DEFAULT_SOLVER_CALL_USD
 from harness_eval.judge_phase import JudgeBudgetStop, JudgePhase
 from harness_eval.runner import Runner
+from cli_helpers import run_cli
 from fake_env import SUFFIX
 
 ROOT = Path(__file__).resolve().parents[1]
 
 FAKE = ROOT / "tests" / "fake_agents"
 PY = sys.executable
-
-
-def run_cli(*args: str) -> tuple[int, str]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 class StartBudget(unittest.TestCase):

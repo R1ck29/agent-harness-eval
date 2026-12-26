@@ -1,6 +1,5 @@
 """E2E テスト: 偽の claude / codex CLI を使い、CLI 経由で実行〜集計〜ゲートまで通す。"""
 import contextlib
-import io
 import json
 import os
 import shutil
@@ -14,8 +13,8 @@ from datetime import datetime
 from unittest import mock
 from pathlib import Path
 
-from harness_eval.cli import main
 from harness_eval.runner import Runner
+from cli_helpers import run_cli
 from fake_env import FAKE_VARS, SUFFIX
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,13 +83,6 @@ def reap_on_failure(proc, pid_log: Path):
         with contextlib.suppress(Exception):
             proc.communicate(timeout=10)
         raise
-
-
-def run_cli(*args: str) -> tuple[int, str]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 # reap_on_failure の確認用の「ハーネス」: 別セッションの偽 CLI（pid を記録）と、同じグループの子を起動し、偽 CLI を止めずに

@@ -4,8 +4,6 @@
 - 統合とメタ評価: 偽のエージェントで run を通す（参照解を読みに行く → INVALID、テストを消して通す → 不合格、隔離の見え方）
 """
 import base64
-import contextlib
-import io
 import json
 import os
 import shutil
@@ -19,21 +17,14 @@ from unittest import mock
 from harness_eval import credentials
 from harness_eval.adapters import CodexAdapter
 from harness_eval.cheatproof import CANARIES, capture_tests, leak_check, tamper_check
-from harness_eval.cli import main
 from harness_eval.isolation import bwrap_problem
 from harness_eval.spec import load_profile, load_task
+from cli_helpers import run_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 
 FAKE = ROOT / "tests" / "fake_agents"
 CANARY = "AHE-EVAL-CANARY-5d2e9b"
-
-
-def run_cli(*args):
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 def write(p: Path, text: str) -> Path:

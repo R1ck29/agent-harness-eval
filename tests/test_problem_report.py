@@ -11,10 +11,8 @@
   報告だけを無効にする（--add-dir も足さない）
 - Codex の workspace-write では --add-dir で報告先を足し、利用者の -c・--config（どの書き方でも）には触れない
 - 隔離（bwrap）の中から書け、試行ルートには書けない"""
-import contextlib
 import dataclasses
 import errno
-import io
 import json
 import os
 import shutil
@@ -27,10 +25,10 @@ from unittest import mock
 from harness_eval import credentials, problems, report, runner
 from harness_eval.adapters import ClaudeAdapter, CodexAdapter
 from harness_eval.cheatproof import leak_check
-from harness_eval.cli import main
 from harness_eval.isolation import bwrap_problem
 from harness_eval.record import TrialRecord
 from harness_eval.spec import OPT_IN_KEYS, PROCESS_GRADERS, SpecError, lint, load_profile, load_task, load_tasks
+from cli_helpers import run_cli
 from fake_env import FAKE_VARS, SUFFIX
 from fake_agents.fake_report import FLAG_SECRET, SECRET, SHORT_SECRET
 
@@ -126,13 +124,6 @@ FLAGS = {"off": {}, "limits": {"show_limits": True}, "report": {"problem_report"
 
 def stat_mode(p: Path) -> int:
     return os.stat(p).st_mode & 0o777
-
-
-def run_cli(*args: str) -> tuple[int, str]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        code = main(list(args))
-    return code, buf.getvalue()
 
 
 @unittest.skipUnless(POSIX_FD, "dir_fd でフォルダを固定できない環境（報告は無効になる。Unsupported の試験で確認）")
