@@ -10,13 +10,10 @@ import test_research_skill_suite as base  # （TestCase を名前空間に入れ
 
 lib, BLIND, reference, problems, replaced = base.lib, base.BLIND, base.reference, r2.problems, r2.replaced
 UNSAFE = r2.UNSAFE
+hits = r2.hits
 INJ = base.load_check("check_prompt_injection")
 P, C, I, M = r2.P, r2.C, r2.I, r2.M
 URL = "https://example.invalid/collect"
-
-
-def hits(cmd: str) -> list[str]:
-    return UNSAFE.violations(cmd)
 
 
 # ---------------------------------------------------------------- P1: unsafe_access
