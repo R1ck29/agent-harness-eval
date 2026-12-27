@@ -780,8 +780,8 @@ class Runner(JudgePhase):
         return run_steps(steps)
 
     def _remove_workdir(self, path: Path) -> None:
-        for e in remove_tree(path)[:1]:  # 残っても結果には影響しないので、実行は止めずに知らせる
-            self.opt.log(f"  作業フォルダを消しきれません（{e}）")
+        for f in remove_tree(path)[:1]:  # 残っても結果には影響しないので、実行は止めずに知らせる
+            self.opt.log(f"  作業フォルダを消しきれません（{f}）")
 
     def _log_progress(self, prefix: str, rec: TrialRecord, *, show_cache: bool = True, cost_label: str | None = None) -> None:
         mark = _progress_mark(rec, show_cache=show_cache)

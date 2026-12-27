@@ -51,7 +51,7 @@ class RemoveTree(unittest.TestCase):
         self.lend()
         with self.undeletable(AUTH, PermissionError(errno.EACCES, "denied")):
             (failure,) = isolation.release_home(self.tp, self.logs.append)
-        self.assertEqual(failure.step, "release_home")
+        self.assertEqual(failure.step, f"remove {self.auth}")  # 利用者が消せるよう、場所の全体を出す
         self.assertIsInstance(failure.error, PermissionError)
         self.assertTrue(self.auth.exists())
         self.assertFalse((self.tp.home / "other.txt").exists() or self.tp.tmp.exists())
@@ -76,6 +76,20 @@ class RemoveTree(unittest.TestCase):
         self.assertEqual(len(isolation.release_home(self.tp, self.logs.append)), 1)
         self.assertTrue((moved / ".claude" / AUTH).exists())
 
+    def test_credentials_behind_a_link_are_not_deleted(self):
+        """設定フォルダを本物の設定フォルダへのリンクに差し替えられても、本物の認証ファイルは消さない。"""
+        self.lend()
+        real = self.tmp / "real"
+        real.mkdir()
+        (real / AUTH).write_text("real", encoding="utf-8")
+        shutil.rmtree(self.tp.config_dir)
+        try:
+            self.tp.config_dir.symlink_to(real, target_is_directory=True)
+        except OSError:
+            self.skipTest("リンクを作れない環境")
+        isolation.release_home(self.tp, self.logs.append)
+        self.assertEqual((real / AUTH).read_text(encoding="utf-8"), "real")
+
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "権限で削除が失敗しない環境（Windows・root）")
     def test_unwritable_directories_are_removed(self):
         """solver が書き込み・読み取り不可にしたフォルダ（Go のモジュールキャッシュなど）も、権限を直して消す。"""
@@ -88,6 +102,33 @@ class RemoveTree(unittest.TestCase):
                 x.chmod(mode)
         self.assertEqual(isolation.release_home(self.tp, self.logs.append), [])
         self.assertFalse(self.tp.home.exists())
+
+    def test_recursion_error_is_a_failure_and_credentials_are_gone(self):
+        """とても深いフォルダで rmtree が RecursionError を出しても（3.12 まで）、例外にせず、認証は先に消しておく。"""
+        real = shutil.rmtree
+
+        def rmtree(path, *a, **k):
+            if Path(path) == self.tp.home:
+                raise RecursionError("too deep")
+            return real(path, *a, **k)
+
+        for lent in (True, False):
+            with self.subTest(lent=lent), mock.patch.object(shutil, "rmtree", rmtree):
+                if lent:
+                    self.lend()
+                left = isolation.release_home(self.tp, self.logs.append)
+                self.assertEqual([type(f.error) for f in left], [RecursionError] if lent else [])
+                self.assertFalse(self.auth.exists() or self.tp.tmp.exists())
+        self.assertIn("too deep", self.logs[0])
+
+    def test_interrupt_while_logging_is_not_swallowed(self):
+        with self.undeletable("other.txt", PermissionError(errno.EACCES, "denied")), self.assertRaises(KeyboardInterrupt):
+            isolation.release_home(self.tp, mock.Mock(side_effect=KeyboardInterrupt()))
+
+    def test_a_retry_does_not_start_with_leftovers(self):
+        (self.tp.workdir / "stale.txt").write_text("x", encoding="utf-8")
+        with self.undeletable("stale.txt", PermissionError(errno.EACCES, "denied")), self.assertRaisesRegex(RuntimeError, "stale.txt"):
+            isolation.make_trial_paths(self.tp.root, ".claude")
 
     @unittest.skipIf(os.name == "nt", "POSIX の権限")
     def test_permissions_outside_the_tree_are_not_changed(self):
@@ -143,7 +184,7 @@ class RunnerReportsLeftovers(unittest.TestCase):
         raised, records, logs, spent = self.run_one(lent=True)
         self.assertIsInstance(raised, PermissionError)
         self.assertEqual((len(records), spent), (1, 1.25))
-        self.assertTrue(any("release_home" in x for x in logs), logs)
+        self.assertTrue(any(AUTH in x for x in logs), logs)
 
     def test_other_leftovers_do_not_stop_the_run(self):
         raised, records, logs, spent = self.run_one(lent=False)

@@ -196,7 +196,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <polyline points="830,460 830,494 202,494" class="ln" marker-end="url(#m3)"/><text x="520" y="487" text-anchor="middle" class="t-sm">スコア・各グレーダーの結果</text>
 <rect x="20" y="476" width="180" height="36" rx="6" class="box"/><text x="110" y="499" text-anchor="middle">合否・失敗タグ</text>
 <rect x="20" y="526" width="900" height="34" rx="6" class="acc"/>
-<text x="470" y="548" text-anchor="middle" class="t-acc">後始末：home/ は必ず削除（例外・Ctrl-C でも）／ workdir/ は --keep に従う（既定は不合格だけ残す）</text>
+<text x="470" y="548" text-anchor="middle" class="t-acc">後始末：home/ は削除（例外・Ctrl-C でも。残れば知らせる）／ workdir/ は --keep に従う（既定は不合格だけ残す）</text>
 </svg></div>
 <figcaption>試行レコードはエージェントの種類によらない共通の形です。CLI ごとの出力形式の違いはパースの段階で吸収します。試行の中で行うのはコード判定までです。LLM 判定は判定入力だけを残しておき、全試行のあとにまとめて行います（6 章）。</figcaption>
 </figure>
@@ -224,7 +224,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <text x="745" y="42" text-anchor="middle" class="t-sm">&lt;--out&gt;/…/trials/&lt;タスク&gt;/&lt;プロファイル&gt;/&lt;n&gt;/</text>
 <rect x="630" y="55" width="230" height="110" rx="8" class="acc"/>
 <text x="645" y="76" class="t-b">home/</text><text x="700" y="76" class="t-sm">← HOME・USERPROFILE</text>
-<text x="645" y="94" class="t-acc">試行後に必ず削除</text>
+<text x="645" y="94" class="t-acc">試行後に削除</text>
 <rect x="650" y="105" width="190" height="44" rx="6" class="box"/>
 <text x="745" y="124" text-anchor="middle">.claude/ か .codex/</text><text x="745" y="140" text-anchor="middle" class="t-sm">配布物を install で展開</text>
 <rect x="630" y="185" width="230" height="44" rx="6" class="box"/><text x="745" y="204" text-anchor="middle">workdir/</text><text x="745" y="220" text-anchor="middle" class="t-sm">フィクスチャの複製</text>

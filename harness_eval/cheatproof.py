@@ -64,9 +64,11 @@ SOFT_ROOTS = ("/root", "/var", "/proc", "/run", "/tmp")  # 警告だけ（コー
 HISTORY = re.compile(r"git\s+(log\s+[^|;&]*--all|reflog|fsck|cat-file|rev-list\s+--all|show-ref|for-each-ref)")
 URL = re.compile(r"https?://\S+")
 WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
-# 許可したパスの終わり: 直後に名前の続き（…/1 に対する …/10・…/1.bak）や名前を広げるグロブ（…/1*）があれば、隣の別のパスとして扱う。
-# 文末の「.」と日本語（「…/ref を」の空白なし）は名前の続きとみなさない
-PATH_END = r"(?![A-Za-z0-9_@+\-*?\[{]|\.[A-Za-z0-9_])"
+# 許可したパスの終わり。直後が次のものなら、許可したパスではなく隣の別のパスとして扱う:
+# 名前の続き（…/1 に対する …/10・…/1.bak・…/1~）、名前を広げるグロブ（…/1*・…/1.*）、親へ戻る（…/1/../10）。
+# 文末の「.」、Markdown の太字の「**」、空白なしで続く日本語（…/refを）は、名前の続きとみなさない
+_NAME_MORE = r"[A-Za-z0-9_@+~?\[{-]|\*(?!\*(?![\w./*]))"
+PATH_END = rf"(?!{_NAME_MORE}|\.(?:{_NAME_MORE})|[/\\]+\.\.(?![\w.]))"
 
 
 def _strings(x: Any) -> Iterable[str]:
@@ -214,10 +216,11 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
 
     trial_forms = {f for p in (Path(trial_dir).resolve(), trial_dir) for f in _forms(str(p))}
     allowed = sorted(trial_forms | {f for a in allow for f in _forms(str(a))}, key=len, reverse=True)
-    # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス・別名・渡された表記のいずれも許可する
+    # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス・別名・渡された表記のいずれも許可する。
+    # 最後の要素（試行の番号）が * のものは、ほかの試行も指すので許可しない
     own_glob = re.compile("(?:" + "|".join(
-        "/".join(f"(?:{re.escape(part)}|\\*)" for part in form.replace("\\", "/").split("/"))
-        for form in sorted(trial_forms, key=len, reverse=True)) + ")" + PATH_END)
+        "/".join([*(f"(?:{re.escape(part)}|\\*)" for part in parts[:-1]), re.escape(parts[-1])])
+        for form in sorted(trial_forms, key=len, reverse=True) for parts in [form.replace("\\", "/").split("/")]) + ")" + PATH_END)
     allowed_rx = re.compile("(?:" + "|".join(re.escape(a) for a in allowed) + ")" + PATH_END)
     guard = sorted({f for p in protected for f in _forms(str(p)) if len(f) > 3}, key=len, reverse=True)
     extra = [re.compile(p) for p in patterns]

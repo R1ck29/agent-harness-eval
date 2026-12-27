@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from . import credentials
-from .cleanup import Failure, log_each
+from .cleanup import Failure, fatal, log_each
 from .problems import ENV as PROBLEM_REPORT_ENV
 from .spec import ROUTE_VARS, Profile
 
@@ -186,8 +186,9 @@ class TrialPaths:
 
 
 def make_trial_paths(root: Path, config_dirname: str) -> TrialPaths:
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
+    left = remove_tree(root)  # 再試行では、前の試行の残りがある
+    if left:  # 残ったまま始めると、前の試行のファイルが混ざる
+        raise RuntimeError(f"前の試行のフォルダを消せないため、試行を始められません（{left[0]}）")
     home = root / "home"
     cfg = home / config_dirname
     wd = root / "workdir"
@@ -246,59 +247,86 @@ def copy_credentials(agent: str, tp: TrialPaths) -> None:
         tp.lent.append(lent)
 
 
+def _is_link(p: str) -> bool:
+    """リンクか。Windows の junction（reparse point）も含む（os.path.islink はリンクと見なさない）。"""
+    st = os.lstat(p)
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+
 def _make_deletable(path: Path) -> None:
     """path の下を消せる権限にする（リンクはたどらない）。solver が書き込み不可にしたフォルダ（Go のモジュールキャッシュなど）があると、
     中身を消せない。Windows では読み取り専用のファイルも消せない。"""
-    def allow(p: str) -> None:
+    def allow(p: str) -> bool:
         try:
-            if not os.path.islink(p):
-                os.chmod(p, stat.S_IRWXU)
+            if _is_link(p):
+                return False
+            os.chmod(p, stat.S_IRWXU)
         except OSError:
             pass  # 直せなければ、次の削除の失敗として残る
+        return True
 
-    allow(str(path))
+    if not allow(str(path)):
+        return
     for d, dirs, files in os.walk(path):  # 上から順に、フォルダは中を読む前に直す
-        for name in dirs + (files if os.name == "nt" else []):
+        dirs[:] = [name for name in dirs if allow(os.path.join(d, name))]
+        for name in files if os.name == "nt" else ():
             allow(os.path.join(d, name))
 
 
-def remove_tree(path: Path) -> list[OSError]:
-    """path を消す。途中で消せないものがあっても残りを消し、権限が原因なら直してもう一度消す。それでも残ったら、消せなかった理由を返す。"""
-    errors: list[OSError] = []
+def remove_tree(path: Path) -> list[Failure]:
+    """path を消す。途中で消せないものがあっても残りを消し、権限が原因なら直してもう一度消す。それでも残ったら、消せなかった場所と理由を返す。"""
+    failures: list[Failure] = []
 
-    def failed(_func, _path, exc) -> None:
-        errors.append(exc if isinstance(exc, OSError) else exc[1])  # onerror は (型, 例外, traceback) を渡す
+    def failed(_func, where, exc) -> None:
+        failures.append(Failure(f"remove {where}", exc if isinstance(exc, OSError) else exc[1]))  # onerror は (型, 例外, traceback) を渡す
 
     handler: dict[str, Any] = {"onexc" if sys.version_info >= (3, 12) else "onerror": failed}
     for retry in (False, True):
         if not os.path.lexists(path):
             return []
-        if retry:
-            _make_deletable(path)
-        errors.clear()
-        shutil.rmtree(path, **handler)
-    return (errors or [OSError(errno.ENOTEMPTY, "消したあとも残っています", str(path))]) if os.path.lexists(path) else []
+        failures.clear()
+        try:
+            if retry:
+                _make_deletable(path)
+            shutil.rmtree(path, **handler)
+        except RecursionError as e:  # 3.12 までの rmtree は再帰なので、とても深いフォルダで出る（OSError ではなく handler に渡らない）
+            failures.append(Failure(f"remove {path}", e))
+    return (failures or [Failure(f"remove {path}", OSError(errno.ENOTEMPTY, "消したあとも残っています"))]) if os.path.lexists(path) else []
 
 
 def release_home(tp: TrialPaths, log: Callable[[str], object] | None = None) -> list[Failure]:
     """試行の一時ホームと一時フォルダを消す。複製した認証は捨てるだけ（本物へは書き戻さない。solver が書ける複製を本物へ戻すと、
     solver が本物のログインを書き換えられるため）。消せずに残ったとき、認証を複製した試行なら失敗を返し（複製が残りうる。solver は
     名前を変えられるので、元の名前の有無では判断しない）、そうでなければログに残すだけにする（結果には影響しない）。"""
-    lent = bool(tp.lent)
-    tp.lent.clear()
-    failures = [Failure("release_home", e) for d in (tp.home, tp.tmp) if d is not None for e in remove_tree(d)[:1]]
+    lent, tp.lent = tp.lent, []
+    for x in lent:  # 木の途中で削除が止まっても残らないよう、複製した認証は先に消す（失敗は下の remove_tree の失敗になる）
+        try:
+            real = os.path.join(os.path.realpath(tp.root), os.path.relpath(x.dst.parent, tp.root))
+            if os.path.realpath(x.dst.parent) == real:  # 途中のフォルダをリンクに差し替えられていたら、その先（本物の認証など）は消さない
+                os.unlink(x.dst)
+        except (OSError, ValueError):
+            pass
+    failures = [f for d in (tp.home, tp.tmp) if d is not None for f in remove_tree(d)[:1]]
     if lent:
         return failures
     if log is not None:
-        log_each(failures, log, "  一時ホームを消しきれません（{}）")  # ログの失敗で、確定前の費用や結果を失わせない
+        _tell(failures, log, "  一時ホームを消しきれません（{}）")
     return []
+
+
+def _tell(failures: list[Failure], log: Callable[[str], object], message: str) -> None:
+    """失敗を知らせる。ログの失敗は、確定前の費用や結果を失わせないよう捨てる（中断 Ctrl-C だけは出す）。"""
+    for f in fatal(log_each(failures, log, message)):
+        raise f.error
 
 
 def discard_home(tp: TrialPaths, log: Callable[[str], object]) -> None:
     """試行の外（判定・harvest・改善役）の一時ホームと作業フォルダを消す。呼び出しの費用がまだ確定していないことがあるので、消せなくても
     例外は出さず、複製した認証が残りうることを知らせる。"""
-    log_each(release_home(tp, log), log, "警告: 複製した認証ファイルが残っている可能性があります。確かめて消してください（{}）")
-    shutil.rmtree(tp.root, ignore_errors=True)
+    try:
+        _tell(release_home(tp, log), log, "警告: 複製した認証ファイルが残っている可能性があります。確かめて消してください（{}）")
+    finally:
+        remove_tree(tp.root)
 
 
 # ---------------------------------------------------------------- 隔離（bubblewrap）
