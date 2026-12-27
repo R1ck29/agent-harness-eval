@@ -68,15 +68,16 @@ WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
 # 区切り（…/1/…。ただし親へ戻る要素 …/1/../10 は除く。.. のあとが区切りかパスの終わりのときだけ親へ戻る要素とみなし、
 # …/1/..-notes・…/1/..,notes は中の名前）、パスの終わり（空白・引用符・シェルの記号・文末。「:」は直後が空白か文末のとき）、
 # 文章の句読点や日本語のあとのパスの終わり（文末の「.」・「, 」・…/refを見る）、
-# PATH の値の中の区切りの「:」（PATH=…/1:$PATH。ほかの「:」は名前の文字。判定は _erase）。
+# PATH の値の中の区切りの「:」（PATH=…/1:$PATH。ほかの「:」は名前の文字。先に _split_path_lists で空白にする）。
 # それ以外の文字が続けば（…/10・…/1.bak・…/1./・…/1=x・…/1:x/・…/1?・…/1é/・…/1]/・…/1*・…/1**・…/1秘密/…）、隣の別のパスとして扱う。
 # 太字の「**」は、パスの直前にも「**」があるとき（**…/1** の閉じ）だけ、パスの終わりとみなす
 _TERM = r"$|[\s\"'`;|&()<>]|:(?=\s|$)"
 _PROSE = r"[.,!。、，．！？\u3040-\u30ff\u3400-\u9fff\uff01-\uff60]"
 _UP = r"[/\\]+\.\.(?=$|[/\\\s\"'`;|&()<>])"
-_STRICT_END = rf"(?:(?=[/\\])(?!{_UP})|(?={_PROSE}*(?:{_TERM}))|(?=(?P<colon>:)))"
+_STRICT_END = rf"(?:(?=[/\\])(?!{_UP})|(?={_PROSE}*(?:{_TERM})))"
 # PATH の値（PATH=…・PYTHONPATH=… などの代入の値の中）。この中の「:」だけを区切りとみなす
-_PATH_LIST = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?\w*PATH=[^\s;&|]*$")
+# 代入の値は、空白・引用符・シェルの記号（; & | < > ( ) `）の手前まで
+_PATH_LIST = re.compile(r"(?<![\w$])(\w*PATH=)([^\s\"'`;&|<>()]*)")
 # md は、パスの直前の「**」を捕まえる名前付きグループ。PATH_START と PATH_END は組で使う
 PATH_START = r"(?P<md>\*\*)?"
 PATH_END = rf"(?:(?(md)(?=\.?\*\*(?![\w./*\\]))|(?!))|{_STRICT_END})"
@@ -103,13 +104,14 @@ def _allow_forms(p: str) -> list[str]:
     return _forms(p)
 
 
+def _split_path_lists(text: str) -> str:
+    """PATH=…・PYTHONPATH=… などの代入の値の中の「:」を空白にする（区切りの「:」のあとを別のパスとして調べるため）。
+    ほかの場所の「:」は名前の文字のまま残す。"""
+    return _PATH_LIST.sub(lambda m: m.group(1) + m.group(2).replace(":", " "), text)
+
+
 def _erase(m: re.Match[str]) -> str:
-    """許可したパスの一致を <ALLOWED> にする（直前の太字の「**」は残す）。
-    「:」で終わる一致は、PATH の値の中（PATH=…:…）のときだけ消し、ほかは名前の続きとみなして残す。"""
-    if m.group("colon") is not None:
-        line = m.string[m.string.rfind("\n", 0, m.start()) + 1:m.start()]
-        if not _PATH_LIST.search(line):
-            return m.group(0)
+    """許可したパスの一致を <ALLOWED> にする（直前の太字の「**」は残す）。"""
     return (m.group("md") or "") + "<ALLOWED>"
 
 
@@ -297,7 +299,7 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
             if is_path:
                 parts.append(_strict_allowed(text, allowed_norm) or text)
             else:
-                text = allowed_rx.sub(_erase, text)
+                text = allowed_rx.sub(_erase, _split_path_lists(text))
                 parts.append(own_glob.sub(_erase, text))  # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの
         s = "\n".join(parts)
         for g in guard:

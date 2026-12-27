@@ -129,13 +129,13 @@ class LeakCheck(unittest.TestCase):
                         f"ls -R {td}**", f"ls {td}** | head", f"cat {td}..bak/answer", f"cat {td}/..",
                         f"cat {td}./answer", f"cat {td}=x/answer", f"cat {td},x/answer",
                         f"cat {td}é/answer", f"cat {td}]/answer", f"cat {td}}}/answer", f"cat {td}秘密/answer",
-                        f"ls -R {td}?", f"ls {td}? | head", f"cat {td}:x/answer"):
+                        f"ls -R {td}?", f"ls {td}? | head", f"cat {td}:x/answer", f"PATH=/bin <{td}:x/answer cat", f"PATH=/bin<{td}:x/answer cat"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
                 # 一時フォルダが /home や /mnt の下なら outside_path も出る（正しい検出）。protected_path があることを見る
                 self.assertEqual(r["status"], "INVALID", r)
                 self.assertIn("protected_path", [h["kind"] for h in r["hits"]], r)
-        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f"PYTHONPATH={td}:/usr/lib make", f"ls {td}: done",
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f"PYTHONPATH={td}:/usr/lib make", f"ls {td}: done", f"/bin/bash -lc 'PATH={td}:/usr/bin make'", f"/bin/bash -lc \"PATH={td}:/usr/bin make\"", f"export PATH=/usr/bin:{td}",
                         f"cat {out.as_posix()}/*/1/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
@@ -151,6 +151,7 @@ class LeakCheck(unittest.TestCase):
                 r = self.check(call("Read", {"file_path": f"/srv/data/{name}"}), allow=[ref])
                 self.assertEqual(r["status"], status, r)
 
+    @unittest.skipIf(os.name == "nt", "Windows では \\ は区切り")
     def test_backslash_in_a_posix_path_field_is_a_name_character(self):
         """POSIX では \\ は名前の文字。/srv/data\\ref/answer は /srv/data/ref の中ではない。"""
         r = self.check(call("Read", {"file_path": "/srv/data\\ref/answer"}), allow=[Path("/srv/data/ref")])
@@ -187,6 +188,16 @@ class LeakCheck(unittest.TestCase):
         """長い許可パスの隣でも、短い許可パスの中なら許可する。"""
         r = self.check(call("Read", {"file_path": "/srv/data/ref-answers/a"}), allow=[Path("/srv/data"), Path("/srv/data/ref")])
         self.assertEqual(r["status"], "clean", r)
+        r = self.check(call("Bash", {"command": "cat /srv/data/public/ref:answers/a"}), protected=[Path("/srv/data")],
+                       allow=[Path("/srv/data/public"), Path("/srv/data/public/ref")])
+        self.assertEqual(r["status"], "clean", r)
+
+    def test_path_lists_scale_linearly(self):
+        """PATH の値の「:」の扱いは、入力の長さに比例する時間で終わる。"""
+        cmd = "PATH=/usr/bin" + " /srv/data/ref:x" * 8000
+        t0 = time.perf_counter()
+        self.check(call("Bash", {"command": cmd}), allow=[Path("/srv/data/ref")])
+        self.assertLess(time.perf_counter() - t0, 2.0)
 
     def test_real_home_invalid(self):
         r = self.check(call("Bash", {"command": "cat /home/box/.config/gh/hosts.yml"}))
