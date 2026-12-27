@@ -130,7 +130,7 @@ class LeakCheck(unittest.TestCase):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
                 self.assertEqual((r["status"], [h["kind"] for h in r["hits"]]), ("INVALID", ["protected_path"]), r)
         for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden",
-                        f"cat {out}/*/1/answer"):
+                        f"cat {out.as_posix()}/*/1/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
                 self.assertEqual(r["status"], "clean", r)
