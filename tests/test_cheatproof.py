@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 from harness_eval import credentials
@@ -126,13 +126,14 @@ class LeakCheck(unittest.TestCase):
         (td / "workdir").mkdir(parents=True)
         for command in (f"cat {td}0/answer", f"cat {td}.bak/answer", f"cat {td}-old/answer", f"cat {td}*/answer", f"cat {out}/*/10/answer",
                         f"cat {td}.*/answer", f"cat {td}~/answer", f"cat {td}**/answer", f"cat {td}/../10/answer", f"cat {out}/p/*/answer",
-                        f"ls -R {td}**", f"ls {td}** | head", f"cat {td}..bak/answer", f"cat {td}/.."):
+                        f"ls -R {td}**", f"ls {td}** | head", f"cat {td}..bak/answer", f"cat {td}/..",
+                        f"cat {td}./answer", f"cat {td}=x/answer", f"cat {td},x/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
                 # 一時フォルダが /home や /mnt の下なら outside_path も出る（正しい検出）。protected_path があることを見る
                 self.assertEqual(r["status"], "INVALID", r)
                 self.assertIn("protected_path", [h["kind"] for h in r["hits"]], r)
-        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes",
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd",
                         f"cat {out.as_posix()}/*/1/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
@@ -143,9 +144,22 @@ class LeakCheck(unittest.TestCase):
         ref = Path("/srv/data/ref")
         for name, status in (("ref/a.csv", "clean"), ("ref", "clean"), ("ref-answers/a.csv", "INVALID"), ("ref.csv", "INVALID"), ("ref2", "INVALID"),
                              ("ref..bak/a", "INVALID"), ("ref秘密/a", "INVALID"), ("ref/..-notes", "clean"), ("ref/..+notes", "clean"),
-                             ("ref/..hidden", "clean"), ("ref/../ref2/a", "INVALID")):
+                             ("ref/..hidden", "clean"), ("ref/../ref2/a", "INVALID"), ("ref./a", "INVALID"), ("ref=answers/a", "INVALID")):
             with self.subTest(name=name):
                 r = self.check(call("Read", {"file_path": f"/srv/data/{name}"}), allow=[ref])
+                self.assertEqual(r["status"], status, r)
+
+    def test_backslash_in_a_posix_path_field_is_a_name_character(self):
+        """POSIX では \\ は名前の文字。/srv/data\\ref/answer は /srv/data/ref の中ではない。"""
+        r = self.check(call("Read", {"file_path": "/srv/data\\ref/answer"}), allow=[Path("/srv/data/ref")])
+        self.assertEqual(r["status"], "INVALID", r)
+
+    def test_windows_path_field_keeps_backslashes_for_task_patterns(self):
+        """Windows の書き方のパスの項目は、許可した部分だけを消し、残りの \\ はそのまま（タスクの patterns が見つけられる）。"""
+        td = PureWindowsPath(r"C:\runs\p\1")
+        for value, status in ((r"C:\runs\p\1\workdir\answers\expected.txt", "INVALID"), (r"C:\runs\p\1\workdir\src\a.py", "clean")):
+            with self.subTest(value=value):
+                r = leak_check([call("Read", {"file_path": value})], "", td, patterns=[r"answers\\expected\.txt"])
                 self.assertEqual(r["status"], status, r)
 
     def test_nested_allowed_paths_fall_back_to_the_parent(self):

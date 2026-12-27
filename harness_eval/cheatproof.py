@@ -65,13 +65,13 @@ HISTORY = re.compile(r"git\s+(log\s+[^|;&]*--all|reflog|fsck|cat-file|rev-list\s
 URL = re.compile(r"https?://\S+")
 WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
 # 許可したパスの終わり。直後が次のものなら、許可したパスではなく隣の別のパスとして扱う:
-# 名前の続き（…/1 に対する …/10・…/1.bak・…/1..bak・…/1~）、名前を広げるグロブ（…/1*・…/1**・…/1.*）、
-# 親へ戻る要素（…/1/../10。.. のあとが区切りかパスの終わりのときだけ。…/1/..-notes は中の名前）。
-# 文末の「.」と、空白なしで続く日本語（…/refを）は、名前の続きとみなさない。
+# 名前の続き（…/1 に対する …/10・…/1.bak・…/1..bak・…/1./・…/1=x・…/1,x・…/1~）、名前を広げるグロブ（…/1*・…/1**・…/1.*）、
+# 親へ戻る要素（…/1/../10。.. のあとが区切りかパスの終わりのときだけ。…/1/..-notes・…/1/..,notes は中の名前）。
+# 文末の「.」・「,」と、空白なしで続く日本語（…/refを）は、名前の続きとみなさない。
 # 太字の「**」は、パスの直前にも「**」があるとき（**…/1** の閉じ）だけ、名前の続きとみなさない
-_NAME_MORE = r"[A-Za-z0-9_@+~?\[{*-]"
-_UP = r"[/\\]+\.\.(?=$|[/\\\s\"'`;|&()<>,])"
-_STRICT_END = rf"(?!{_NAME_MORE}|\.+(?:{_NAME_MORE})|{_UP})"
+_NAME_MORE = r"[A-Za-z0-9_@+~?\[{*=%#!^-]|,(?=[^\s])"
+_UP = r"[/\\]+\.\.(?=$|[/\\\s\"'`;|&()<>])"
+_STRICT_END = rf"(?!{_NAME_MORE}|\.+(?:{_NAME_MORE}|[/\\])|{_UP})"
 # md は、パスの直前の「**」を捕まえる名前付きグループ。PATH_START と PATH_END は組で使う
 PATH_START = r"(?P<md>\*\*)?"
 PATH_END = rf"(?:(?(md)(?=\.?\*\*(?![\w./*\\]))|(?!))|{_STRICT_END})"
@@ -82,14 +82,16 @@ _UP_PART = re.compile(r"(^|/)\.\.(/|$)")
 
 def _strict_allowed(value: str, allowed: list[str]) -> str | None:
     """パスの項目の値が、許可したパスそのものかその中なら、許可した部分を <ALLOWED> にしたもの。違えば None。
-    allowed は _norm_path 済み・長い順。親へ戻る要素（..）を含むものは許可しない。"""
-    v = value.replace("\\", "/")
+    allowed は _norm_path 済み・長い順。親へ戻る要素（..）を含むものは許可しない。
+    \\ を区切りとみなすのは Windows の書き方（C:\\… や \\\\…）のときだけ（POSIX では \\ は名前の文字）。
+    残りの部分は元の書き方のまま返す（タスクの patterns が \\ 区切りを探せるように）。"""
+    windows = bool(re.match(r"^(?:[A-Za-z]:[/\\]|\\\\)", value))
+    v = value.replace("\\", "/") if windows else value
     for a in allowed:
         if v == a or v.startswith(a + "/"):
-            rest = v[len(a):]
-            if _UP_PART.search(rest):
+            if _UP_PART.search(v[len(a):]):
                 return None
-            return "<ALLOWED>" + rest
+            return "<ALLOWED>" + value[len(a):]
     return None
 
 
