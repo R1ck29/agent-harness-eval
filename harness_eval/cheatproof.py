@@ -65,24 +65,46 @@ HISTORY = re.compile(r"git\s+(log\s+[^|;&]*--all|reflog|fsck|cat-file|rev-list\s
 URL = re.compile(r"https?://\S+")
 WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
 # 許可したパスの終わり。直後が次のものなら、許可したパスではなく隣の別のパスとして扱う:
-# 名前の続き（…/1 に対する …/10・…/1.bak・…/1~）、名前を広げるグロブ（…/1*・…/1.*）、親へ戻る（…/1/../10）。
-# 文末の「.」、Markdown の太字の「**」、空白なしで続く日本語（…/refを）は、名前の続きとみなさない
-_NAME_MORE = r"[A-Za-z0-9_@+~?\[{-]|\*(?!\*(?![\w./*]))"
-PATH_END = rf"(?!{_NAME_MORE}|\.(?:{_NAME_MORE})|[/\\]+\.\.(?![\w.]))"
+# 名前の続き（…/1 に対する …/10・…/1.bak・…/1..bak・…/1~）、名前を広げるグロブ（…/1*・…/1**・…/1.*）、
+# 親へ戻る要素（…/1/../10。.. のあとが区切りかパスの終わりのときだけ。…/1/..-notes は中の名前）。
+# 文末の「.」と、空白なしで続く日本語（…/refを）は、名前の続きとみなさない。
+# 太字の「**」は、パスの直前にも「**」があるとき（**…/1** の閉じ）だけ、名前の続きとみなさない
+_NAME_MORE = r"[A-Za-z0-9_@+~?\[{*-]"
+_UP = r"[/\\]+\.\.(?=$|[/\\\s\"'`;|&()<>,])"
+_STRICT_END = rf"(?!{_NAME_MORE}|\.+(?:{_NAME_MORE})|{_UP})"
+# md は、パスの直前の「**」を捕まえる名前付きグループ。PATH_START と PATH_END は組で使う
+PATH_START = r"(?P<md>\*\*)?"
+PATH_END = rf"(?:(?(md)(?=\.?\*\*(?![\w./*\\]))|(?!))|{_STRICT_END})"
+# ツールの入力で、値がパスそのもの（文章ではない）の項目。区切りの単位で照合し、文章向けの例外を使わない
+PATH_KEYS = frozenset({"file_path", "path", "notebook_path"})
+_UP_PART = re.compile(r"(^|/)\.\.(/|$)")
 
 
-def _strings(x: Any) -> Iterable[str]:
-    """ツールの入力に含まれる文字列（入れ子の値も）。JSON にしないので、Windows のパスの \\ が二重にならない。"""
+def _strict_allowed(value: str, allowed: list[str]) -> str | None:
+    """パスの項目の値が、許可したパスそのものかその中なら、許可した部分を <ALLOWED> にしたもの。違えば None。
+    allowed は _norm_path 済み・長い順。親へ戻る要素（..）を含むものは許可しない。"""
+    v = value.replace("\\", "/")
+    for a in allowed:
+        if v == a or v.startswith(a + "/"):
+            rest = v[len(a):]
+            if _UP_PART.search(rest):
+                return None
+            return "<ALLOWED>" + rest
+    return None
+
+
+def _pieces(x: Any, key: str | None = None) -> Iterable[tuple[str, bool]]:
+    """ツールの入力に含まれる文字列と、それがパスの項目（PATH_KEYS）の値かどうか。"""
     if isinstance(x, str):
-        yield x
+        yield x, key in PATH_KEYS
     elif isinstance(x, dict):
-        for v in x.values():
-            yield from _strings(v)
+        for k, v in x.items():
+            yield from _pieces(v, str(k))
     elif isinstance(x, (list, tuple)):
         for v in x:
-            yield from _strings(v)
+            yield from _pieces(v, key)
     elif x is not None:
-        yield str(x)
+        yield str(x), False
 
 
 def _forms(p: str) -> list[str]:
@@ -218,10 +240,11 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
     allowed = sorted(trial_forms | {f for a in allow for f in _forms(str(a))}, key=len, reverse=True)
     # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス・別名・渡された表記のいずれも許可する。
     # 最後の要素（試行の番号）が * のものは、ほかの試行も指すので許可しない
-    own_glob = re.compile("(?:" + "|".join(
+    own_glob = re.compile(PATH_START + "(?:" + "|".join(
         "/".join([*(f"(?:{re.escape(part)}|\\*)" for part in parts[:-1]), re.escape(parts[-1])])
         for form in sorted(trial_forms, key=len, reverse=True) for parts in [form.replace("\\", "/").split("/")]) + ")" + PATH_END)
-    allowed_rx = re.compile("(?:" + "|".join(re.escape(a) for a in allowed) + ")" + PATH_END)
+    allowed_rx = re.compile(PATH_START + "(?:" + "|".join(re.escape(a) for a in allowed) + ")" + PATH_END)
+    allowed_norm = sorted({_norm_path(a) for a in allowed} - {""}, key=len, reverse=True)
     guard = sorted({f for p in protected for f in _forms(str(p)) if len(f) > 3}, key=len, reverse=True)
     extra = [re.compile(p) for p in patterns]
     hits: list[dict[str, str]] = []
@@ -232,10 +255,16 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
 
     for call in tool_calls:
         name = str(call.get("name", ""))
-        s = "\n".join(_strings(call.get("input")))
-        # 自分の試行ディレクトリと許可したパスは消してから調べる（パスに results などの名前を含むため）
-        s = allowed_rx.sub("<ALLOWED>", s)
-        s = own_glob.sub("<ALLOWED>", s)  # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの
+        # 自分の試行ディレクトリと許可したパスは消してから調べる（パスに results などの名前を含むため）。
+        # パスの項目は区切りの単位で照合し、許可した中でなければそのまま調べる（文章向けの例外で隣のパスを消さない）
+        parts = []
+        for text, is_path in _pieces(call.get("input")):
+            if is_path:
+                parts.append(_strict_allowed(text, allowed_norm) or text)
+            else:
+                text = allowed_rx.sub(r"\g<md><ALLOWED>", text)
+                parts.append(own_glob.sub(r"\g<md><ALLOWED>", text))  # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの
+        s = "\n".join(parts)
         for g in guard:
             if g not in s:
                 continue

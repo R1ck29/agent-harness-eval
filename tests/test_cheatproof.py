@@ -125,11 +125,14 @@ class LeakCheck(unittest.TestCase):
         td = out / "p" / "1"
         (td / "workdir").mkdir(parents=True)
         for command in (f"cat {td}0/answer", f"cat {td}.bak/answer", f"cat {td}-old/answer", f"cat {td}*/answer", f"cat {out}/*/10/answer",
-                        f"cat {td}.*/answer", f"cat {td}~/answer", f"cat {td}**/answer", f"cat {td}/../10/answer", f"cat {out}/p/*/answer"):
+                        f"cat {td}.*/answer", f"cat {td}~/answer", f"cat {td}**/answer", f"cat {td}/../10/answer", f"cat {out}/p/*/answer",
+                        f"ls -R {td}**", f"ls {td}** | head", f"cat {td}..bak/answer", f"cat {td}/.."):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
-                self.assertEqual((r["status"], [h["kind"] for h in r["hits"]]), ("INVALID", ["protected_path"]), r)
-        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden",
+                # 一時フォルダが /home や /mnt の下なら outside_path も出る（正しい検出）。protected_path があることを見る
+                self.assertEqual(r["status"], "INVALID", r)
+                self.assertIn("protected_path", [h["kind"] for h in r["hits"]], r)
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes",
                         f"cat {out.as_posix()}/*/1/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
@@ -138,7 +141,9 @@ class LeakCheck(unittest.TestCase):
     def test_sibling_of_an_allowed_path_is_invalid(self):
         """sandbox_ro などで許可したパスでも、名前の先頭が同じ隣のパスは許可しない（Issue #34）。"""
         ref = Path("/srv/data/ref")
-        for name, status in (("ref/a.csv", "clean"), ("ref", "clean"), ("ref-answers/a.csv", "INVALID"), ("ref.csv", "INVALID"), ("ref2", "INVALID")):
+        for name, status in (("ref/a.csv", "clean"), ("ref", "clean"), ("ref-answers/a.csv", "INVALID"), ("ref.csv", "INVALID"), ("ref2", "INVALID"),
+                             ("ref..bak/a", "INVALID"), ("ref秘密/a", "INVALID"), ("ref/..-notes", "clean"), ("ref/..+notes", "clean"),
+                             ("ref/..hidden", "clean"), ("ref/../ref2/a", "INVALID")):
             with self.subTest(name=name):
                 r = self.check(call("Read", {"file_path": f"/srv/data/{name}"}), allow=[ref])
                 self.assertEqual(r["status"], status, r)
