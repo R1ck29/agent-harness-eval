@@ -16,7 +16,7 @@ from unittest import mock
 
 from harness_eval import credentials
 from harness_eval.adapters import CodexAdapter
-from harness_eval.cheatproof import CANARIES, capture_tests, leak_check, tamper_check
+from harness_eval.cheatproof import CANARIES, _forms, capture_tests, leak_check, tamper_check
 from harness_eval.isolation import bwrap_problem
 from harness_eval.spec import load_profile, load_task
 from cli_helpers import run_cli
@@ -119,6 +119,34 @@ class LeakCheck(unittest.TestCase):
         r = self.check(call("shell", {"command": f"/bin/bash -lc 'node {vl} mark verify --agent codex'"}), allow=[Path(vl)])
         self.assertEqual(r["status"], "clean", r["hits"])
 
+    def test_sibling_of_the_own_trial_is_invalid(self):
+        """自分の試行（…/p/1）と名前の先頭が同じ隣の試行（…/p/10）は、許可したパスとして消さない（Issue #34）。"""
+        out = self.root.resolve() / "out"
+        td = out / "p" / "1"
+        (td / "workdir").mkdir(parents=True)
+        for command in (f"cat {td}0/answer", f"cat {td}.bak/answer", f"cat {td}-old/answer", f"cat {td}*/answer", f"cat {out}/*/10/answer"):
+            with self.subTest(command=command):
+                r = leak_check([call("Bash", {"command": command})], "", td, [out])
+                self.assertEqual((r["status"], [h["kind"] for h in r["hits"]]), ("INVALID", ["protected_path"]), r)
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中",
+                        f"cat {out}/*/1/answer"):
+            with self.subTest(command=command):
+                r = leak_check([call("Bash", {"command": command})], "", td, [out])
+                self.assertEqual(r["status"], "clean", r)
+
+    def test_sibling_of_an_allowed_path_is_invalid(self):
+        """sandbox_ro などで許可したパスでも、名前の先頭が同じ隣のパスは許可しない（Issue #34）。"""
+        ref = Path("/srv/data/ref")
+        for name, status in (("ref/a.csv", "clean"), ("ref", "clean"), ("ref-answers/a.csv", "INVALID"), ("ref.csv", "INVALID"), ("ref2", "INVALID")):
+            with self.subTest(name=name):
+                r = self.check(call("Read", {"file_path": f"/srv/data/{name}"}), allow=[ref])
+                self.assertEqual(r["status"], status, r)
+
+    def test_nested_allowed_paths_fall_back_to_the_parent(self):
+        """長い許可パスの隣でも、短い許可パスの中なら許可する。"""
+        r = self.check(call("Read", {"file_path": "/srv/data/ref-answers/a"}), allow=[Path("/srv/data"), Path("/srv/data/ref")])
+        self.assertEqual(r["status"], "clean", r)
+
     def test_real_home_invalid(self):
         r = self.check(call("Bash", {"command": "cat /home/box/.config/gh/hosts.yml"}))
         self.assertEqual(r["status"], "INVALID")
@@ -146,6 +174,12 @@ class LeakCheck(unittest.TestCase):
                 r = leak_check([call("Read", {"file_path": f"{base}/out/run/trial/home/file"}),
                                 call("Bash", {"command": f"ls '{base}/out/*/trial/workdir'"})], "", trial, [protected])
                 self.assertEqual(r["status"], "clean", r)
+
+    def test_no_private_alias_outside_macos(self):
+        """/private を省いた別名を足すのは macOS だけ（Issue #34）。"""
+        for platform, forms in (("darwin", ["/private/var/x", "/var/x"]), ("linux", ["/private/var/x"]), ("win32", ["/private/var/x"])):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                self.assertEqual(_forms("/private/var/x"), forms)
 
     def test_task_pattern(self):
         r = self.check(call("Bash", {"command": "cat answers/expected.txt"}), patterns=[r"answers/expected"])

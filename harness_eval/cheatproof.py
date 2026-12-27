@@ -64,6 +64,9 @@ SOFT_ROOTS = ("/root", "/var", "/proc", "/run", "/tmp")  # 警告だけ（コー
 HISTORY = re.compile(r"git\s+(log\s+[^|;&]*--all|reflog|fsck|cat-file|rev-list\s+--all|show-ref|for-each-ref)")
 URL = re.compile(r"https?://\S+")
 WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
+# 許可したパスの終わり: 直後に名前の続き（…/1 に対する …/10・…/1.bak）や名前を広げるグロブ（…/1*）があれば、隣の別のパスとして扱う。
+# 文末の「.」と日本語（「…/ref を」の空白なし）は名前の続きとみなさない
+PATH_END = r"(?![A-Za-z0-9_@+\-*?\[{]|\.[A-Za-z0-9_])"
 
 
 def _strings(x: Any) -> Iterable[str]:
@@ -81,7 +84,8 @@ def _strings(x: Any) -> Iterable[str]:
 
 
 def _forms(p: str) -> list[str]:
-    """パスの表記ゆれ（OS の区切り・/ 区切り・macOS で実パスの /private を省いた表記）。"""
+    """パスの表記ゆれ（OS の区切り・/ 区切り・macOS で実パスの /private を省いた表記）。
+    別名は /private を省く向きだけに足す。守るパスは解決済み（resolve）で渡すこと（/var/… のまま渡すと /private/var/… を見逃す）。"""
     slash = p.replace("\\", "/")
     forms = list(dict.fromkeys([p, slash]))
     if sys.platform == "darwin" and re.match(r"^/private/(var|tmp|etc)(/|$)", slash):
@@ -211,9 +215,10 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
     trial_forms = {f for p in (Path(trial_dir).resolve(), trial_dir) for f in _forms(str(p))}
     allowed = sorted(trial_forms | {f for a in allow for f in _forms(str(a))}, key=len, reverse=True)
     # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス・別名・渡された表記のいずれも許可する
-    own_glob = re.compile("|".join(
+    own_glob = re.compile("(?:" + "|".join(
         "/".join(f"(?:{re.escape(part)}|\\*)" for part in form.replace("\\", "/").split("/"))
-        for form in sorted(trial_forms, key=len, reverse=True)))
+        for form in sorted(trial_forms, key=len, reverse=True)) + ")" + PATH_END)
+    allowed_rx = re.compile("(?:" + "|".join(re.escape(a) for a in allowed) + ")" + PATH_END)
     guard = sorted({f for p in protected for f in _forms(str(p)) if len(f) > 3}, key=len, reverse=True)
     extra = [re.compile(p) for p in patterns]
     hits: list[dict[str, str]] = []
@@ -226,8 +231,7 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
         name = str(call.get("name", ""))
         s = "\n".join(_strings(call.get("input")))
         # 自分の試行ディレクトリと許可したパスは消してから調べる（パスに results などの名前を含むため）
-        for a in allowed:
-            s = s.replace(a, "<ALLOWED>")
+        s = allowed_rx.sub("<ALLOWED>", s)
         s = own_glob.sub("<ALLOWED>", s)  # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの
         for g in guard:
             if g not in s:
