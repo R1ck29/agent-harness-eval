@@ -15,12 +15,15 @@ jobs:
   test:
     name: pytest (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    # Windows py3.10 は main でも 21–30 分。08a90a5 は 35 分で未完了（失敗ではなく timeout）。
-    timeout-minutes: 50
+    # Windows py3.10 は main でも 21–42 分で、50 分で打ち切られる回があった（失敗ではなく timeout）。
+    # 遅い 3 件を Windows で外したうえで、余裕として Windows だけ 60 分にする。
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 50 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS は test-macos.yml（main と毎日の定期実行）に移した。
+        # macOS arm64 のランナー不足で、ジョブが始まる前に打ち切られることが続いたため。
+        os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.13"]
     env:
       PYTHONUTF8: "1"
@@ -37,6 +40,9 @@ jobs:
         run: uv run --frozen ruff check .
       - name: pytest
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.13') }}
+        env:
+          # Windows では最も遅い end-to-end 3 件（計 14 分ほど）を外す。Ubuntu と macOS では動く。
+          PYTEST_ADDOPTS: ${{ matrix.os == 'windows-latest' && '--deselect tests/test_e2e.py::E2E::test_full_flow --deselect tests/test_research_skill_suite.py::TestSyntheticRun::test_stage0_good_adopts_and_bad_rejects --deselect tests/test_plugin_measure_suite.py::TestSyntheticRun::test_runner_to_summary_end_to_end' || '' }}
         run: uv run --frozen pytest -q --durations=25
       - name: pytest with the coverage gate (fail_under in pyproject.toml)
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
