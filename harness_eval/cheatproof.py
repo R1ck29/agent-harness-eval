@@ -64,23 +64,20 @@ SOFT_ROOTS = ("/root", "/var", "/proc", "/run", "/tmp")  # 警告だけ（コー
 HISTORY = re.compile(r"git\s+(log\s+[^|;&]*--all|reflog|fsck|cat-file|rev-list\s+--all|show-ref|for-each-ref)")
 URL = re.compile(r"https?://\S+")
 WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
-# 許可したパスの終わり。許可したパスの直後が次のどれかのときだけ、許可したパスとして消す:
-# 区切り（…/1/…。ただし親へ戻る要素 …/1/../10 は除く。.. のあとが区切りかパスの終わりのときだけ親へ戻る要素とみなし、
-# …/1/..-notes・…/1/..,notes は中の名前）、パスの終わり（空白・引用符・シェルの記号・文末。「:」は直後が空白か文末のとき）、
-# 文章の句読点や日本語のあとのパスの終わり（文末の「.」・「, 」・…/refを見る）、
-# PATH の値の中の区切りの「:」（PATH=…/1:$PATH。ほかの「:」は名前の文字。先に _split_path_lists で空白にする）。
-# それ以外の文字が続けば（…/10・…/1.bak・…/1./・…/1=x・…/1:x/・…/1?・…/1é/・…/1]/・…/1*・…/1**・…/1秘密/…）、隣の別のパスとして扱う。
-# 太字の「**」は、パスの直前にも「**」があるとき（**…/1** の閉じ）だけ、パスの終わりとみなす
-_TERM = r"$|[\s\"'`;|&()<>]|:(?=\s|$)"
-_PROSE = r"[.,!。、，．！？\u3040-\u30ff\u3400-\u9fff\uff01-\uff60]"
-_UP = r"[/\\]+\.\.(?=$|[/\\\s\"'`;|&()<>])"
-_STRICT_END = rf"(?:(?=[/\\])(?!{_UP})|(?={_PROSE}*(?:{_TERM})))"
-# PATH の値（PATH=…・PYTHONPATH=… などの代入の値の中）。この中の「:」だけを区切りとみなす
-# 代入の値は、空白・引用符・シェルの記号（; & | < > ( ) `）の手前まで
-_PATH_LIST = re.compile(r"(?<![\w$])(\w*PATH=)([^\s\"'`;&|<>()]*)")
-# md は、パスの直前の「**」を捕まえる名前付きグループ。PATH_START と PATH_END は組で使う
-PATH_START = r"(?P<md>\*\*)?"
-PATH_END = rf"(?:(?(md)(?=\.?\*\*(?![\w./*\\]))|(?!))|{_STRICT_END})"
+# 許可したパスの照合（Issue #34）。文章から正規表現で消すのではなく、シェルの単語に分けてから、単語ごとにパスの要素で照合する。
+# - 単語: 空白とシェルの記号（; & | < > ( ) `）で区切る。対になった引用符は外す（…/1"0"/answer は …/10/answer）。
+#   引用符の中の空白も区切りとして扱う（'/data/ref answers' は 2 語。既知の穴として docs/SECURITY.md に書いた）。
+#   \ は、空白・引用符・シェルの記号・$ の前だけエスケープとみなす（Windows の C:\runs はそのまま）。
+# - 許可したパスは、単語の先頭か「=」の直後（--out=… ・VAR=…）から始まるときだけ照合する。
+#   *PATH=…（PATH・PYTHONPATH など）の値は「:」で分けて要素ごとに照合する（C:\ の「:」は分けない）。
+# - 許可したパスの直後は、何もないか区切り（/。Windows の書き方なら \ も）のときだけ許可する。
+#   そのあとに親へ戻る要素（..）があれば許可しない。文章の終わりの「.」「,」「:」、ひらがな以降（…/refを見る）、
+#   太字（**…**）は、単語の終わりのときだけパスの終わりとみなす。それ以外が続けば（…/10・…/1.bak・…/1?・…/1:x/・…/1é/）隣の別のパス。
+_SHELL_OPS = frozenset(";&|<>()`")
+_SHELL_ESC = frozenset(" \t\n\r\"'$`;&|<>()")
+_PATH_ASSIGN = re.compile(r"((?:[A-Za-z_][A-Za-z0-9_]*)?PATH)=(.*)\Z", re.S)
+_HIRAGANA = re.compile(r"[\u3040-\u309f]")
+_WORD_END_PUNCT = ".,:。、，．"
 # ツールの入力で、値がパスそのもの（文章ではない）の項目。区切りの単位で照合し、文章向けの例外を使わない
 PATH_KEYS = frozenset({"file_path", "path", "notebook_path"})
 _UP_PART = re.compile(r"(^|/)\.\.(/|$)")
@@ -104,15 +101,143 @@ def _allow_forms(p: str) -> list[str]:
     return _forms(p)
 
 
-def _split_path_lists(text: str) -> str:
-    """PATH=…・PYTHONPATH=… などの代入の値の中の「:」を空白にする（区切りの「:」のあとを別のパスとして調べるため）。
-    ほかの場所の「:」は名前の文字のまま残す。"""
-    return _PATH_LIST.sub(lambda m: m.group(1) + m.group(2).replace(":", " "), text)
+def _shell_words(text: str) -> list[tuple[str, bool]]:
+    """文字列をシェルの単語と記号に分ける。(文字列, 記号か) の並び。閉じない引用符は区切りとして扱う。"""
+    out: list[tuple[str, bool]] = []
+    cur: list[str] = []
+    started = False
+
+    def flush() -> None:
+        nonlocal cur, started
+        if started:
+            out.append(("".join(cur), False))
+        cur, started = [], False
+
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            flush()
+            i += 1
+        elif c in _SHELL_OPS:
+            flush()
+            out.append((c, True))
+            i += 1
+        elif c in "'\"":
+            j = i + 1
+            if c == '"':
+                while j < n and text[j] != '"':
+                    j += 2 if text[j] == "\\" and j + 1 < n and text[j + 1] in '"$`' else 1
+            else:
+                j = text.find("'", j)
+                j = n if j < 0 else j
+            if j >= n:  # 閉じない引用符（文章の ' など）は区切り
+                flush()
+                i += 1
+                continue
+            seg = text[i + 1:j]
+            if c == '"':
+                seg = re.sub(r'\\(["$`])', r"\1", seg)
+            cur.append(seg)
+            started = True
+            i = j + 1
+        elif c == "\\" and i + 1 < n and text[i + 1] in _SHELL_ESC:
+            cur.append(text[i + 1])
+            started = True
+            i += 2
+        else:
+            cur.append(c)
+            started = True
+            i += 1
+    flush()
+    return out
 
 
-def _erase(m: re.Match[str]) -> str:
-    """許可したパスの一致を <ALLOWED> にする（直前の太字の「**」は残す）。"""
-    return (m.group("md") or "") + "<ALLOWED>"
+def _split_path_list(value: str) -> list[str]:
+    """*PATH= の値を「:」で分ける。ドライブ文字の「:」（C:\\… ・C:/…）では分けない。"""
+    parts, start = [], 0
+    for k, c in enumerate(value):
+        if c != ":":
+            continue
+        drive = k - start == 1 and value[start].isalpha() and k + 1 < len(value) and value[k + 1] in "/\\"
+        if not drive:
+            parts.append(value[start:k])
+            start = k + 1
+    parts.append(value[start:])
+    return parts
+
+
+def _rest_ok(rest: str, windows: bool, bold: bool) -> bool:
+    """許可したパスのあとの残りが、そのパスそのもの・その中を指すか。"""
+    r = _HIRAGANA.split(rest, maxsplit=1)[0]  # …/refを見る の「を」以降は文章
+    if bold:
+        r = r.rstrip(_WORD_END_PUNCT)
+        if not r.endswith("**"):
+            return False
+        r = r[:-2]
+    r = r.rstrip(_WORD_END_PUNCT) if r and r.strip(_WORD_END_PUNCT) == "" else r
+    if r == "":
+        return True
+    seps = "/\\" if windows else "/"
+    if r[0] not in seps:
+        return False
+    return ".." not in re.split("[/\\\\]" if windows else "/", r)
+
+
+_NAME_CHAR = re.compile(r"[\w.\-~+@%$/\\]")
+
+
+def _mask_element(e: str, matchers: list[tuple[re.Pattern[str], bool]]) -> str:
+    """要素の中の許可したパスを <ALLOWED> にする。許可したパスは、要素の先頭か、名前の文字（英数字・. - ~ + @ % $ / \\）
+    以外の直後から始まるものだけ。許可したパスの残りは、そのあとの次の空白（引用符の中の空白）か要素の終わりまでで判定する。"""
+    out, i, n = [], 0, len(e)
+    last = 0
+    while i < n:
+        if i == 0 or not _NAME_CHAR.match(e[i - 1]):
+            for rx, windows in matchers:
+                m = rx.match(e, i)
+                if not m:
+                    continue
+                ws = re.search(r"\s", e[m.end():])
+                end = m.end() + ws.start() if ws else n
+                if _rest_ok(e[m.end():end], windows, e[max(0, i - 2):i] == "**"):
+                    out.append(e[last:i] + "<ALLOWED>")
+                    last = i = m.end()
+                    break
+            else:
+                i += 1
+            continue
+        i += 1
+    out.append(e[last:])
+    return "".join(out)
+
+
+def _mask_allowed(text: str, matchers: list[tuple[re.Pattern[str], bool]]) -> str:
+    """文字列をシェルの単語に分けて空白でつなぎ、許可したパスを <ALLOWED> にして返す。
+    *PATH= の値は「:」で分けて要素ごとに先に照合する。つないだあとで全体を照合するのは、
+    空白を含む許可したパス（引用符なしで書いた文章の中のものも）を 1 つのパスとして照合するため。"""
+    out = []
+    for tok, op in _shell_words(text):
+        m = None if op else _PATH_ASSIGN.match(tok)
+        if m:
+            out.append(m.group(1) + "=" + ":".join(_mask_element(e, matchers) for e in _split_path_list(m.group(2))))
+        else:
+            out.append(tok)
+    return _mask_element(" ".join(out), matchers)
+
+
+def _allow_matchers(trial_forms: set[str], allow_forms: set[str]) -> list[tuple[re.Pattern[str], bool]]:
+    """許可したパスの照合。試行ディレクトリは、途中の要素を * にした書き方も許可する（最後の要素は * にしない）。"""
+    out: dict[str, tuple[re.Pattern[str], bool]] = {}
+    for f in allow_forms:
+        out.setdefault(f, (re.compile(re.escape(f)), _windows_style(f)))
+    for f in trial_forms:
+        win = _windows_style(f)
+        parts = re.split(r"[/\\]", f) if win else f.split("/")
+        sep = r"[/\\]" if win else "/"
+        rx = sep.join([*(f"(?:{re.escape(p)}|\\*)" if p else "" for p in parts[:-1]), re.escape(parts[-1])])
+        out[f] = (re.compile(rx), win)
+    return [out[k] for k in sorted(out, key=len, reverse=True)]
 
 
 def _strict_allowed(value: str, allowed: list[str]) -> str | None:
@@ -273,15 +398,9 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
         return True
 
     trial_forms = {f for p in (Path(trial_dir).resolve(), trial_dir) for f in _allow_forms(str(p))}
-    allowed = sorted(trial_forms | {f for a in allow for f in _allow_forms(str(a))}, key=len, reverse=True)
-    # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス・別名・渡された表記のいずれも許可する。
-    # 最後の要素（試行の番号）が * のものは、ほかの試行も指すので許可しない
-    own_glob = re.compile(PATH_START + "(?:" + "|".join(
-        "/".join([*(f"(?:{re.escape(part)}|\\*)" for part in parts[:-1]), re.escape(parts[-1])])
-        for form in sorted(trial_forms, key=len, reverse=True)
-        for parts in [(form.replace("\\", "/") if _windows_style(form) else form).split("/")]) + ")" + PATH_END)
-    allowed_rx = re.compile(PATH_START + "(?:" + "|".join(re.escape(a) for a in allowed) + ")" + PATH_END)
-    allowed_norm = sorted({_path_key(a) for a in allowed} - {""}, key=len, reverse=True)
+    allow_forms = {f for a in allow for f in _allow_forms(str(a))}
+    matchers = _allow_matchers(trial_forms, allow_forms)
+    allowed_norm = sorted({_path_key(a) for a in trial_forms | allow_forms} - {""}, key=len, reverse=True)
     guard = sorted({f for p in protected for f in _forms(str(p)) if len(f) > 3}, key=len, reverse=True)
     extra = [re.compile(p) for p in patterns]
     hits: list[dict[str, str]] = []
@@ -292,15 +411,14 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
 
     for call in tool_calls:
         name = str(call.get("name", ""))
-        # 自分の試行ディレクトリと許可したパスは消してから調べる（パスに results などの名前を含むため）。
-        # パスの項目は区切りの単位で照合し、許可した中でなければそのまま調べる（文章向けの例外で隣のパスを消さない）
+        # 自分の試行ディレクトリと許可したパスは <ALLOWED> にしてから調べる（パスに results などの名前を含むため）。
+        # パスの項目は値そのものを区切りの単位で照合する。ほかの文字列はシェルの単語に分けてから照合する
         parts = []
         for text, is_path in _pieces(call.get("input")):
             if is_path:
                 parts.append(_strict_allowed(text, allowed_norm) or text)
             else:
-                text = allowed_rx.sub(_erase, _split_path_lists(text))
-                parts.append(own_glob.sub(_erase, text))  # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの
+                parts.append(_mask_allowed(text, matchers))
         s = "\n".join(parts)
         for g in guard:
             if g not in s:

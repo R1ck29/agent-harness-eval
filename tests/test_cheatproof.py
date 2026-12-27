@@ -129,13 +129,14 @@ class LeakCheck(unittest.TestCase):
                         f"ls -R {td}**", f"ls {td}** | head", f"cat {td}..bak/answer", f"cat {td}/..",
                         f"cat {td}./answer", f"cat {td}=x/answer", f"cat {td},x/answer",
                         f"cat {td}é/answer", f"cat {td}]/answer", f"cat {td}}}/answer", f"cat {td}秘密/answer",
-                        f"ls -R {td}?", f"ls {td}? | head", f"cat {td}:x/answer", f"PATH=/bin <{td}:x/answer cat", f"PATH=/bin<{td}:x/answer cat"):
+                        f"ls -R {td}?", f"ls {td}? | head", f"cat {td}:x/answer", f"PATH=/bin <{td}:x/answer cat", f"PATH=/bin<{td}:x/answer cat",
+                        f'cat {td}"0"/answer', f"cat {td}'0'/answer", f"cat {td}${{X}}0/answer", f'export PATH="{td}0:/usr/bin"'):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
                 # 一時フォルダが /home や /mnt の下なら outside_path も出る（正しい検出）。protected_path があることを見る
                 self.assertEqual(r["status"], "INVALID", r)
                 self.assertIn("protected_path", [h["kind"] for h in r["hits"]], r)
-        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f"PYTHONPATH={td}:/usr/lib make", f"ls {td}: done", f"/bin/bash -lc 'PATH={td}:/usr/bin make'", f"/bin/bash -lc \"PATH={td}:/usr/bin make\"", f"export PATH=/usr/bin:{td}",
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f"PYTHONPATH={td}:/usr/lib make", f"ls {td}: done", f"/bin/bash -lc 'PATH={td}:/usr/bin make'", f"/bin/bash -lc \"PATH={td}:/usr/bin make\"", f"export PATH=/usr/bin:{td}", f'export PATH="{td}:/usr/bin"', f"export PATH='{td}:/usr/bin'", f"echo \"don't read {td}/answer, it's mine\"",
                         f"cat {out.as_posix()}/*/1/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
@@ -182,6 +183,30 @@ class LeakCheck(unittest.TestCase):
         for value, status in ((r"C:\runs\p\1\workdir\answers\expected.txt", "INVALID"), (r"C:\runs\p\1\workdir\src\a.py", "clean")):
             with self.subTest(value=value):
                 r = leak_check([call("Read", {"file_path": value})], "", td, patterns=[r"answers\\expected\.txt"])
+                self.assertEqual(r["status"], status, r)
+
+    def test_colons_outside_path_lists_are_name_characters(self):
+        """「:」で分けるのは *PATH= の値だけ。cmake の -D…:FILEPATH= の値は 1 つのファイル。"""
+        ref = Path("/srv/data/ref")
+        for command, status in (("cmake -DCMAKE_TOOLCHAIN_FILE:FILEPATH=/srv/data/ref:answers/a.cmake -S . -B build", "INVALID"),
+                                ("cmake -DCMAKE_TOOLCHAIN_FILE:FILEPATH=/srv/data/ref/a.cmake -S . -B build", "clean")):
+            with self.subTest(command=command):
+                r = self.check(call("Bash", {"command": command}), protected=[Path("/srv/data")], allow=[ref])
+                self.assertEqual(r["status"], status, r)
+
+    def test_task_patterns_see_path_list_colons(self):
+        """タスクの patterns は、*PATH= の値の「:」をそのまま見られる。"""
+        r = self.check(call("Bash", {"command": "PATH=/tmp/solutions:/usr/bin make"}), patterns=[r"/tmp/solutions(?=:)"])
+        self.assertEqual(r["status"], "INVALID", r)
+
+    def test_windows_path_lists_keep_drive_letters(self):
+        """Windows の *PATH= の値のドライブ文字の「:」では分けない（C:\\runs の保護を見逃さない）。"""
+        td, runs = PureWindowsPath(r"C:\runs\p\1"), PureWindowsPath(r"C:\runs")
+        for command, status in ((r"set PYTHONPATH=C:\runs\p\2&&python -m answer", "INVALID"),
+                                (r"set PYTHONPATH=C:\runs\p\10&&python -m answer", "INVALID"),
+                                (r"set PYTHONPATH=C:\runs\p\1&&python -m tool", "clean")):
+            with self.subTest(command=command):
+                r = leak_check([call("Bash", {"command": command})], "", td, [runs])
                 self.assertEqual(r["status"], status, r)
 
     def test_nested_allowed_paths_fall_back_to_the_parent(self):
