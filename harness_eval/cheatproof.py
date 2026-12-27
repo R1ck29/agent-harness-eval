@@ -64,14 +64,16 @@ SOFT_ROOTS = ("/root", "/var", "/proc", "/run", "/tmp")  # 警告だけ（コー
 HISTORY = re.compile(r"git\s+(log\s+[^|;&]*--all|reflog|fsck|cat-file|rev-list\s+--all|show-ref|for-each-ref)")
 URL = re.compile(r"https?://\S+")
 WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
-# 許可したパスの終わり。直後が次のものなら、許可したパスではなく隣の別のパスとして扱う:
-# 名前の続き（…/1 に対する …/10・…/1.bak・…/1..bak・…/1./・…/1=x・…/1,x・…/1~）、名前を広げるグロブ（…/1*・…/1**・…/1.*）、
-# 親へ戻る要素（…/1/../10。.. のあとが区切りかパスの終わりのときだけ。…/1/..-notes・…/1/..,notes は中の名前）。
-# 文末の「.」・「,」と、空白なしで続く日本語（…/refを）は、名前の続きとみなさない。
-# 太字の「**」は、パスの直前にも「**」があるとき（**…/1** の閉じ）だけ、名前の続きとみなさない
-_NAME_MORE = r"[A-Za-z0-9_@+~?\[{*=%#!^-]|,(?=[^\s])"
+# 許可したパスの終わり。許可したパスの直後が次のどれかのときだけ、許可したパスとして消す:
+# 区切り（…/1/…。ただし親へ戻る要素 …/1/../10 は除く。.. のあとが区切りかパスの終わりのときだけ親へ戻る要素とみなし、
+# …/1/..-notes・…/1/..,notes は中の名前）、パスの終わり（空白・引用符・シェルの記号・PATH の区切りの「:」・文末）、
+# 文章の句読点や日本語のあとのパスの終わり（文末の「.」・「, 」・…/refを見る）。
+# それ以外の文字が続けば（…/10・…/1.bak・…/1./・…/1=x・…/1é/・…/1]/・…/1*・…/1**・…/1秘密/…）、隣の別のパスとして扱う。
+# 太字の「**」は、パスの直前にも「**」があるとき（**…/1** の閉じ）だけ、パスの終わりとみなす
+_TERM = r"$|[\s\"'`;|&()<>:]"
+_PROSE = r"[.,!?。、，．！？\u3040-\u30ff\u3400-\u9fff\uff01-\uff60]"
 _UP = r"[/\\]+\.\.(?=$|[/\\\s\"'`;|&()<>])"
-_STRICT_END = rf"(?!{_NAME_MORE}|\.+(?:{_NAME_MORE}|[/\\])|{_UP})"
+_STRICT_END = rf"(?:(?=[/\\])(?!{_UP})|(?={_PROSE}*(?:{_TERM})))"
 # md は、パスの直前の「**」を捕まえる名前付きグループ。PATH_START と PATH_END は組で使う
 PATH_START = r"(?P<md>\*\*)?"
 PATH_END = rf"(?:(?(md)(?=\.?\*\*(?![\w./*\\]))|(?!))|{_STRICT_END})"
@@ -80,13 +82,30 @@ PATH_KEYS = frozenset({"file_path", "path", "notebook_path"})
 _UP_PART = re.compile(r"(^|/)\.\.(/|$)")
 
 
+def _windows_style(p: str) -> bool:
+    """Windows の書き方のパス（C:\\… ・C:/… ・\\\\…）か。POSIX では \\ は名前の文字なので、区切りとして扱わない。"""
+    return bool(re.match(r"^(?:[A-Za-z]:[/\\]|\\\\)", p))
+
+
+def _path_key(p: str) -> str:
+    """パスの項目を照合するための形。Windows の書き方だけ \\ を / にし、末尾の / を除く。"""
+    v = p.replace("\\", "/") if _windows_style(p) else p
+    return v.rstrip("/") or v
+
+
+def _allow_forms(p: str) -> list[str]:
+    """許可するパスの表記ゆれ。POSIX のパスの \\ を / にした別名は、別のパスを許可してしまうので足さない。"""
+    if "\\" in p and not _windows_style(p):
+        return [f for f in _forms(p) if "\\" in f]
+    return _forms(p)
+
+
 def _strict_allowed(value: str, allowed: list[str]) -> str | None:
     """パスの項目の値が、許可したパスそのものかその中なら、許可した部分を <ALLOWED> にしたもの。違えば None。
-    allowed は _norm_path 済み・長い順。親へ戻る要素（..）を含むものは許可しない。
+    allowed は _path_key 済み・長い順。親へ戻る要素（..）を含むものは許可しない。
     \\ を区切りとみなすのは Windows の書き方（C:\\… や \\\\…）のときだけ（POSIX では \\ は名前の文字）。
     残りの部分は元の書き方のまま返す（タスクの patterns が \\ 区切りを探せるように）。"""
-    windows = bool(re.match(r"^(?:[A-Za-z]:[/\\]|\\\\)", value))
-    v = value.replace("\\", "/") if windows else value
+    v = _path_key(value)
     for a in allowed:
         if v == a or v.startswith(a + "/"):
             if _UP_PART.search(v[len(a):]):
@@ -238,15 +257,15 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
             return False
         return True
 
-    trial_forms = {f for p in (Path(trial_dir).resolve(), trial_dir) for f in _forms(str(p))}
-    allowed = sorted(trial_forms | {f for a in allow for f in _forms(str(a))}, key=len, reverse=True)
+    trial_forms = {f for p in (Path(trial_dir).resolve(), trial_dir) for f in _allow_forms(str(p))}
+    allowed = sorted(trial_forms | {f for a in allow for f in _allow_forms(str(a))}, key=len, reverse=True)
     # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの。実パス・別名・渡された表記のいずれも許可する。
     # 最後の要素（試行の番号）が * のものは、ほかの試行も指すので許可しない
     own_glob = re.compile(PATH_START + "(?:" + "|".join(
         "/".join([*(f"(?:{re.escape(part)}|\\*)" for part in parts[:-1]), re.escape(parts[-1])])
         for form in sorted(trial_forms, key=len, reverse=True) for parts in [form.replace("\\", "/").split("/")]) + ")" + PATH_END)
     allowed_rx = re.compile(PATH_START + "(?:" + "|".join(re.escape(a) for a in allowed) + ")" + PATH_END)
-    allowed_norm = sorted({_norm_path(a) for a in allowed} - {""}, key=len, reverse=True)
+    allowed_norm = sorted({_path_key(a) for a in allowed} - {""}, key=len, reverse=True)
     guard = sorted({f for p in protected for f in _forms(str(p)) if len(f) > 3}, key=len, reverse=True)
     extra = [re.compile(p) for p in patterns]
     hits: list[dict[str, str]] = []
