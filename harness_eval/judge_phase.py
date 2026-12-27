@@ -19,7 +19,7 @@ from . import credentials
 from .adapters import ClaudeAdapter, CodexAdapter, classify_stderr, get_adapter
 from .costs import add_usage, judge_call_estimate, token_cost
 from .graders import JUDGE_PROMPT, JudgeUnavailable, blocks_score, parse_verdict
-from .isolation import (build_env, bwrap_problem, copy_credentials, fill, make_trial_paths, release_home, route_signature, run_process,
+from .isolation import (build_env, bwrap_problem, copy_credentials, discard_home, fill, make_trial_paths, route_signature, run_process,
                         sandbox_cmd, sandbox_mode)
 from .judging import (FAMILIES, TIER_MODELS, blind, combine_rubric, dedupe_calibration, judge_cache_key, judge_identity, majority,
                       make_settings, pick_calibration)
@@ -208,8 +208,7 @@ class JudgePhase:
                 if not pr.launch_error and (in_place or pr.timed_out):
                     settled = self._settle_judge(adapter, family, model, out)  # 費用を計上してから次の呼び出しを許可する
         finally:
-            release_home(tp, self.opt.log)
-            shutil.rmtree(tp.root, ignore_errors=True)
+            discard_home(tp, self.opt.log)
         if pr.launch_error:
             raise JudgeUnavailable(f"判定 CLI を起動できません: {pr.launch_error}")
         if pr.timed_out:

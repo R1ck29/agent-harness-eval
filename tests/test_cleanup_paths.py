@@ -112,9 +112,10 @@ class CleanupPath(unittest.TestCase):
         real_put = r._cache_put
 
         def release_home(tp, log=None):
-            real_release(tp, log)  # 消してから失敗する
+            left = real_release(tp, log)  # 消してから失敗する
             if "release_home" in faults:
                 raise faults["release_home"]
+            return left
 
         def append_spend(*a, **k):
             if "spend" in faults:
@@ -175,7 +176,10 @@ class CleanupPath(unittest.TestCase):
         if reported:
             self.assertEqual(p["rejected"], problems.IO_ERROR, p)
             self.assertEqual(p["count"], 0 if any(x in faults for x in READ_POINTS) else 1, p)
-            for x in CLOSE_POINTS:
+            for x in CLOSE_POINTS + ("close report file",):
+                # 報告ファイルは開けて初めて閉じる（stat・open で失敗したら、閉じる段階はない）
+                if x == "close report file" and {"stat", "open"} & set(faults):
+                    continue
                 self.assertEqual(any(e.startswith(x) for e in p.get("io_errors", [])), x in faults, p)
         else:
             self.assertEqual((p["rejected"], p["count"]), (None, 1), p)

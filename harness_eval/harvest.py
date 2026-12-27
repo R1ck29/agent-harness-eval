@@ -28,8 +28,8 @@ import yaml
 
 from .adapters import CLAUDE_ISOLATION_SETTINGS, _classify_message, _status_type
 from .graders import grade_all, JudgeConfig
-from .isolation import (build_env, copy_credentials, grader_isolation, make_trial_paths, parent_env_names,
-                        release_home, run_process)
+from .isolation import (build_env, copy_credentials, discard_home, grader_isolation, make_trial_paths, parent_env_names,
+                        run_process)
 from .record import TrialRecord
 from .spec import Profile, SpecError, Task, load_task
 
@@ -281,7 +281,7 @@ AUTH_ERROR = "認証エラー（--profile で認証を借りるプロファイ�
 
 
 def convert(text: str, exe: list[str], model: str | None, profile: Profile | None, work: Path,
-            feedback: str = "") -> tuple[dict | None, float | None, str]:
+            feedback: str = "", log: Callable[[str], object] = print) -> tuple[dict | None, float | None, str]:
     """1 件を書き換える。戻り値: (下書き, 費用, 失敗理由)。一時ホームで起動し、会話は保存させない。"""
     tp = make_trial_paths(work, ".claude")
     # --profile がなければ、これまでどおり親の環境で動かす（書き換え役は評価対象ではないため）
@@ -300,8 +300,7 @@ def convert(text: str, exe: list[str], model: str | None, profile: Profile | Non
         pr = run_process(cmd, tp.workdir, env, prompt, tp.stdout, tp.stderr, 600)
         out = tp.stdout.read_text(encoding="utf-8", errors="replace") if tp.stdout.exists() else ""
     finally:
-        release_home(tp)
-        shutil.rmtree(tp.root, ignore_errors=True)  # 応答は架空化済みだが、念のため残さない
+        discard_home(tp, log)  # 応答は架空化済みだが、念のため作業フォルダごと残さない
     if pr.launch_error or pr.timed_out:
         return None, None, "起動失敗またはタイムアウト"
     for line in reversed(out.splitlines()):
@@ -594,7 +593,7 @@ def harvest(sources: list[Path], root: Path, limit: int, exe: list[str], model: 
         for i, p in enumerate(picked, 1):
             reason, draft, feedback = "", None, ""
             for attempt in range(2):  # 元の値が残っていたら 1 回だけ作り直す
-                draft, cost, reason = convert(p.text, exe, model, profile, work / f"{i}-{attempt}", feedback)
+                draft, cost, reason = convert(p.text, exe, model, profile, work / f"{i}-{attempt}", feedback, log)
                 spend(cost)
                 if reason == AUTH_ERROR:
                     log(f"中止: {reason}")

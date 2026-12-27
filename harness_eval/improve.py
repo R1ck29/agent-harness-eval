@@ -20,7 +20,7 @@ from . import __version__
 from .adapters import _classify_message, _status_type
 from .candidate import (KINDS, OPS, always_loaded_breakdown, apply_deltas, changed_skills, install_targets, materialize, prechecks,
                         profile_raw, train_specific_strings, write_profile, write_skill_variants)
-from .isolation import (TrialPaths, ancestor_instructions, build_env, copy_credentials, make_trial_paths, release_home, replace_text,
+from .isolation import (TrialPaths, ancestor_instructions, build_env, copy_credentials, discard_home, make_trial_paths, replace_text,
                         run_process)
 from .mockapi import improver_cmd, init_problem, parse_stream, read_isolation_check, special_chars, unusable_path
 from .record import TrialRecord
@@ -416,7 +416,7 @@ def improve(o: ImproveOptions, log: Callable[[str], None], spend: Callable[[floa
             log(f"事前検査で見送りました（理由 {len(built['problems'])} 件）。理由を返して作り直させます（{n + 1}/{o.retries} 回目）")
     finally:
         if tp is not None:
-            release_home(tp, log)
+            discard_home(tp, log)
         shutil.rmtree(root, ignore_errors=True)  # 依頼文・トランスクリプトの写しと認証の複製を残さない
     return write_candidate(o, built, report, log)
 

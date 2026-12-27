@@ -36,7 +36,7 @@ from .judge_phase import JudgePhase
 from .judging import FAMILIES, JudgeSettings, make_settings
 from .limits import limits_note
 from .isolation import (LOG_LIMIT, fresh_dir, ancestor_instructions, build_env, bwrap_problem, copy_credentials, fill, kill_running, make_trial_paths,
-                        placeholders, release_home, replace_text, route_signature, route_variables, run_install,
+                        placeholders, release_home, remove_tree, replace_text, route_signature, route_variables, run_install,
                         run_process, sandbox_cmd, sandbox_mode, snapshot)
 from .metrics import summarize
 from .record import EXCLUDED_ERRORS, TrialRecord
@@ -548,7 +548,8 @@ class Runner(JudgePhase):
         戻り値は (報告のハンドルを閉じる失敗, 一時ホームを消す失敗)。出さない。"""
         report, tp.report = tp.report, None
         closing = report.close() if report is not None else []
-        return closing, run_steps([("release_home", lambda: release_home(tp, self.opt.log))])
+        left: list[Failure] = []
+        return closing, run_steps([("release_home", lambda: left.extend(release_home(tp, self.opt.log)))]) + left
 
     @staticmethod
     def _collect_problems(rec: TrialRecord, tp) -> None:
@@ -773,10 +774,14 @@ class Runner(JudgePhase):
         root = Path(rec.trial_dir)
         steps = []
         if self.opt.keep == "none" or (self.opt.keep == "failed" and rec.passed is True):
-            steps.append(("remove workdir", lambda: shutil.rmtree(root / "workdir", ignore_errors=True)))
+            steps.append(("remove workdir", lambda: self._remove_workdir(root / "workdir")))
         if self.opt.keep == "none":  # 生ログ（トランスクリプト）も残さない
             steps += [(f"remove {name}", lambda f=root / name: f.unlink(missing_ok=True)) for name in ("stdout.jsonl", "stderr.txt")]
         return run_steps(steps)
+
+    def _remove_workdir(self, path: Path) -> None:
+        for e in remove_tree(path)[:1]:  # 残っても結果には影響しないので、実行は止めずに知らせる
+            self.opt.log(f"  作業フォルダを消しきれません（{e}）")
 
     def _log_progress(self, prefix: str, rec: TrialRecord, *, show_cache: bool = True, cost_label: str | None = None) -> None:
         mark = _progress_mark(rec, show_cache=show_cache)

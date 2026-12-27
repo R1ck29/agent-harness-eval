@@ -102,17 +102,16 @@ def open_channel(root: Path, home: Path, environ: Mapping[str, str], extra_env: 
         raise ValueError("一時ホームが試行ルートの直下にありません")
     secrets = frozenset(secret_values(environ, extra_env, credential_files))
     rfd = os.open(root, _DIR_FLAGS)
-    dfd = -1
+    hfd = dfd = -1
     try:
         hfd = os.open(Path(home).name, _DIR_FLAGS, dir_fd=rfd)
-        try:
-            os.mkdir(DIRNAME, 0o700, dir_fd=hfd)
-            dfd = os.open(DIRNAME, _DIR_FLAGS, dir_fd=hfd)
-        finally:
-            os.close(hfd)
+        os.mkdir(DIRNAME, 0o700, dir_fd=hfd)
+        dfd = os.open(DIRNAME, _DIR_FLAGS, dir_fd=hfd)
+        opened, hfd = hfd, -1  # close が失敗しても fd は解放済みでありうるので、下で閉じ直さない
+        os.close(opened)
     except BaseException as e:
-        # 開いた分はすべて閉じる（hfd の close の失敗でも dfd を漏らさない）。閉じる失敗は元の例外に注記し、元の例外を隠さない
-        note(e, close_fds({"close report dir_fd": dfd, "close trial root_fd": rfd}))
+        # 開いた分はすべて閉じる（hfd の close の失敗でも dfd を漏らさない）。閉じる失敗は元の例外（mkdir の失敗など）に注記し、置き換えない
+        note(e, close_fds({"close home fd": hfd, "close report dir_fd": dfd, "close trial root_fd": rfd}))
         raise
     return Channel(Path(home) / DIRNAME / FILENAME, dfd, rfd, secrets)
 
@@ -173,11 +172,12 @@ def redact(text: str, secrets: Iterable[str]) -> str:
 
 
 # ---------------------------------------------------------------- 読み取り
-def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[bytes | None, str | None]:
+def _read_file(name: str, max_bytes: int, dir_fd: int | None = None,
+               failures: list[Failure] | None = None) -> tuple[bytes | None, str | None]:
     """(中身, 読まなかった理由)。なければ (None, None)。dir_fd を渡すと、そのフォルダの中の name（区切りなし）を開く。
     リンクはたどらず（O_NOFOLLOW）、FIFO で止まらない（O_NONBLOCK）。開いたものを fstat で確かめ、通常ファイル以外・
     リンク数が 2 以上（ハードリンク）・max_bytes を超えるものは読まない。OSError は _os_reason で、ファイルが原因の理由と
-    ハーネス側の一時的な失敗（io_error）に分ける。"""
+    ハーネス側の一時的な失敗（io_error）に分ける。failures を渡すと、閉じる失敗を段階の名前つきで足す。"""
     kw = {"dir_fd": dir_fd} if dir_fd is not None else {}
     try:
         st = os.stat(name, follow_symlinks=False, **kw)
@@ -206,6 +206,8 @@ def _read_file(name: str, max_bytes: int, dir_fd: int | None = None) -> tuple[by
     failed = close_fds({"close report file": fd})
     if fatal(failed):  # 中断（Ctrl-C）は読めなかった理由にしない
         raise fatal(failed)[0].error
+    if failures is not None:
+        failures += failed
     return (None, IO_ERROR) if failed else got
 
 
@@ -287,7 +289,8 @@ def _save(root_fd: int, text: str) -> None:
 def collect(channel: Channel) -> dict[str, Any]:
     """固定したフォルダの報告を読み、伏せて固定した試行ルートの problems.jsonl に書き、記録に入れる要約（件数と種類。本文は
     入れない）を返す（報告がなければ count 0。ファイルも書かない）。パスは解決し直さない。"""
-    data, rejected = _read_file(FILENAME, MAX_BYTES, channel.dir_fd)
+    failures: list[Failure] = []
+    data, rejected = _read_file(FILENAME, MAX_BYTES, channel.dir_fd, failures)
     entries: list[dict[str, str]] = []
     malformed = dropped = 0
     # JSONL の行の区切りは LF だけ（str.splitlines は U+2028・U+0085 なども区切り、正しい JSON 1 件を壊すので使わない）。CRLF の CR は strip で除く
@@ -310,4 +313,4 @@ def collect(channel: Channel) -> dict[str, Any]:
     # meta.problems（trials.jsonl・キャッシュ）とレポートの表には件数と種類だけを入れる。報告ファイルの本文は伏せて problems.jsonl に
     # 残す（書き込みの操作そのものは tool_calls・生ログに伏せずに残る。problems.py の冒頭を参照）
     out.update({"count": len(entries), "dropped": dropped, "malformed": malformed, "rejected": rejected, "kinds": kinds})
-    return out
+    return mark_io_error(out, failures) if failures else out

@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from . import credentials
+from .cleanup import Failure, log_each
 from .problems import ENV as PROBLEM_REPORT_ENV
 from .spec import ROUTE_VARS, Profile
 
@@ -245,14 +246,59 @@ def copy_credentials(agent: str, tp: TrialPaths) -> None:
         tp.lent.append(lent)
 
 
-def release_home(tp: TrialPaths, log=None) -> list[str]:
+def _make_deletable(path: Path) -> None:
+    """path の下を消せる権限にする（リンクはたどらない）。solver が書き込み不可にしたフォルダ（Go のモジュールキャッシュなど）があると、
+    中身を消せない。Windows では読み取り専用のファイルも消せない。"""
+    def allow(p: str) -> None:
+        try:
+            if not os.path.islink(p):
+                os.chmod(p, stat.S_IRWXU)
+        except OSError:
+            pass  # 直せなければ、次の削除の失敗として残る
+
+    allow(str(path))
+    for d, dirs, files in os.walk(path):  # 上から順に、フォルダは中を読む前に直す
+        for name in dirs + (files if os.name == "nt" else []):
+            allow(os.path.join(d, name))
+
+
+def remove_tree(path: Path) -> list[OSError]:
+    """path を消す。途中で消せないものがあっても残りを消し、権限が原因なら直してもう一度消す。それでも残ったら、消せなかった理由を返す。"""
+    errors: list[OSError] = []
+
+    def failed(_func, _path, exc) -> None:
+        errors.append(exc if isinstance(exc, OSError) else exc[1])  # onerror は (型, 例外, traceback) を渡す
+
+    handler: dict[str, Any] = {"onexc" if sys.version_info >= (3, 12) else "onerror": failed}
+    for retry in (False, True):
+        if not os.path.lexists(path):
+            return []
+        if retry:
+            _make_deletable(path)
+        errors.clear()
+        shutil.rmtree(path, **handler)
+    return (errors or [OSError(errno.ENOTEMPTY, "消したあとも残っています", str(path))]) if os.path.lexists(path) else []
+
+
+def release_home(tp: TrialPaths, log: Callable[[str], object] | None = None) -> list[Failure]:
     """試行の一時ホームと一時フォルダを消す。複製した認証は捨てるだけ（本物へは書き戻さない。solver が書ける複製を本物へ戻すと、
-    solver が本物のログインを書き換えられるため）。戻り値は常に空（呼び出し側の互換）。"""
+    solver が本物のログインを書き換えられるため）。消せずに残ったとき、認証を複製した試行なら失敗を返し（複製が残りうる。solver は
+    名前を変えられるので、元の名前の有無では判断しない）、そうでなければログに残すだけにする（結果には影響しない）。"""
+    lent = bool(tp.lent)
     tp.lent.clear()
-    shutil.rmtree(tp.home, ignore_errors=True)
-    if tp.tmp is not None:
-        shutil.rmtree(tp.tmp, ignore_errors=True)
+    failures = [Failure("release_home", e) for d in (tp.home, tp.tmp) if d is not None for e in remove_tree(d)[:1]]
+    if lent:
+        return failures
+    if log is not None:
+        log_each(failures, log, "  一時ホームを消しきれません（{}）")  # ログの失敗で、確定前の費用や結果を失わせない
     return []
+
+
+def discard_home(tp: TrialPaths, log: Callable[[str], object]) -> None:
+    """試行の外（判定・harvest・改善役）の一時ホームと作業フォルダを消す。呼び出しの費用がまだ確定していないことがあるので、消せなくても
+    例外は出さず、複製した認証が残りうることを知らせる。"""
+    log_each(release_home(tp, log), log, "警告: 複製した認証ファイルが残っている可能性があります。確かめて消してください（{}）")
+    shutil.rmtree(tp.root, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- 隔離（bubblewrap）
