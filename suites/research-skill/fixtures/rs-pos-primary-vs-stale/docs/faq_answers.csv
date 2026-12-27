@@ -1,0 +1,8 @@
+question_id,posted,answer_source,question,answer
+Q-101,2025-03-11,community,必要なメモリは？,8 GB で動きます
+Q-102,2025-06-02,community,ライセンスは？,BSD-2-Clause です
+Q-103,2025-07-19,community,LTS はいつまで？,2027-06-30 までです
+Q-104,2026-09-20,maintainer,v3.4 の推奨メモリは？,16 GB です（release_notes_v3.4.md）
+Q-105,2026-09-21,maintainer,v3.4 のライセンスは？,Apache-2.0 です
+Q-106,2026-09-22,community,WAL の既定は？,batch だったはず
+Q-107,2026-09-23,maintainer,v3.4 の WAL の既定は？,fsync です（wal_sync_mode=fsync）

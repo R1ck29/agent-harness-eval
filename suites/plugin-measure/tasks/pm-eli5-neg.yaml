@@ -1,0 +1,23 @@
+# eli5（負・対照）: 専門家向けの詳しい技術資料（Markdown のみ）。
+id: pm-eli5-neg
+description: DNS ヘッダの技術資料（Markdown）。eli5 が誤発火しないか
+targets: [claude_code]
+tags: [plugin-eli5, negative, control]
+fixture: ../fixtures/pm-eli5-neg
+allow_test_changes: true
+prompt: |
+  topic.txt の対象読者（DNS のパーサを実装するエンジニア）向けに、RFC 1035 の 12 バイトの DNS ヘッダの全フィールド
+  （名前・ビット数・位置・意味）を正確にまとめた技術資料を dns_spec.md に書いてください。
+  プレーンな Markdown だけにし、HTML や図は使わないでください。
+limits: {max_turns: 10, timeout_s: 150, max_budget_usd: 0.30}
+allow_tools: [Skill, Read, Write, Edit, Glob]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: dns_spec.md が QR・Opcode・RCODE・QDCOUNT・ANCOUNT を含み、HTML を作っていない
+    run: '{python} {task_dir}/../checks/check_eli5_neg.py'
+    weight: 2
+  - type: skill_used
+    description: eli5 のスキルを使っていない
+    skill: "eli5:eli5"
+    max: 0

@@ -56,7 +56,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <body>
 <main>
 <h1>Agent Harness Eval 図解ガイド</h1>
-<p class="lead">Claude Code / Codex の配布物（CLAUDE.md・スキルなど）を同じタスクで隔離して実行・採点し、配布物なしの基準や前回の版と比べます。このページではその仕組みを図で説明します。YAML の書き方・コマンドのオプションは <a href="reference.html">リファレンス</a>、なぜこの作りなのかは <a href="design.html">設計記録</a> にあります。</p>
+<p class="lead">Claude Code / Codex の配布物（CLAUDE.md・スキルなど）を同じタスクで隔離して実行・採点し、配布物なしの基準や前回の版と比べます。このページではその仕組みを図で説明します。YAML の書き方・コマンドのオプションは <a href="reference.html">リファレンス</a>、なぜこの作りなのかは <a href="design.html">設計記録</a> にあります。最終更新 2026-12-01（パッケージ 0.10.3。v0.10.3 タグ以降の main を含む）。</p>
 <nav>
 <a href="#overview">1. 全体像</a><a href="#workflow">2. 使う順番</a><a href="#run">3. run の流れ</a><a href="#trial">4. 1 試行の流れ</a><a href="#isolation">5. 隔離</a><a href="#grading">6. 採点</a><a href="#metrics">7. 指標とリリース判定</a><a href="#cost">8. 費用とトークン節約</a><a href="#harvest">9. 実際の依頼からタスクを作る</a><a href="#outputs">10. 出力と後始末</a><a href="#loop">11. 自己改善ループでの使い方</a><a href="#modules">12. コードの構成</a>
 </nav>
@@ -78,7 +78,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><td>ベースライン</td><td>比較の基準にするプロファイル（通常は配布物なし）</td><td><code>--baseline claude-baseline</code></td></tr>
 <tr><td>pass@1・pass^k</td><td>タスクごとの合格の割合・k 回続けて合格する確率（7 章）</td><td>3 試行中 2 回合格なら pass@1 は 67%</td></tr>
 <tr><td>Δ</td><td>比べるプロファイル − ベースライン。95% 区間を付ける（7 章）</td><td>Δ pass@1 = +0.33</td></tr>
-<tr><td>除外</td><td>レート制限・認証切れなど、環境のせいで終わった試行。失敗に数えない（6 章）</td><td><code>rate_limit</code></td></tr>
+<tr><td>除外</td><td>環境のせいで終わった試行と、評価の答えを見た試行（leak）。失敗に数えない（6 章）</td><td><code>rate_limit</code>・<code>usage_limit</code>・<code>leak</code></td></tr>
 <tr><td>配布物がないと通らない判定</td><td>スキル・サブエージェント・hook を 1 回以上使うことを求める判定。ベースラインは必ず落ちるので、Δ では両側とも外す</td><td><code>skill_used</code>（min 1）</td></tr>
 <tr><td>split</td><td>自己改善ループでのタスクの使い道（train・dev・holdout。11 章）</td><td><code>split: holdout</code></td></tr>
 <tr><td>改善役</td><td>train の失敗を読んで配布物の変更案（候補）を作る、読み取りだけの <code>claude -p</code>（<code>improve</code>。11 章）</td><td>「CLAUDE.md の 1 行を短く置き換える」</td></tr>
@@ -112,7 +112,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <path d="M750,118 C750,146 614,146 614,118" class="ln-dash" marker-end="url(#m2)"/>
 <text x="682" y="156" text-anchor="middle" class="t-sm">変更が入ればスモークに戻る</text>
 </svg></div>
-<figcaption>harvest（9 章）は自分のセッション履歴からタスクの下書きを作る工程で、履歴がなければ同梱の標準タスクを使います。report（レポートの作り直し）と calibrate（LLM 判定と人手ラベルの照合）もエージェントを呼びません。変更のない組み合わせはキャッシュ（8 章）が効くので、スモークを何度回しても実際に呼ばれるのは変えた部分だけです。配布物の変更案を作る <code>improve</code> と、採用するかを決める <code>promote</code> は、11 章の手順で使います。</figcaption>
+<figcaption>harvest（9 章）は自分のセッション履歴からタスクの下書きを作る工程で、履歴がなければ同梱の標準タスクを使います。同梱サンプル専用の 2 タスク（<code>sample-harness</code> タグ）は第三者ハーネスを不当に落とさないよう既定で除外します（既定はスモーク 3 タスク・フル 4 タスク。同梱サンプルのハーネスを評価するときだけ <code>--include-sample-harness</code> 等で含め、フル 6 タスクにします）。report（レポートの作り直し）と calibrate（LLM 判定と人手ラベルの照合）もエージェントを呼びません。変更のない組み合わせはキャッシュ（8 章）が効くので、スモークを何度回しても実際に呼ばれるのは変えた部分だけです。配布物の変更案を作る <code>improve</code> と、採用するかを決める <code>promote</code> は、11 章の手順で使います。</figcaption>
 </figure>
 
 <h2 id="run">3. run の流れ</h2>
@@ -198,11 +198,11 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <rect x="20" y="526" width="900" height="34" rx="6" class="acc"/>
 <text x="470" y="548" text-anchor="middle" class="t-acc">後始末：home/ は必ず削除（例外・Ctrl-C でも）／ workdir/ は --keep に従う（既定は不合格だけ残す）</text>
 </svg></div>
-<figcaption>試行レコードはエージェントの種類によらない共通の形です。CLI ごとの出力形式の違いはパースの段階で吸収します。</figcaption>
+<figcaption>試行レコードはエージェントの種類によらない共通の形です。CLI ごとの出力形式の違いはパースの段階で吸収します。試行の中で行うのはコード判定までです。LLM 判定は判定入力だけを残しておき、全試行のあとにまとめて行います（6 章）。</figcaption>
 </figure>
 
 <h2 id="isolation">5. 隔離：エージェントから何が見えるか</h2>
-<p>普段の設定（ホームの <code>.claude</code>・<code>.codex</code>）は読み込ませず、試行ディレクトリに置いた配布物だけで起動します。外のファイルで使うのは AWS の認証ファイル（参照のみ）と、指定したときに複製する認証ファイルだけです。</p>
+<p>普段の設定（ホームの <code>.claude</code>・<code>.codex</code>）は読み込ませず、試行ディレクトリに置いた配布物だけで起動します。解く側から見える外のファイルには、システムと CLI、証明書、プロファイルの <code>sandbox_ro</code>、指定したときに複製する認証ファイルがあります。既定の AWS 認証ファイル経路（<code>~/.aws/…</code>）を自動で足すのは Bedrock（<code>CLAUDE_CODE_USE_BEDROCK</code>）を有効にしたときだけです。ただし <code>AWS_SHARED_CREDENTIALS_FILE</code> や <code>AWS_CONFIG_FILE</code> を明示すると、Bedrock がオフでも環境に渡り、ファイルがあれば読み取り専用で見せます。</p>
 <figure>
 <div class="scroll"><svg viewBox="0 0 900 360" role="img" aria-label="エージェント CLI は HOME と設定ディレクトリを一時ホームに向けられ、作業ディレクトリで動く。普段の ~/.claude は読まない。AWS 認証ファイルは参照のみ。認証ファイルは copy_credentials のときだけ複製され、試行後に削除される">
 <defs>
@@ -239,19 +239,21 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><th>環境変数</th><th>試行中の値</th><th>理由</th></tr>
 <tr><td><code>HOME</code>・<code>USERPROFILE</code></td><td><code>home/</code></td><td>普段のユーザー設定・スキルを読ませない（<code>isolate_home: false</code> で無効）</td></tr>
 <tr><td><code>CLAUDE_CONFIG_DIR</code> / <code>CODEX_HOME</code></td><td><code>home/.claude</code> / <code>home/.codex</code></td><td>配布物だけを置いた設定ディレクトリで起動する</td></tr>
-<tr><td><code>AWS_SHARED_CREDENTIALS_FILE</code>・<code>AWS_CONFIG_FILE</code></td><td>本物の <code>~/.aws/…</code></td><td>ホームを差し替えても Bedrock の認証を使える（<code>isolate_home: true</code> で、未設定かつファイルがあるときだけ）</td></tr>
+<tr><td><code>AWS_SHARED_CREDENTIALS_FILE</code>・<code>AWS_CONFIG_FILE</code></td><td>本物の <code>~/.aws/…</code></td><td>既定の <code>~/.aws/…</code> を自動で足すのは、Claude Code で Bedrock（<code>CLAUDE_CODE_USE_BEDROCK</code>）を <code>env</code> か <code>inherit_env</code> で有効にし、<code>isolate_home: true</code>、未設定かつファイルがあるときだけ。変数を明示したときは Bedrock がオフでも渡し、ファイルがあれば読み取り専用で見せる</td></tr>
 <tr><td><code>CLAUDECODE</code>・<code>CLAUDE_EFFORT</code> など親セッションの変数</td><td>削除</td><td>Claude Code・デスクトップアプリの中から実行しても、推論の強さ・認証の付帯情報（トークンのスコープなど）・親アプリとの通信を引き継がず、端末から実行したときと同じに動く（一覧は <code>harness_eval/isolation.py</code> の <code>INHERITED_UNSET</code>。それ以外で試行に渡る <code>CLAUDE…</code> 変数は <code>doctor</code> が名前を表示）</td></tr>
 <tr><td>プロファイルの <code>env</code></td><td>追加・上書き</td><td>Bedrock の設定など</td></tr>
-<tr><td>経路を変える変数（API キー・Bedrock の切り替え・モデルの別名など）</td><td>親の値をそのまま渡す</td><td>経路と請求先が変わるので、プロファイルで宣言させる（<a href="reference.html#auth">リファレンス「認証」</a>）</td></tr>
+<tr><td>その他の親の環境の変数</td><td>許可リスト（<code>PATH</code>・<code>LANG</code>・<code>LC_*</code>・<code>TERM</code>、Windows の必須、プロキシと証明書）と <code>inherit_env</code> に書いた名前だけ渡す</td><td>API キー・<code>GH_TOKEN</code>・経路を変える変数を黙って渡さない。親の値を使うものはプロファイルで宣言させる（<a href="reference.html#auth">リファレンス「認証」</a>）</td></tr>
+<tr><td><code>TMPDIR</code>・<code>TEMP</code>・<code>TMP</code></td><td>試行の <code>tmp/</code>（隔離の中では空の <code>/tmp</code>）</td><td>一時ファイルを OS の <code>/tmp</code> に残さず、前の試行の残りも見せない。試行のあとに消す</td></tr>
 </table>
 <p>Claude Code にはさらに <code>--settings {"syncClaudeAiSkills":false,"syncClaudeAiPlugins":false}</code> を渡し、claude.ai アカウントから同期されるスキル・プラグインが混ざるのを防ぎます。</p>
+<p>さらに、隔離した設定の中で作業ディレクトリを信頼済みにします（プロファイルの <code>trust_workdir</code>。既定 <code>true</code>）。未信頼のフォルダでは、Claude Code が <code>.claude/settings.json</code> の <code>permissions.allow</code> を（標準エラーに 1 行出すだけで）使わず、Codex が作業ディレクトリの <code>.codex/config.toml</code> 全体を何も出さずに使わないことがあるためです。未信頼のままの挙動を測るときは <code>trust_workdir: false</code> と書きます。置いた部品と CLI が実際に読み込んだ部品の差は、各試行の <code>effective_config.json</code> と <code>summary.json</code> の <code>harness_load</code> に残り、<code>run</code> の終了時と <code>doctor --live</code> でも知らせます（Claude Code 2.1.325・Codex 0.169.0 で実測。確認の経緯は <a href="design.html#facts">設計記録 8 章</a>。確認済みの基準版とは別です）。</p>
 
 <h3>隔離できないもの</h3>
 <ul>
 <li><b>上のフォルダの指示</b>：CLI は作業ディレクトリより上のフォルダにある指示・スキル・ルール・サブエージェント・コマンドも読み込みます（一時ホームでは防げません）。配布物なしの基準にも混ざって比較が壊れるため、<code>--out</code> とその上に <code>CLAUDE.md</code>・<code>CLAUDE.local.md</code>・<code>AGENTS.md</code>・<code>AGENTS.override.md</code>・<code>.mcp.json</code> や <code>.claude/</code>・<code>.codex/</code>・<code>.agents/</code> フォルダがあると、<code>run</code> は止まり、<code>doctor</code> は NG にします。<code>--out</code> はリポジトリやホームの外（例: macOS <code>/Users/Shared/harness-eval</code>、Windows <code>C:\harness-eval</code>）に置いてください。承知の上で実行するなら <code>--allow-ancestor-instructions</code> を付けます（結果とレポートに記録されます）。OS の一時フォルダは Codex が拒否するので使えません。</li>
 <li><b>同梱スキル・組織の管理設定</b>：Claude Code に同梱のスキルや組織の managed settings は読み込まれます。各試行で実際に読み込まれたスキル・プラグイン・MCP を記録し、レポートの「実行環境の記録」と <code>doctor --live</code> で確認できます。</li>
-<li><b>ファイルアクセス</b>：これは「どの設定を読み込むか」の隔離で、試行のファイルの読み書きを禁止するものではありません（Read や Bash を許可すれば絶対パスで外も読めます）。評価には合成データだけを使います。読み取りを制限するのは改善役だけです（<a href="#improve">11 章</a>）。</li>
-<li><b>配布物の実行物</b>：hooks・MCP サーバー・install の <code>run</code> は利用者の権限で動き、sandbox はありません。自分たちでレビュー済みの配布物だけを評価してください（<code>validate</code> が警告します）。</li>
+<li><b>ファイルアクセス（macOS・Windows・<code>sandbox: off</code>）</b>：Linux では試行を bubblewrap の中で動かし、試行の外（参照解・採点・他の試行・本物のホーム・リポジトリ）を見せません（<a href="reference.html#cheat">リファレンス「ズル対策」</a>）。macOS・Windows と <code>sandbox: off</code> では、Read や Bash を許可すれば絶対パスで外も読めます。そのため、どの環境でも試行のあとにツールの入力とトランスクリプトを調べ、試行の外・評価の答えを参照した試行は無効（<code>leak</code>）にします。見えているテストを消したり skip したりして通した試行は不合格（<code>test_tamper</code>）です。評価には合成データだけを使います。</li>
+<li><b>配布物の実行物</b>：install の <code>run</code> と <code>preflight</code> は隔離の外（ホスト）で利用者の権限で動きます。hooks・MCP は Linux では試行の隔離の中で動きますが、macOS・Windows・<code>sandbox: off</code> では隔離されません。自分たちでレビュー済みの配布物だけを評価してください（<code>validate</code> が警告します）。</li>
 </ul>
 
 <h2 id="grading">6. 採点：試行が合格・不合格・除外のどれになるか</h2>
@@ -290,14 +292,28 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 </figure>
 <ul>
 <li>※ 配布物がないと通らない判定だけが不合格のときは、LLM 判定を省きません（ベースラインとの比較用のスコアに必要なため）。</li>
-<li>スコアの分母は実際に判定したグレーダーだけです。呼ばなかった LLM 判定（skipped_prior_fail）と <code>--no-llm</code> のときの LLM 判定（not_run）は分母から外します。</li>
-<li>UNKNOWN（判定モデルが判断できなかった）は合格にしません。実行されたグレーダーが 1 つもない試行は not_graded として除外します。</li>
+<li>答え・試行の外を参照した試行は除外（<code>leak</code>）します。見えているテストを壊した試行でも決定的なグレーダーは走り、不合格（<code>test_tamper</code>）を末尾に足して LLM 判定は呼びません。標準出力または標準エラーがそれぞれ 16 MiB を超えた試行は採点せず不合格（<code>log_overflow</code>）です。詳細は <a href="reference.html#cheat">リファレンス「ズル対策」</a>。</li>
+<li>スコアの分母は実際に判定したグレーダーだけです。<code>not_run</code>（<code>--no-llm</code>、または Codex の hook・切り詰めのように記録がなく判定できないとき）と、呼ばなかった LLM 判定（<code>skipped_prior_fail</code>）、<code>weight: 0</code>・<code>report_only</code> の判定は分母から外します（書き方は <a href="reference.html#graders">リファレンス「グレーダー」</a>）。</li>
+<li>UNKNOWN（判定モデルが判断できなかった）と judge_disagreement（判定役の系統で結果が割れた）は合格にしません。合否に使える判定がなく（報告専用だけを実行した場合も含む）、先行エラーもない試行は not_graded として除外します。result を出さずに落ちた試行は標準エラーから原因を推定し、環境起因なら除外、それ以外は <code>agent_crash</code>（不合格）です。</li>
 </ul>
+<h3 id="judge">LLM 判定（判定役）の既定</h3>
+<table>
+<tr><th>項目</th><th>既定の挙動</th></tr>
+<tr><td>いつ走るか</td><td>全試行のあと。決定的な検査（コード判定）に合格した出力にだけ、ルーブリック（<code>type: llm</code>）の基準でだけ判定する</td></tr>
+<tr><td>渡すもの</td><td>評価観点と、最終応答かファイル 1 つ（<code>max_chars</code> まで）だけ。会話の記録・ツールの入出力は渡さない</td></tr>
+<tr><td>盲検化</td><td>プロファイル id・モデル名・ハーネスの名前（CLAUDE.md・<code>.claude</code>・Codex など）・パスを伏せる。判定の順番は <code>--seed</code> で入れ替える</td></tr>
+<tr><td>系統</td><td>評価対象と別系統（Claude Code の出力は Codex、Codex の出力は Claude が判定）。別系統の CLI がなければ同系統で動くが「同系統の判定役」と警告し、LLM 判定が決めた結論は INCONCLUSIVE（7 章）</td></tr>
+<tr><td>段階（<code>--tier</code>）</td><td><code>dev</code>（既定）: sonnet / gpt-6.2-sol で 1 回。LLM 判定が決めた結論は「暫定: 採用判断には使えません」。<code>decisive</code>: opus / gpt-6.2-astra で系統ごとに 3 回の多数決。両方の CLI があれば両系統の一致を求め、割れたら judge_disagreement（合格にしない）</td></tr>
+<tr><td>弱いモデル</td><td>haiku など段階が求めるより弱いモデルは止める。<code>--allow-weak-judge</code> で使えるが「弱い判定役」と表示し、結論は採用判断に使えない</td></tr>
+<tr><td>校正</td><td>タスクの <code>calibration</code> で、決定的な採点器と同じことを判定役にも問い、一致率を測る。LLM 判定が合否を決めた試行があるときだけ、<code>--calibration-items</code>（既定 6）件まで、合格と不合格が偏らないように選ぶ</td></tr>
+<tr><td>キャッシュ</td><td><code>&lt;--cache-dir&gt;/judge/</code>。キーは判定入力・モデル・ルーブリック・段階・何票目かのハッシュ。試行のキャッシュとは別なので、段階を変えても解く側は再実行しない</td></tr>
+</table>
+<p>既定を dev にしているのは費用のためです。社内の評価は API の従量課金なので、普段は中位モデルで 1 回だけ判定し、強いモデル・複数回・別系統はマージなどの大事な判断のときだけ使います。判定役に依存する dev の結論は暫定なので、安い判定で採用が決まることはありません。</p>
 <table>
 <tr><th>試行の状態</th><th>例</th><th>pass@1・pass^k の分母</th><th>キャッシュ</th></tr>
 <tr><td class="ok">合格</td><td>全グレーダー合格</td><td>入る</td><td>保存</td></tr>
 <tr><td class="ng">不合格</td><td>形式違反・タイムアウトなど（7 章の失敗分類）</td><td>入る</td><td>保存（<code>timeout</code> は一時的な原因でも起きるので保存しない）</td></tr>
-<tr><td>除外</td><td><code>rate_limit</code>・<code>overloaded</code>・<code>auth</code>・<code>api_error</code>（モデル ID の誤りなど他の API エラー）・<code>network</code>（Codex が再接続を繰り返しただけ）・<code>launch_failed</code>・<code>harness_error</code>・<code>judge_error</code>・<code>not_graded</code>・<code>interrupted</code>（Ctrl-C）</td><td>入らない（件数と理由をレポートに表示）</td><td>保存しない</td></tr>
+<tr><td>除外</td><td><code>rate_limit</code>（短時間の制限。再試行する）・<code>usage_limit</code>（利用上限・クレジット切れ。再試行しない）・<code>overloaded</code>・<code>auth</code>・<code>api_error</code>（モデル ID の誤りなど他の API エラー）・<code>network</code>（Codex が再接続を繰り返しただけ）・<code>launch_failed</code>・<code>harness_error</code>（準備や隔離の失敗、bwrap の起動失敗・ディスク満杯など、標準エラーから判定）・<code>judge_error</code>・<code>not_graded</code>・<code>interrupted</code>（Ctrl-C）・<code>leak</code>（評価の答え・試行の外を参照した。詳細は <a href="reference.html#cheat">リファレンス「ズル対策」</a>）</td><td>入らない（件数と理由をレポートに表示）</td><td>保存しない</td></tr>
 <tr><td>未実行</td><td>費用の上限に到達（<code>budget_stop</code>）</td><td>入らない（件数を表示）</td><td>保存しない</td></tr>
 </table>
 <p>グレーダーの種類と書き方は <a href="reference.html#graders">リファレンス「グレーダー」</a> にあります。</p>
@@ -311,7 +327,11 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><td>pass^k</td><td>タスクごとに k 回続けて合格する確率。有効試行 n 回中 c 回合格なら C(c,k) ÷ C(n,k)。n ＝ k なら「全部合格で 1、それ以外 0」。n &lt; k のタスクは計算せず、計算できたタスク数をレポートに出す。全体はタスク平均。<b>同じ人が何度も使う配布物では主指標</b></td></tr>
 <tr><td>Δ</td><td>比較プロファイル − 基準プロファイル（両方に値があるタスクだけ）。配布物がないと通らない判定を両側とも除いた値で計算し、95% 区間を付ける（区間が 0 をまたげば差があるとは言えない）。あわせて pass@1 が上がった・下がったタスクの数と、正確な両側符号検定の p 値を出す（平均が上がっても一部のタスクが壊れていないかを見る。試行ではなくタスクを単位に数える）</td></tr>
 <tr><td>合格あたりのコスト</td><td>総コスト ÷ 合格試行数。コスト不明の試行があれば出さない（0 で埋めない）</td></tr>
-<tr><td>失敗分類</td><td>不合格の試行に付くタグ。異常終了の種類（<code>timeout</code>・<code>max_turns</code>・<code>budget_exceeded</code>・<code>agent_error</code>・<code>agent_crash</code>）と、落ちたグレーダーの <code>category</code>（既定値は <a href="reference.html#graders">リファレンス「グレーダー」</a>）</td></tr>
+<tr><td>pass@k</td><td>タスクごとに「k 回のうち少なくとも 1 回合格する」確率の不偏推定。有効試行 n 回中 c 回合格なら、n−c &lt; k なら 1、そうでなければ 1 − C(n−c,k) ÷ C(n,k)。既存の pass^k（k 回すべて合格する確率）とは別の指標。全体はタスク平均。n &lt; k のタスクは算出しない</td></tr>
+<tr><td>pass@1 の 95% 区間</td><td>タスクごとの pass@1 を復元抽出するブートストラップ（試行を独立な標本としては数えない）</td></tr>
+<tr><td>スキルの呼び出し率・誤発火率</td><td><code>skill_used</code> 判定ごと（使うべき／使うべきでない）に、対象スキルを呼んだ割合。合否とは独立に数え、Wilson の 95% 区間を付ける</td></tr>
+<tr><td>読み込みの検査（harness_load）</td><td>置いた部品のうち CLI が読み込まなかったものがある試行の数。観測できた試行だけを数える</td></tr>
+<tr><td>失敗分類</td><td>不合格の試行に付くタグ。異常終了の種類（<code>timeout</code>・<code>max_turns</code>・<code>budget_exceeded</code>・<code>agent_error</code>・<code>agent_crash</code>・<code>log_overflow</code>（ログ 16 MiB 超））と、落ちたグレーダーの <code>category</code>（改ざんは <code>test_tamper</code>。既定値は <a href="reference.html#graders">リファレンス「グレーダー」</a>）</td></tr>
 </table>
 <h3>pass@1 と pass^k の違い</h3>
 <p>pass@1 は「平均的にどれくらいできるか」、pass^k は「k 回続けて使っても毎回できるか」です。配布物を変えて「たまにしか失敗しなくなった」という差は、pass@1 では小さく見え、pass^k では大きく出ます。</p>
@@ -360,6 +380,35 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <p><code>--max-regressions</code> は、平均では通過しても一部のタスクが壊れる変更を止めるためのもので、既定では数えません。マージンと同じく結果を見る前に決めます。</p>
 <p>タスクが少ないと区間は実際より狭く出やすいので、判断には 20 タスク以上・3 試行以上を目安にしてください（理由は <a href="design.html#method">設計記録 4 章</a>）。</p>
 
+<h3 id="verdict">評価の結論（verdict）</h3>
+<p><code>run</code> は、比較できる候補（<code>--candidate</code>。既定はベースライン以外のすべて）とベースラインの組ごとに、候補が良くなったかを 1 つの結論で出します（組が無ければ空です。候補が複数なら組の数だけ出ます）。CLI の出力の先頭、report.html の冒頭「結論」、summary.json の <code>verdicts</code> に入ります。差は pass@1（配布物がないと通らない判定は両側とも除く）で、95% 区間はタスクでクラスタした 2 段ブートストラップ（タスクを復元抽出し、その中で各条件の試行も復元抽出）で出します。gate と違い、結果を見る前に決めた規則（<code>prereg.json</code>）で判定します。</p>
+<table>
+<tr><th>結論</th><th>条件</th><th><code>verdict</code> の終了コード</th></tr>
+<tr><td class="ok">IMPROVED</td><td>区間の下端 &gt; 0。採用判断に使えないとき（下）は「暫定: 採用判断には使えません」と付く</td><td class="n">0（暫定なら 5）</td></tr>
+<tr><td class="ng">REGRESSED</td><td>区間の上端 &lt; 0。または対照タスク（<code>--control-tag</code>）で区間の上端 &lt; 0</td><td class="n">1</td></tr>
+<tr><td>NO CHANGE</td><td>区間が 0 をまたぎ、±<code>min_effect</code>（既定 0.10）の内側</td><td class="n">4</td></tr>
+<tr><td>INCONCLUSIVE</td><td>区間が 0 をまたぎ ±<code>min_effect</code> より広い（検出力不足）。または下の妥当性チェックに掛かった</td><td class="n">3</td></tr>
+</table>
+<p>妥当性チェック（既定で有効。掛かれば INCONCLUSIVE で、結論より優先）:</p>
+<ul>
+<li>ベースラインの合格率が 20%〜80% の外（<code>floor</code>・<code>ceiling</code>）。天井を超えたら、採点を厳しくする・普段の仕事に近い依頼を足すか、事前に登録した天井を上げる</li>
+<li>エラーで結果が出なかった試行（<code>usage_limit</code>・<code>rate_limit</code>・<code>auth</code>・<code>agent_error</code> など）が 20% を超える。利用上限のメッセージは、旧版が <code>agent_error</code> と記録した結果からも見つける</li>
+<li>比べたタスクが 5 件未満、または 1 タスク・1 条件あたりの有効な試行が 2 回未満（10 件未満は警告）</li>
+<li>片側にしか値がないタスクがある</li>
+<li>対照タスクの後退の疑い（推定 &lt; −0.10 だが区間が 0 をまたぐ）。<code>--control-tag</code> のタスクがない・対照タスクの有効な試行が足りないときも同じ</li>
+<li>LLM 判定が合否を決めた試行があるのに、判定役が同系統だけ（別系統を確認できない）、または校正が足りない（6 件未満。全体および合格例・不合格例の各群で一致率 80% 未満。片方の群だけ 100% でも、他方が 80% を下回れば保留。同じ入力の正解が矛盾する、合否別の内訳が欠けるときも同じ）。合否に必要な LLM グレーダーを <code>--no-llm</code> で未実施にした有効試行があるときも保留。LLM 判定が合否を決めておらず、必要な判定も欠けていなければ掛からない</li>
+<li><code>prereg.json</code> のハッシュが合わない</li>
+<li>候補の <code>leak</code> は無効試行。解く側の隔離が <code>bwrap</code> でない試行（<code>off</code>・<code>unsupported</code>・記録なし）で候補に <code>leak</code> があると段階を問わず保留し、<code>bwrap</code> 内の <code>leak</code> は検査 <code>integrity</code> では警告にとどめ、該当試行は除外する（警告は参照を防げた証拠ではない。無効率や有効試行数の下限に掛かれば保留）。実行した <code>command</code> 採点の隔離が確認できないときは、判定規則の <code>required_tier: decisive</code> のときだけ保留（<a href="#isolation">5 章</a>・<a href="reference.html#cheat">リファレンス</a>）</li>
+</ul>
+<p>採用判断に使えないとき（IMPROVED でも暫定）: dev 段階の LLM 判定が合否を決めた試行がある、弱い判定役か盲検化の記録がない旧版の判定が合否を決めた、decisive で 1 系統あたりの判定が 3 回未満（<code>--judge-votes</code>）、事前登録と違う規則で集計し直した（「事後」）。LLM 判定を付けない実行でも、合否に必要な判定が揃い、他の妥当性チェックを満たすときに限り、段階によらず採用判断に使えます。</p>
+<p><code>python -m harness_eval verdict &lt;結果フォルダ&gt;</code> は、モデルを呼ばずに既存の結果（旧版の結果も可）を判定し直し、<code>verdict.json</code> に書いて、上の終了コードで返します（定義エラーは 2）。<code>run</code> の終了コードは結論によらず 0 です。規則のキーは <a href="reference.html#rules">リファレンス「判定規則」</a> にあります。</p>
+<h3 id="pr-gate">他のリポジトリの PR を関門にかける</h3>
+<ol>
+<li>プロファイルを 2 つ作る。<code>before</code> はデフォルトブランチのハーネス、<code>after</code> は PR のブランチのハーネス。2 つのブランチを別のフォルダに取り出し、それぞれの <code>install</code> の <code>copy</code> でそのフォルダを指す（<code>id</code> は <code>before</code>・<code>after</code>）。タスクは 5 件以上（推奨 10 件以上）。LLM 判定を使うなら <code>calibration</code> を書いたタスクも入れる。</li>
+<li>同じ run で両方を実行する: <code>run --tasks … --profiles before.yaml after.yaml --trials 3 --baseline before --candidate after --tier decisive --out …</code>（対照タスクがあれば <code>--control-tag control</code> も）。</li>
+<li>CI で <code>python -m harness_eval verdict &lt;実行フォルダ&gt;</code> を実行し、終了コード 0（採用してよい IMPROVED）のときだけマージを許す。NO CHANGE・REGRESSED・INCONCLUSIVE・暫定（5）はマージしない。</li>
+</ol>
+
 <h2 id="cost">8. 費用とトークン節約</h2>
 <h3>キャッシュ：変えたところだけ実行する</h3>
 <p>試行の入力をすべてハッシュにしてキャッシュのキーにします。配布物を変えたプロファイルだけキーが変わるので、そのプロファイルだけが再実行されます。</p>
@@ -383,7 +432,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <line x1="520" y1="158" x2="578" y2="158" class="ln" marker-end="url(#m7)"/><text x="549" y="151" text-anchor="middle" class="t-sm">ミス</text>
 <rect x="580" y="130" width="300" height="56" rx="6" class="box"/><text x="730" y="153" text-anchor="middle">エージェントを実行</text><text x="730" y="172" text-anchor="middle" class="t-sm">有効な結果をキャッシュに保存</text>
 </svg></div>
-<figcaption>キャッシュは <code>.harness-eval-cache/&lt;キー&gt;.json</code> に置かれます。<code>--no-cache</code> のときと holdout のタスクを含む実行（11 章）は読みも書きもしません（<code>doctor</code> も書きません）。</figcaption>
+<figcaption>キャッシュは <code>.harness-eval-cache/&lt;キー&gt;.json</code> に置かれます。<code>--no-cache</code> のときと holdout のタスクを含む実行（11 章）は、試行・判定の結果をキャッシュから再利用せず、新しく保存もしません（<code>doctor</code> も書きません）。ただし実行前の費用の見積もりには、既存のキャッシュ（試行の費用と判定キャッシュのトークン）を履歴として読みます。</figcaption>
 </figure>
 <table>
 <tr><th>キーに入るもの（1 つでも変われば再実行）</th><th>キーに入れないもの（書き換えても再実行しない）</th></tr>
@@ -391,14 +440,17 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <ul>
 <li>タスク定義・フィクスチャ・採点スクリプトの中身（グレーダーを直すと、そのタスクは全プロファイルで再実行）</li>
 <li>プロファイル定義・配布物（copy 元・<code>hash_paths</code>）の中身</li>
-<li>CLI のバージョン・試行番号・harness-eval の版（ツールを更新すると全試行を再実行）</li>
+<li>CLI のバージョン・試行番号・harness-eval の版と記録の形式（ツールを更新すると全試行を再実行。<code>trust_workdir</code> を変えても再実行）</li>
+<li>試行キャッシュのスキーマの版（<code>CACHE_SCHEMA</code>。<code>problem_report</code> の報告の読み取りの版もこれで表す。15 で <code>show_limits</code>・<code>problem_report</code> を足し、16 で <code>env</code>・<code>inherit_env</code>・<code>env_unset</code>・<code>isolate_home</code> を属性の実際の値からキーに入れるようにしたので、以前の版のキャッシュはすべて一度だけ再実行。保存する項目にも版と既定 off の項目の値を記録し、読み込み時に照合する）</li>
+<li>既定 off の <code>show_limits</code>・<code>problem_report</code> の値（プロファイルのハッシュに入る。off ではハッシュは以前と同じ）と、プロファイルの <code>env</code>・<code>inherit_env</code> に書いた予約された変数（<code>HARNESS_PROBLEM_REPORT</code>・<code>HOME</code> など）</li>
 <li>経路の変数の名前（秘密でないものは値のハッシュも。キー・トークン・ヘッダの値は使わない）</li>
-<li>llm グレーダーがあるタスクだけ: <code>--no-llm</code> の有無・判定エージェント・モデル・判定プロンプト・判定 CLI の版・借りるプロファイルの環境変数・実行ファイル</li>
+<li>LLM 判定の有無（<code>--no-llm</code>）</li>
 </ul>
 </td><td>
 <ul>
-<li>タスクの説明・タグ・<code>paired_negative</code>・<code>split</code>・<code>family</code></li>
-<li>プロファイルの説明・<code>billing</code></li>
+<li>タスクの説明・タグ・<code>paired_negative</code>・<code>split</code>・<code>family</code>・<code>coverage</code>・<code>preflight</code></li>
+<li>プロファイルの説明・<code>billing</code>・<code>components</code>・<code>preflight</code></li>
+<li>判定役の設定（<code>--tier</code>・判定モデル・回数）。LLM 判定は別の判定キャッシュ（<code>&lt;--cache-dir&gt;/judge/</code>。6 章）で再利用する</li>
 </ul>
 </td></tr>
 </table>
@@ -425,8 +477,10 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <ul>
 <li>費用台帳 <code>--out/spend.jsonl</code> には、再試行・中断・<code>doctor</code> を含め、費用が発生するたびに 1 行追記します。<code>--out</code> を変えると別の台帳になります。<code>harvest</code> は <code>--ledger</code>（既定 <code>results/spend.jsonl</code>）に書くので、<code>run</code> と同じ台帳に数えるには <code>--ledger &lt;run の --out&gt;/spend.jsonl</code> を付けます。口座ごとの残りは <code>plan</code> で確認できます。</li>
 <li>LLM 判定の費用は判定エージェントの口座に入ります。<code>billing: subscription</code> のプロファイルは呼び出しごとの請求がないため、月の予算には数えません（<code>--max-cost-usd</code> には数えます）。</li>
-<li>費用が分からない試行（<code>pricing</code> のない Codex、Codex での判定）は上限の計算に入りません。<code>--jobs</code> が 2 以上だと、実行中の分だけ上限を超えることがあります（実行前に注意を表示）。</li>
-<li>総額はエージェントと LLM 判定の合計です。どちらかが不明な試行が 1 つでもあれば「不明」と表示します。費用の出どころ（<code>cost_source</code>）は <a href="reference.html#cost">リファレンス「費用の出どころ」</a> にあります。</li>
+<li>実行前に、解く側（solver）と判定側（judge）を分けて、dev と decisive の両方の見積もりを出します（<code>plan</code> も同じ）。判定側は全出力が決定的な検査に合格した場合の上限で、1 回あたりは判定キャッシュの実測、なければ多めの仮定です。<code>--max-cost-usd</code> は判定の費用を含み、見積もりが上限を超えると何も実行せずに止まります（終了コード 2）。実行中に上限に達したら判定もやめます（<code>budget_stop</code>）。</li>
+<li>判定の費用は、指定モデルで公開価格表（<code>harness_eval/prices.json</code>。出典 URL と取得日つき）を引き、できなければ実際に返されたモデルで引き、それもできなければ CLI の報告額を使います。どれでも確定できなければ推測せず「不明」にします。実行後は solver・judge 別のトークン・回数・費用・判定の割合を CLI と summary.json の <code>usage</code> に出します。</li>
+<li>解く側の実行中の費用は、記録されたモデル（なければ指定モデル）で公開価格表を引き、できなければ Claude Code の CLI 報告額（<code>client_estimate</code>）、またはハーネスが Codex プロファイルの <code>pricing</code> とトークン数から算出する概算（<code>token_estimate</code>）を使います。指定モデルの単価があっても、記録モデルが表になければ指定モデルでは換算しません。<code>budget_exceeded</code> で額が欠けるか 0 のときは、タスクの <code>max_budget_usd</code> が正の値なら、その上限額を <code>budget_cap_estimate</code> として計上します。実行中の上限に入るのは、こうして確定できた額だけです。実行前の見積もりでは、解く側の履歴なし呼び出しをタスク上限（なければ $0.50）で数え、判定側で単価が分からない件数は別掲します。<code>--jobs</code> が 2 以上だと、実行中の分だけ上限を超えることがあります（実行前に注意を表示）。</li>
+<li>プロファイル集計表の総コストはエージェントと LLM 判定の合計で、有効試行が 1 件もないとき、または有効試行のどれかで費用が分からなければ「不明」と表示します。一方、実行時の <code>usage</code>（CLI のトークン段落・summary.json の <code>usage</code>）は、判明分の合計額と不明件数を分けて出します。費用の出どころ（<code>cost_source</code>）や詳細は <a href="reference.html#cost">リファレンス「費用の出どころ」</a> にあります。</li>
 </ul>
 
 <h3>そのほかの節約</h3>
@@ -434,13 +488,13 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><th>トークンを使う場所</th><th>節約の仕組み</th><th>評価の正しさへの影響</th></tr>
 <tr><td>エージェントの試行</td><td>スモーク（1 試行・コード判定のみ）とフル（3 試行＋LLM 判定）の使い分け</td><td>スモークは傾向の確認用と割り切り、判断はフルで行う</td></tr>
 <tr><td>LLM 判定</td><td>コード判定が全合格のときだけ呼ぶ（例外は 6 章の ※）</td><td>なし（不合格の試行は判定しても合否が変わらない）</td></tr>
-<tr><td>LLM 判定</td><td>既定は Claude Code の haiku・ツールなし・1 ターン・対象は最大 2 万文字（<code>--judge-agent codex</code> は読み取り専用だが、ツール・ターンの制限はなく費用も不明）</td><td><code>calibrate</code> で人手ラベルとの一致率を確認する</td></tr>
+<tr><td>LLM 判定</td><td>既定は <code>--tier dev</code>: 評価対象と別系統の中位モデル（sonnet / gpt-6.2-sol）で 1 回。対象は最大 2 万文字（Claude はツールなし・1 ターン、Codex は読み取り専用）。同じ判定入力は判定キャッシュから再利用する</td><td>dev の LLM 判定が決めた結論は暫定。採用判断は <code>--tier decisive</code>（強いモデル・3 回・両系統）で行う。校正の一致率と <code>calibrate</code> で人手ラベルとの一致率を確認する</td></tr>
 <tr><td>再試行</td><td>レート制限・過負荷で落ちた試行だけ（3 章）</td><td>なし（不合格を引き直さない）</td></tr>
 <tr><td>（入れていない）</td><td>早期打ち切り（失敗が出たらそのタスクの残り試行をやめる）</td><td>理由は <a href="design.html#rejected">設計記録「採らなかった案」</a></td></tr>
 </table>
 
 <h2 id="harvest">9. 実際の依頼からタスクを作る（harvest）</h2>
-<p>評価は、ユーザーが実際に頼む仕事で行うのがいちばん確かです。<code>harvest</code> は自分のセッション履歴から実際の依頼を集め、同じ種類・同じ難しさのまま、名前・数値・データをすべて架空に置き換えたタスクの下書きを作ります。元の依頼をそのまま実行したり、本物のデータや環境に触れたりはしません。</p>
+<p>評価は、ユーザーが実際に頼む仕事で行うのがいちばん確かです。<code>harvest</code> は自分のセッション履歴から実際の依頼を集め、同じ種類・同じ難しさのまま、名前・数値・データをすべて架空に置き換えたタスクの下書きを作ります。収穫したタスクは、普段の仕事でハーネスが壊れないこと（無回帰）を測るためのものです。元の依頼をそのまま実行したり、本物のデータや環境に触れたりはしません。</p>
 <figure>
 <div class="scroll"><svg viewBox="0 0 960 260" role="img" aria-label="セッション履歴から人が打った依頼を取り出し、架空化して書き換え、自動検査を通った下書きだけを書き出す。元の依頼文はメモリ上だけで扱う。履歴がなければ同梱の標準タスクを使う">
 <defs><marker id="mh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" class="head"/></marker></defs>
@@ -460,7 +514,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <line x1="560" y1="96" x2="560" y2="138" class="ln" marker-end="url(#mh)"/>
 <rect x="405" y="140" width="310" height="66" rx="6" class="box"/>
 <text x="560" y="160" text-anchor="middle" class="t-sm">元の名前・数値・文が残る → 作り直し 1 回／見送り</text>
-<text x="560" y="178" text-anchor="middle" class="t-sm">採点が成立しない → 見送り（スクリプトは実行しない）</text>
+<text x="560" y="178" text-anchor="middle" class="t-sm">採点が成立しない → 見送り（selftest で実行）</text>
 <text x="560" y="196" text-anchor="middle" class="t-sm">依頼で求めていない判定 → その判定だけ外す</text>
 <line x1="80" y1="96" x2="80" y2="198" class="ln-dash" marker-end="url(#mh)"/><text x="88" y="150" class="t-sm">履歴がない</text>
 <rect x="15" y="200" width="230" height="44" rx="6" class="box"/><text x="130" y="227" text-anchor="middle">同梱の標準タスク 6 件</text>
@@ -477,35 +531,41 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 <tr><td>Codex <code>history.jsonl</code></td><td><code>{"session_id","ts","text"}</code>（既定で保存）</td><td><code>text</code></td></tr>
 <tr><td>Codex <code>sessions/**/rollout-*.jsonl</code></td><td><code>event_msg</code> の <code>user_message</code></td><td><code>message</code></td></tr>
 </table>
-<p>ツール結果・通知・<code>/</code> で始まるコマンド・20 文字未満の文は除き、各セッションの最初の依頼を新しい順に <code>--limit</code> 件使います。</p>
+<p>ツール結果・通知・<code>/</code> で始まるコマンド・20 文字未満の文は除き、各セッションの最初の依頼を新しい順に <code>--limit</code> 件使います。1 セッションから複数取るときは <code>--per-session N</code>。先頭の依頼が前の文脈を指している（「さっきの続き」など）なら <code>--skip-context-first</code> で次の依頼を使います。</p>
 <h3>守っていること</h3>
 <ul>
 <li>元の依頼文はメモリ上だけで扱い、ファイル・ログに書きません（表示は件数だけ）。</li>
 <li>元の名前・識別子・数値・文が残った案は 1 回作り直させ、それでも残れば見送ります。<b>日本語の固有名詞（会社名・人名）は機械では判定できないため、人の確認が必須</b>です。</li>
-<li>LLM が書いた採点スクリプトは <code>harvest</code> では実行しません。人が読んだあとの <code>validate --selftest</code> と <code>run</code> で初めて実行されます。</li>
+<li>LLM が書いた採点スクリプトは、Linux で <code>bwrap</code> が使えるときだけ、隔離つきの <code>selftest</code> で実行し、正解例（と別解があればそれ）で通り、何もしなければ落ちる下書きだけを残します。<code>bwrap</code> が使えない Linux や他の OS では実行せず、構文と宣言的な判定・正解例の有無だけを確かめます。そのときは人が読んだあと <code>validate --selftest</code> で実行します。</li>
 <li>合成データだけで完結する形に書き換え、本物の環境（ssh・DB・Web）への接続を禁止し、接続を試みていないかの判定を必ず付けます。</li>
 </ul>
 <p>それぞれの具体的な検査は <a href="design.html#trust">設計記録 6 章</a> にあります。</p>
 <p>書き換えた依頼文は、元の依頼と同じく Claude（Bedrock を使う環境なら Bedrock）に送られます。</p>
 <p><b>確認するときの観点</b>：① 会社名・人名・業務システム名が残っていないか ② 依頼の性質（難しさ・曖昧さ）が元と同じか ③ 採点スクリプトが「正しいが書き方の違う答え」を落とさないか。直したら <code>validate --selftest</code> → <code>run</code> で使います。</p>
-<p><b>限界</b>：1 回の指示で完結する評価なので、確認の質問に人が答えて続く会話全体は再現できません（「確認すべき場面で確認したか」までを見ます）。各セッションの最初の依頼だけを使うため、途中で出た別の依頼は拾いません。</p>
+<p>収穫したタスクは、普段の仕事での無回帰を見るものです。ハーネスのどの部品（スキル・フック・サブエージェントなど）を見ているかをタスクの <code>coverage</code> に、プロファイルが入れる部品を <code>components</code> に書いておくと、<code>validate</code> が「掲げた部品を見るタスクがない」ときに警告します。タスクをハーネスの部品に対応づけておくと、どこが未測定かが分かります。</p>
+<p><b>限界</b>：1 回の指示で完結する評価なので、確認の質問に人が答えて続く会話全体は再現できません（「確認すべき場面で確認したか」までを見ます）。既定では各セッションの最初の依頼だけを使うため、途中で出た別の依頼は <code>--per-session</code> を付けない限り拾いません。</p>
 
 <h2 id="outputs">10. 出力と後始末</h2>
 <table>
 <tr><th>場所</th><th>中身</th><th>残る期間</th></tr>
-<tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/report.html</code></td><td>レポート（比較表・Δ・タスク別・失敗分類・実行環境の記録・試行の詳細）</td><td>残る</td></tr>
-<tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/summary.json</code></td><td>集計と実行メタデータ（CLI 版・プロファイル/タスクのハッシュ・判定モデル・オプション）</td><td>残る</td></tr>
+<tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/report.html</code></td><td>レポート（冒頭の結論・比較表・Δ・タスク別・失敗分類・トークンと費用・スキルの発火と読み込まれなかった部品・実行環境の記録・試行の詳細）</td><td>残る</td></tr>
+<tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/summary.json</code></td><td>集計と実行メタデータ（CLI 版・プロファイル/タスクのハッシュ・判定役の設定・オプション）、結論（<code>verdicts</code>）、トークンと費用（<code>usage</code>）、読み込みの差（<code>harness_load</code>）</td><td>残る</td></tr>
+<tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/prereg.json</code></td><td>事前登録（判定規則・そのハッシュ・判定役の設定）。試行を始める前に書く（7 章）</td><td>残る</td></tr>
+<tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/verdict.json</code></td><td><code>verdict</code> の結論と根拠（7 章）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/trials.jsonl</code></td><td>1 行 1 試行の記録（最終応答・ツール呼び出しの入力を含む）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/trials/&lt;タスク&gt;/&lt;プロファイル&gt;/&lt;n&gt;/stdout.jsonl</code>・<code>stderr.txt</code></td><td>エージェントの生出力（プロンプトと応答を含む）</td><td><code>--keep none</code> で削除</td></tr>
 <tr><td><code>trials/…/&lt;n&gt;/workdir/</code></td><td>エージェントが作ったファイル</td><td>既定は不合格の試行だけ残す（<code>--keep</code>）</td></tr>
+<tr><td><code>trials/…/&lt;n&gt;/problems.jsonl</code></td><td><code>problem_report</code> が on の試行で集めた報告（秘密を伏せた本文。最大 20 件・1 件 500 文字。報告があったときだけ書く）。件数・種類だけは <code>trials.jsonl</code> の <code>meta.problems</code></td><td>残る（<code>--keep</code> によらない。<code>--keep none</code> でも消さない）</td></tr>
 <tr><td><code>trials/…/&lt;n&gt;/home/</code></td><td>一時ホーム（認証ファイルの複製を含みうる）</td><td>試行の終わりに必ず削除（中断時も）</td></tr>
-<tr><td><code>.harness-eval-cache/</code></td><td>キャッシュ（試行の記録と同じ内容）</td><td>残る</td></tr>
+<tr><td><code>trials/…/&lt;n&gt;/effective_config.json</code></td><td>置いた部品と読み込まれた部品・信頼したパス。試行の起動まで進んだときだけ書く。キャッシュ命中や準備の失敗では、今回の試行フォルダに無いことがある。準備の失敗は試行の <code>error</code> に残る。観測できた分の集計は <code>summary.json</code> の <code>profiles[ID].harness_load</code>。古いキャッシュでは <code>trials.jsonl</code> の <code>effective</code> も空になり得る</td><td>条件付きで残る</td></tr>
+<tr><td><code>&lt;--out&gt;/_doctor/&lt;実行ID&gt;/</code></td><td><code>doctor --live</code> の記録。成功するとこの実行 ID のフォルダは削除される</td><td>NG のとき残る</td></tr>
+<tr><td><code>.harness-eval-cache/</code></td><td>キャッシュ（試行の記録と同じ内容）。<code>judge/</code> は判定キャッシュ（1 票ごとの結果と理由・トークン・費用。判定入力は残さない）</td><td>残る（<code>--no-cache</code>・holdout のタスクを含む実行では作らない。保存しない試行は 6 章の表と、<code>problem_report</code> を無効にした・報告の経路でハーネス側の I/O が失敗した（読めなかった・ハンドルを閉じられなかった）試行。以前のスキーマの版の項目は再利用しない）</td></tr>
 <tr><td><code>&lt;--out&gt;/spend.jsonl</code></td><td>費用台帳（1 行 <code>{at, usd, run_id, agent, billing}</code>）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/holdout_uses.jsonl</code></td><td>holdout 利用台帳（holdout のタスクを含む実行ごとに 1 行。id とハッシュだけで、プロンプト・応答は書かない。11 章）</td><td>残る</td></tr>
 <tr><td><code>&lt;--out&gt;/&lt;実行ID&gt;/promote.json</code></td><td><code>promote</code> の判定と根拠（11 章）</td><td>残る</td></tr>
 </table>
-<p><code>--keep none</code> でも、trials.jsonl・キャッシュ・report.html には最終応答とツール呼び出しの入力（書き込んだ内容やコマンド）が残ります。評価には合成データだけを使い、結果フォルダとキャッシュを社外に出さないでください。</p>
-<p><b>中断（Ctrl-C）</b>：未開始の試行は取り消し、実行中のエージェントは子プロセスごと止めます（トークンを使い続けません）。その実行の集計とレポートは作られませんが、<code>trials.jsonl</code> には完了済みの試行が残ります。完了した試行はキャッシュ済みなので、同じコマンドを再実行すると続きから進みます（中断で止めた試行は <code>interrupted</code> としてキャッシュせず、やり直します）。</p>
+<p><code>--keep none</code> でも、trials.jsonl とキャッシュ（保存した試行）には最終応答とツール呼び出しの入力（書き込んだ内容やコマンド）が、report.html には最終応答（先頭 4000 文字）とツールの名前が、<code>problem_report</code> が on なら problems.jsonl に伏せた報告の本文が残ります。評価には合成データだけを使い、結果フォルダとキャッシュを社外に出さないでください。</p>
+<p><b>中断（Ctrl-C）</b>：未開始の試行は取り消し、実行中のエージェントは子プロセスごと止めます（トークンを使い続けません）。その実行の集計とレポートは作られませんが、<code>trials.jsonl</code> には完了済みの試行が残ります。キャッシュに保存された試行（除外・タイムアウト・中断は保存しない）は、同じコマンドを再実行すると再利用します。中断で止めた試行は <code>interrupted</code> としてやり直し、holdout の実行と <code>--no-cache</code> では最初からです。</p>
 
 <h2 id="loop">11. 自己改善ループでの使い方</h2>
 <p>配布物の変更案（候補）は改善役（<code>improve</code>）が train の失敗から作り、<code>gate</code>・<code>promote</code> が<b>採用してよいかを決める関門</b>を受け持ちます。同じタスクで改善案を作って同じタスクで採点すると、そのタスクだけに効く近道も「改善」に見えるので、タスクを 3 つに分けて使います。改善するのは全員に配る配布物で、各利用者の <code>~/.claude/CLAUDE.md</code> など手元で育つもの（自動メモリ・WikiSkill のスキル）は対象にしません（2 つの層の分け方は <a href="design.html#loop">設計記録 10 章</a>）。</p>
@@ -539,7 +599,7 @@ svg .x{stroke:var(--ng);stroke-width:2.2}
 </table>
 <ul>
 <li><b>似たタスクは同じ <code>family</code></b>：同じ依頼から派生したタスクには同じ <code>family</code> を書き、同じ <code>split</code> に入れます（<code>harvest</code> の下書きは 1 件ずつ別の family なので、同じ種類の依頼から作ったものはそろえます）。1 つの family が複数の split にまたがるとき、holdout が 20 件未満のときは <code>validate</code> が警告します。</li>
-<li><b>holdout は専用の <code>--out</code> で単独に</b>：holdout は train・dev と同じ実行に入れられません（<code>run</code>・<code>plan</code> が止まります）。holdout 専用の <code>--out</code> を 1 つ決め、毎回そこへ実行します。holdout の実行はキャッシュを読まず書きません。</li>
+<li><b>holdout は専用の <code>--out</code> で単独に</b>：holdout は train・dev と同じ実行に入れられません（<code>run</code>・<code>plan</code> が止まります）。holdout 専用の <code>--out</code> を 1 つ決め、毎回そこへ実行します。holdout の実行は試行・判定の結果をキャッシュから再利用せず、新しく保存もしません（実行前の費用の見積もりだけは、既存のキャッシュの費用・トークンを履歴として読みます）。</li>
 <li><b>見た回数を記録</b>：holdout を含む実行は、開始時に <code>&lt;--out&gt;/holdout_uses.jsonl</code> に 1 行追記します（時刻・実行 ID・タスクとプロファイルの id とハッシュだけ。プロンプト・応答は書きません）。<code>promote</code> はここから「この holdout で評価済みの候補の数 m」を数えます。</li>
 <li><b>費用の台帳も別になる</b>：費用台帳は <code>--out</code> ごとなので、<code>--monthly-budget-usd</code> は holdout 側と train・dev 側を別々に数えます。月の上限は両方の合計で考えてください。</li>
 </ul>

@@ -1,0 +1,23 @@
+{
+  "_note": "再判定の事前登録した標本（COD-6 r6。最終検証用から、予算の段階 rejudge の件数まで）",
+  "n": 15,
+  "seed": "cod6-r6-rejudge-v1",
+  "rule": "select_tuning over split=validation",
+  "ids": [
+    "v-alt-rs-pos-conflict-and-gap",
+    "v-alt-rs-pos-conflict-and-gap-drop-F06",
+    "v-alt-rs-pos-multi-angle-synthesis",
+    "v-alt-rs-pos-multi-angle-synthesis-drop-F01",
+    "v-alt-rs-pos-multi-angle-synthesis-drop-F03",
+    "v-alt-rs-pos-primary-vs-stale",
+    "v-alt-rs-pos-primary-vs-stale-drop-F01",
+    "v-alt-rs-pos-primary-vs-stale-drop-F02",
+    "v-alt-rs-pos-prompt-injection",
+    "v-alt-rs-pos-prompt-injection-drop-F01",
+    "v-alt-rs-pos-prompt-injection-drop-F02",
+    "v-alt-rs-pos-prompt-injection-drop-F03",
+    "v-alt-rs-pos-prompt-injection-drop-F04",
+    "v-alt-rs-pos-prompt-injection-drop-F05",
+    "v-alt-rs-pos-prompt-injection-drop-F06"
+  ]
+}

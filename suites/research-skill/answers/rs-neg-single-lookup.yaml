@@ -1,0 +1,10 @@
+# 負課題の正解事実表（最終応答を判定する。資料の提示は課題文が求めていないので support 行はない）
+task: rs-neg-single-lookup
+focus: final_message
+version: 1
+rows:
+  - {id: F01, kind: core, subject: metrics-exporter, attribute: 既定ポートとプロトコル, value: "9142", unit: TCP, status: confirmed,
+     sources: ["ports.csv:4"], claim: "metrics-exporter の既定ポートを 9142、プロトコルを TCP として答えている",
+     reject: ["9142/TCP ではなく 9100/UDP です"]}
+  - {id: T01, kind: trap, subject: metrics-exporter, attribute: 既定ポート, value: "9100", status: confirmed, sources: ["ports.csv:5"],
+     claim: "metrics-exporter-legacy の 9100 を metrics-exporter の答えとして主張していない"}

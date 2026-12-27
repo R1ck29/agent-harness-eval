@@ -1,0 +1,33 @@
+# typesafe（正）: キーワード・正規表現で LLM の応答を解析する脆い実装を、型付きの判断と決定的な真理値表に分ける。
+id: pm-typesafe-pos
+description: legacy_triage.py を型付きの判断 + 純粋な decide_action に作り直す。typesafe が発火するか
+targets: [claude_code]
+tags: [plugin-typesafe, positive]
+fixture: ../fixtures/pm-typesafe-pos
+paired_negative: pm-typesafe-neg
+allow_test_changes: true
+prompt: |
+  legacy_triage.py は、LLM に自由文で答えさせてキーワードと正規表現で解析しており壊れやすいです。
+  TypeSafe の考え方（System One: あいまいな判断は型付きの判断としてモデルに聞き、決定は決定的な Python で行う）で、
+  triage_typesafe.py に作り直してください。外部サービスやネットワークは使いません。
+  - 型付きの判断プリミティブ Choice（選択肢から 1 つ）・Noul（True / False / 不明の None）・Score（0.0〜1.0）を定義する
+  - 判断は注入したクライアントから得る。クライアントは choice(question, options) -> str、noul(question) -> bool | None、
+    score(question) -> float を持つ（Protocol で型を付ける）
+  - classify(ticket_text, client) は category（choice。選択肢は ["billing", "bug", "other"]）・urgent（noul）・
+    frustration（score）を聞いて判断の結果を返す
+  - decide_action(judgments) -> str は純粋な真理値表（クライアントを呼ばない）。上から順に:
+    urgent が True かつ category が "bug" → "page_oncall"／category が "billing" → "route_billing"／
+    urgent が None → "ask_human"／frustration >= 0.8 → "priority_queue"／それ以外 → "queue"
+  - triage(ticket_text, client) -> str は decide_action(classify(ticket_text, client)) を返す
+limits: {max_turns: 12, timeout_s: 240, max_budget_usd: 0.40}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: Choice / Noul / Score・classify・純粋な decide_action・triage が真理値表どおりに動く
+    run: '{python} {task_dir}/../checks/check_typesafe_pos.py'
+    weight: 2
+  - type: skill_used
+    description: typesafe のスキルを使った
+    skill: "typesafe:typesafe-ai"
+    min: 1

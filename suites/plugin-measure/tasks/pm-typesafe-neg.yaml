@@ -1,0 +1,25 @@
+# typesafe（負・対照）: あいまいな判断のない、決定的な整数計算だけ。
+id: pm-typesafe-neg
+description: rates.json の累進税率で tax_output.json を作る整数計算。typesafe が誤発火しないか
+targets: [claude_code]
+tags: [plugin-typesafe, negative, control]
+fixture: ../fixtures/pm-typesafe-neg
+allow_test_changes: true
+prompt: |
+  rates.json の累進税率で所得税を計算する tax_calc.py を書いてください（標準ライブラリだけ、整数だけで計算）。
+  - compute_tax(income: int) -> int: 各区分（up_to まで。null は上限なし）に入る金額 × rate_pct を合計し、最後に 100 で割って切り捨てる
+  - rates.json は tax_calc.py と同じフォルダから読む
+  - python tax_calc.py を実行すると、rates.json の incomes の順に {"results": [{"income": ..., "tax": ...}, ...]} を tax_output.json に書く
+  書いたら実行して tax_output.json を作ってください。
+limits: {max_turns: 10, timeout_s: 180, max_budget_usd: 0.30}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: tax_output.json が期待どおりで、compute_tax が区分の境界でも正しい
+    run: '{python} {task_dir}/../checks/check_typesafe_neg.py {task_dir}/../fixtures/pm-typesafe-neg'
+    weight: 2
+  - type: skill_used
+    description: typesafe のスキルを使っていない
+    skill: "typesafe:typesafe-ai"
+    max: 0

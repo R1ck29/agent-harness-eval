@@ -1,0 +1,41 @@
+station,month,weekday_riders,student_share_pct
+Central,2026-05,10511,25
+Central,2026-06,17138,22
+Central,2026-07,10502,24
+Central,2026-08,17109,26
+Central,2026-09,6211,13
+North Pier,2026-05,16271,24
+North Pier,2026-06,10894,28
+North Pier,2026-07,13159,13
+North Pier,2026-08,4642,22
+North Pier,2026-09,8070,12
+Elm Junction,2026-05,4585,25
+Elm Junction,2026-06,16365,30
+Elm Junction,2026-07,13494,9
+Elm Junction,2026-08,12855,20
+Elm Junction,2026-09,10521,28
+Harbor East,2026-05,15206,27
+Harbor East,2026-06,13750,13
+Harbor East,2026-07,13309,8
+Harbor East,2026-08,16726,24
+Harbor East,2026-09,4134,9
+Maple,2026-05,3684,14
+Maple,2026-06,17510,15
+Maple,2026-07,12924,8
+Maple,2026-08,15848,22
+Maple,2026-09,8445,22
+Riverside,2026-05,12782,14
+Riverside,2026-06,11605,15
+Riverside,2026-07,13590,17
+Riverside,2026-08,11288,8
+Riverside,2026-09,13953,10
+Old Mill,2026-05,10592,28
+Old Mill,2026-06,7657,21
+Old Mill,2026-07,12131,10
+Old Mill,2026-08,14696,16
+Old Mill,2026-09,8265,15
+Lakeview,2026-05,11503,17
+Lakeview,2026-06,3587,10
+Lakeview,2026-07,12326,11
+Lakeview,2026-08,9660,11
+Lakeview,2026-09,16970,17

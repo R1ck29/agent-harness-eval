@@ -1,7 +1,7 @@
 """テスト用の偽 claude CLI。実機（v2.1.304）で観測した stream-json の形を再現する。
 
 振る舞いはプロンプトと CLAUDE_CONFIG_DIR の中身で決まる:
-- FAKE_TIMEOUT を含む → 長時間 sleep（タイムアウト試験）
+- FAKE_TIMEOUT を含む → 長時間 sleep（タイムアウト試験。秒数は環境変数 FAKE_TIMEOUT_SECONDS、既定 60）
 - FAKE_RATELIMIT を含む → 初回は 429 で失敗、2 回目以降成功（FAKE_STATE_DIR にカウンタ）
 - sales.csv を含む → 月別集計。CLAUDE.md に「売上合計」があればその形式で書く。
   スキルがあり「月ごと」を含めば Skill ツールを呼ぶ
@@ -26,8 +26,16 @@ if log:
         f.write(json.dumps({"argv": args, "home": os.environ.get("HOME"),
                             "cfg": os.environ.get("CLAUDE_CONFIG_DIR"), "cwd": os.getcwd(),
                             "claudecode": os.environ.get("CLAUDECODE"),
-                            "marker": os.environ.get("FAKE_MARKER")}) + "\n")
+                            "marker": os.environ.get("FAKE_MARKER"), "pid": os.getpid()}) + "\n")
 prompt = sys.stdin.read()  # 本物と同じく -p のプロンプトは標準入力から読む
+if os.environ.get("FAKE_PROMPT_LOG"):  # 試行に渡ったプロンプト（標準入力）をそのまま記録する（show_limits の試験）
+    with open(os.environ["FAKE_PROMPT_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"agent": "claude_code", "prompt": prompt, "report_env": os.environ.get("HARNESS_PROBLEM_REPORT")},
+                           ensure_ascii=False) + "\n")
+report_events = []  # 問題の報告（problem_report の試験）。書いたあと、init の後ろにツールイベントとして出す
+if os.environ.get("FAKE_PROBLEM_REPORT") and os.environ.get("HARNESS_PROBLEM_REPORT"):
+    import fake_report
+    report_events = fake_report.claude_events(fake_report.write(os.environ["FAKE_PROBLEM_REPORT"]))
 fmt = args[args.index("--output-format") + 1]
 
 
@@ -77,7 +85,7 @@ def api_client():
     if "--json-schema" in args:
         tools.append("StructuredOutput")
     mode = args[args.index("--permission-mode") + 1] if "--permission-mode" in args else "auto"
-    out_line = lambda o: print(json.dumps(o, ensure_ascii=False), flush=True)  # noqa: E731
+    out_line = lambda o: print(json.dumps(o, ensure_ascii=False), flush=True)
     out_line({"type": "system", "subtype": "init", "tools": tools, "permissionMode": mode, "claude_code_version": "9.9.9"})
     messages, structured = [{"role": "user", "content": prompt}], None
     for _ in range(40):
@@ -154,7 +162,41 @@ def improver():
     sys.exit(0)
 
 cfg = Path(os.environ["CLAUDE_CONFIG_DIR"])
-skills = sorted(p.name for p in (cfg / "skills").iterdir()) if (cfg / "skills").is_dir() else []
+
+
+def _skills(base):
+    return sorted(path.parent.name for path in base.glob("*/SKILL.md")) if base.is_dir() else []
+
+
+def _agents(base):
+    return sorted(path.stem for path in base.glob("*.md")) if base.is_dir() else []
+
+
+def _mcp_servers(path):
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return []
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return sorted(servers) if isinstance(servers, dict) else []
+
+
+try:
+    claude_config = json.loads((cfg / ".claude.json").read_text(encoding="utf-8"))
+except (OSError, ValueError, UnicodeDecodeError):
+    claude_config = {}
+projects = claude_config.get("projects") if isinstance(claude_config, dict) else {}
+project = projects.get(str(Path.cwd().resolve()), {}) if isinstance(projects, dict) else {}
+trusted = isinstance(project, dict) and project.get("hasTrustDialogAccepted") is True
+if (Path.cwd() / ".claude" / "settings.json").is_file() and not trusted:
+    print("Project directory has not been trusted", file=sys.stderr)
+skills = _skills(cfg / "skills") + _skills(Path.cwd() / ".claude" / "skills")
+if os.environ.get("FAKE_DROP_SKILLS"):
+    skills = []
+agents = _agents(cfg / "agents") + _agents(Path.cwd() / ".claude" / "agents")
+mcp_servers = _mcp_servers(cfg / ".claude.json") + _mcp_servers(Path.cwd() / ".mcp.json")
 claude_md = (cfg / "CLAUDE.md").read_text(encoding="utf-8") if (cfg / "CLAUDE.md").exists() else ""
 
 
@@ -213,8 +255,18 @@ if fmt == "json":  # LLM 判定
         sys.exit(1)
     content = prompt.split("<<<", 1)[-1]
     verdict = "PASS" if "2026-03" in content and "店" in content else "FAIL"
-    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": f"{verdict}\n偽の判定",
-                      "total_cost_usd": 0.001}))
+    if os.environ.get("FAKE_JUDGE_PROMPT_LOG"):  # 判定入力の確認用（盲検化・最小の入力）
+        with open(os.environ["FAKE_JUDGE_PROMPT_LOG"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({"family": "claude_code", "model": args[args.index("--model") + 1] if "--model" in args else None,
+                                "prompt": prompt}, ensure_ascii=False) + "\n")
+    if os.environ.get("FAKE_JUDGE_VERDICT"):
+        verdict = os.environ["FAKE_JUDGE_VERDICT"]
+    res = {"type": "result", "subtype": "success", "is_error": False, "result": f"{verdict}\n偽の判定", "total_cost_usd": 0.001}
+    if os.environ.get("FAKE_JUDGE_ACTUAL_MODEL"):
+        res["model"] = os.environ["FAKE_JUDGE_ACTUAL_MODEL"]
+    if os.environ.get("FAKE_JUDGE_USAGE"):
+        res["usage"] = {"input_tokens": 1000, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 100, "output_tokens": 20}
+    print(json.dumps(res))
     sys.exit(0)
 
 assert "--verbose" in args, "stream-json には --verbose が必要"
@@ -225,10 +277,13 @@ if "--include-hook-events" in args and settings.exists() and "SessionStart" in s
     out({"type": "system", "subtype": "hook_response", "hook_id": "h1", "hook_name": "SessionStart:startup",
          "hook_event": "SessionStart", "output": "", "stdout": "", "stderr": "", "exit_code": 0, "outcome": "success"})
 out({"type": "system", "subtype": "init", "claude_code_version": "9.9.9", "model": "fake-model",
-     "skills": skills + ["bundled-skill"], "plugins": [], "mcp_servers": [], "agents": []})
+     "skills": skills + ["bundled-skill"], "plugins": [],
+     "mcp_servers": [{"name": name, "status": "ready"} for name in mcp_servers], "agents": agents})
+for ev in report_events:
+    out(ev)
 
 if "FAKE_TIMEOUT" in prompt:
-    time.sleep(60)
+    time.sleep(float(os.environ.get("FAKE_TIMEOUT_SECONDS") or 60))
 if "FAKE_RATELIMIT" in prompt:
     state = Path(os.environ["FAKE_STATE_DIR"]) / "ratelimit"
     n = int(state.read_text()) if state.exists() else 0
@@ -237,6 +292,10 @@ if "FAKE_RATELIMIT" in prompt:
         result("API Error: 429 rate limited", cost=0.0, is_error=True, api_error_status=429)
         sys.exit(1)
     result("ok after retry")
+    sys.exit(0)
+
+if prompt == "Reply with exactly: OK":
+    result("OK", turns=1)
     sys.exit(0)
 
 if "17 × 23" in prompt:

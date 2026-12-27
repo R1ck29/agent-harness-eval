@@ -55,15 +55,173 @@ def _ci(ci: list[float] | None) -> str:
     return "" if not ci else f"<br><span class='mut'>[{ci[0] * 100:+.0f}, {ci[1] * 100:+.0f}]</span>"
 
 
+
+def _rate(x: float | None, ci: list[float] | None, n: int) -> str:
+    if x is None:
+        return "<span class='mut'>—</span>"
+    band = f"<br><span class='mut'>[{ci[0] * 100:.0f}, {ci[1] * 100:.0f}]</span>" if ci else ""
+    return f"{x * 100:.0f}% <span class='mut'>(n={n})</span>{band}"
+
+
+def _load_cell(hl: dict[str, Any]) -> str:
+    if not hl.get("with_missing"):
+        checked = hl.get("checked")
+        return "<span class='mut'>—</span>" if not checked else f"<span class='ok'>0/{checked} 試行</span>"
+    bits = []
+    for kind, names in (hl.get("missing") or {}).items():
+        bits.append(f"{kind}: " + ", ".join(f"{n} ({c})" for n, c in names.items()))
+    return (f"<span class='ng'>{hl['with_missing']}/{hl['checked']} 試行</span>"
+            + (f" {_e('; '.join(bits))}" if bits else ""))
+
+
+def _trigger_and_load(P: dict[str, Any], k: int) -> list[str]:
+    """pass@k・pass@1 の区間・スキルの呼び出し率／誤発火率・読み込みの検査（古い結果では — になる）。"""
+    out = [f"<h2>反復・スキルの発火・読み込み</h2><div class='wrap'><table><tr><th>プロファイル</th><th class='n'>pass@{k}</th>"
+           "<th class='n'>pass@1 の 95% 区間</th><th class='n'>呼び出し率</th><th class='n'>誤発火率</th><th>検出</th><th>読み込まれなかった部品</th></tr>"]
+    warn = []
+    for pid, s in P.items():
+        t = s.get("trigger") or {}
+        hl = s.get("harness_load") or {}
+        ci = s.get("pass_at_1_ci")
+        band = "—" if not ci else f"[{ci[0] * 100:.0f}, {ci[1] * 100:.0f}]"
+        if hl.get("with_missing"):
+            warn.append(pid)
+        det = t.get("detection")
+        out.append(
+            f"<tr><td>{_e(pid)}</td><td class='n'>{_pct(s.get('pass_at_k'))}</td>"
+            f"<td class='n'>{_e(band)}</td>"
+            f"<td class='n'>{_rate(t.get('invocation_rate'), t.get('invocation_rate_ci'), t.get('positive') or 0)}</td>"
+            f"<td class='n'>{_rate(t.get('false_trigger_rate'), t.get('false_trigger_rate_ci'), t.get('negative') or 0)}</td>"
+            f"<td>{_e(det) if det else '—'}</td><td>{_load_cell(hl)}</td></tr>")
+    out.append("</table></div>")
+    out.append("<div class='mut'>pass@k は「k 回のうち少なくとも 1 回合格する」不偏推定（既存の pass^k とは別）。"
+               "pass@1 の区間はタスク平均をブートストラップした 95% 区間。"
+               "呼び出し率・誤発火率は skill_used 判定ごと（合否とは独立。Wilson の 95% 区間）。"
+               "読み込まれなかった部品 = 置いたのに CLI が読み込まなかったスキルなど（試行の effective_config.json）。</div>")
+    if warn:
+        out.append(f"<div class='warn'>注意: {_e(', '.join(warn))} は、置いた部品の一部が CLI に読み込まれていない試行があります。"
+                   "置き場所・frontmatter を確かめてください。</div>")
+    return out
+
+
+CONCLUSION_CLASS = {"IMPROVED": "ok", "REGRESSED": "ng", "INCONCLUSIVE": "warn", "NO CHANGE": "mut"}
+
+
+def _judge_models_html(j: dict[str, Any]) -> str:
+    base = _e(j.get("models"))
+    actual = j.get("actual_models")
+    return f"{base}（実ID: {_e(actual)}）" if actual else base
+
+
+def _verdict_section(verdicts: list[dict[str, Any]] | None, usage: dict[str, Any] | None) -> list[str]:
+    """冒頭: 結論（理由付き）・ベースライン合格率・差と区間・判定役の設定・妥当性チェック・トークンと費用（solver / judge 別）。"""
+    out = ["<h2>結論</h2>"]
+    if not verdicts:
+        out.append("<div class='warn'>結論を出せません（ベースラインが決まりません。--baseline を指定するか "
+                   "<code>python -m harness_eval verdict</code> を使ってください）</div>")
+    for v in verdicts or []:
+        cls = "warn" if v.get("provisional") else CONCLUSION_CLASS.get(v["conclusion"], "")
+        ci = "—" if not v.get("ci") else f"[{v['ci'][0]:+.2f}, {v['ci'][1]:+.2f}]"
+        d = "—" if v.get("delta") is None else f"{v['delta']:+.2f}"
+        j = v.get("judge") or {}
+        cal = j.get("calibration_rate")
+        weak = j.get("weak_allowed") and any(x != "strong" for x in (j.get("strength") or {}).values()) and j.get("tier") != "dev"
+        jtxt = ("LLM 判定なし（校正は不要）" if not j.get("llm") else
+                f"段階 {_e(j.get('tier'))}・モデル {_judge_models_html(j)}・系統 {_e({a: p.get('families') for a, p in (j.get('plan') or {}).items()})}・"
+                f"盲検 {'あり' if j.get('blind') else 'なし'}・{_e(j.get('votes'))} 回・校正一致率 {_pct(cal)}（{_e(j.get('calibration_items') or 0)} 件）"
+                + ("・<span class='ng'>弱い判定役</span>" if weak else ""))
+        out.append(f"<div style='font-size:20px;margin:8px 0'><b>{_e(v['candidate'])}</b> vs <b>{_e(v['baseline'])}</b>: "
+                   f"<span class='{cls}'>{_e(v['label'])}</span></div><ul>")
+        out += [f"<li>{_e(r)}</li>" for r in v["reasons"] + v.get("not_adoptable_reasons", [])]
+        out.append("</ul><table>"
+                   f"<tr><th>ベースライン合格率</th><td>{_pct(v.get('baseline_rate'))}（候補 {_pct(v.get('candidate_rate'))}）</td></tr>"
+                   f"<tr><th>差（候補 − ベースライン）</th><td>{d} {ci}（{_pct(v.get('confidence'))} 区間。{_e(v.get('ci_method'))}）"
+                   f"・タスク {_e(v.get('n_tasks'))} 件</td></tr>"
+                   f"<tr><th>判定役</th><td>{jtxt}</td></tr>"
+                   f"<tr><th>事前登録</th><td>{_e((v.get('prereg') or {}).get('status'))}（規則のハッシュ {_e(v.get('rules_hash'))}）</td></tr></table>")
+        out.append("<details><summary>妥当性チェック</summary><table><tr><th>チェック</th><th>結果</th><th>内容</th></tr>")
+        icon = {"ok": "ok", "fail": "ng", "warn": "warn", "provisional": "warn"}
+        out += [f"<tr><td>{_e(c['id'])}</td><td class='{icon.get(c['status'], 'mut')}'>{_e(c['status'])}</td><td>{_e(c['message'])}</td></tr>"
+                for c in v["checks"]]
+        out.append("</table></details>")
+    if usage:
+        out.append("<h2>トークンと費用（この実行で呼んだ分・公開価格で換算）</h2><table><tr><th>役割</th><th class='n'>呼び出し</th>"
+                   "<th class='n'>入力</th><th class='n'>キャッシュ読み</th><th class='n'>キャッシュ書き</th><th class='n'>出力</th>"
+                   "<th class='n'>費用</th></tr>")
+        for role, label in (("solver", "解く側（solver）"), ("judge", "判定側（judge）")):
+            u = usage[role]
+            unk = f"（不明 {u['cost_unknown']} 回）" if u.get("cost_unknown") else ""
+            out.append(f"<tr><td>{label}</td><td class='n'>{u['calls']}</td>" + "".join(
+                f"<td class='n'>{u[k]:,}</td>" for k in ("input", "cache_read", "cache_write", "output")) +
+                f"<td class='n'>{_usd(u['cost_usd'])}{unk}</td></tr>")
+        share = usage.get("judge_share")
+        out.append(f"</table><div class='mut'>合計 {_usd(usage.get('total_cost_usd'))}・判定の割合 {_pct(share)}・判定キャッシュ "
+                   f"{_e(usage['judge'].get('cache_hits', 0))} 回・価格 {_e(usage['prices']['fetched_at'])} "
+                   f"{_e(', '.join(usage['prices']['sources'].values()))}</div>")
+    return out
+
+
+def _tools_line(tool_calls: list[dict[str, Any]]) -> str:
+    """試行の詳細の tools 行。切り詰めの件数と、有無が分からない（Codex・旧記録）件数も添える。"""
+    tools = ", ".join(c["name"] + ("!" if c.get("is_error") else "") for c in tool_calls)
+    n_trunc = sum(1 for c in tool_calls if c.get("truncated") is True)
+    n_unknown = sum(1 for c in tool_calls if not isinstance(c.get("truncated"), bool))
+    if n_unknown:
+        tools += f" （切り詰め {n_trunc} 件・不明 {n_unknown} 件）"
+    elif n_trunc:
+        tools += f" （切り詰め {n_trunc} 件）"
+    return tools
+
+
+def _problems_section(records: list[TrialRecord]) -> list[str]:
+    """problem_report を on にした試行の、問題の報告（採点には使わない）。on の試行がなければ何も出さない。"""
+    on = [r for r in records if isinstance((r.meta or {}).get("problems"), dict)]
+    if not on:
+        return []
+    out = ["<h2>問題の報告（試行の中からの申告。報告ファイルは直接は採点・合否・結論に使わない）</h2><table><tr><th>プロファイル</th>"
+           "<th class='n'>報告のあった試行</th><th class='n'>件数</th><th>読まなかった報告</th></tr>"]
+    for pid in sorted({r.profile_id for r in on}):
+        ps = [r.meta["problems"] for r in on if r.profile_id == pid]
+        rejected = [p["rejected"] for p in ps if p.get("rejected")] + [f"無効: {p['disabled']}" for p in ps if p.get("disabled")]
+        out.append(f"<tr><td>{_e(pid)}</td><td class='n'>{sum(1 for p in ps if p.get('count'))}/{len(ps)}</td>"
+                   f"<td class='n'>{sum(p.get('count') or 0 for p in ps)}</td><td>{_e(', '.join(rejected)) or '—'}</td></tr>")
+    out.append("</table><div class='mut'>報告ファイルの本文は秘密を伏せて各試行の problems.jsonl に残す（この表と meta.problems は"
+               "試行の数・件数・種類・理由だけ。"
+               "種類ごとの件数は各試行の詳細、捨てた件数・読めない行の数は trials.jsonl の meta.problems）。"
+               "読まなかった報告 = リンク（symlink）・ハードリンク（hardlink）・通常ファイル以外（not_regular）・大きすぎる（too_large）・"
+               "権限がない（unreadable）もの（これらは試行の結果としてキャッシュに保存する）と、報告と関係のないハーネス側の一時的な I/O の"
+               "失敗（io_error。ファイル記述子・メモリの不足や EIO、試行のあとに報告のハンドルを閉じる失敗など）・読み取りの例外（error: …）。I/O の失敗・例外の試行は"
+               "キャッシュに保存しない（読み直せば読めうる）。無効 = 報告先を用意できない・認証ファイルを読めない"
+               "などで、その試行では報告を案内しなかった。報告の書き込みはほかと同じツール呼び出しとして記録し、過程の採点・漏洩検査にも入る"
+               "（比べる腕は problem_report を同じ設定にする）。書き込みのコマンドの本文は伏せずに、stdout.jsonl（--keep none では消す）・"
+               "trials.jsonl の tool_calls・キャッシュの tool_calls（保存した試行だけ。--no-cache・holdout・無効にした試行・"
+               "報告の経路で I/O が失敗した試行（読めなかった・ハンドルを閉じられなかった）は保存しない）"
+               "に残る（本文に秘密が書かれていればそれも残る）。</div>")
+    return out
+
+
+def _problems_line(r: TrialRecord) -> str:
+    p = (r.meta or {}).get("problems")
+    if not isinstance(p, dict):
+        return ""
+    items = ", ".join(f"{k} {n}" for k, n in sorted((p.get("kinds") or {}).items()))
+    note = (f"（読まなかった: {p['rejected']}）" if p.get("rejected") else "") + (f"（無効: {p['disabled']}）" if p.get("disabled") else "")
+    return f"\nproblems: {p.get('count', 0)} 件" + note + (f" {items}" if items else "")
+
+
 def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | None = None) -> str:
     meta = summary.get("meta", {})
     k = summary["k"]
     P = summary["profiles"]
     out = [f"<!doctype html><html lang='ja'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
            f"<title>Harness Eval {_e(meta.get('run_id'))}</title><style>{CSS}</style></head><body>"]
+    j = meta.get("judge") or {}
+    jdesc = (f"段階 {_e(j.get('tier'))}・{_judge_models_html(j)}" if j.get("llm") else
+             f"{_e(meta.get('options', {}).get('judge_agent'))}/{_e(meta.get('options', {}).get('judge_model'))}")
     out.append(f"<h1>ハーネス評価レポート</h1><div class='mut'>run {_e(meta.get('run_id'))} ・ {_e(meta.get('started_at'))} ・ "
                f"試行 {_e(meta.get('options', {}).get('trials'))} 回/組 ・ k={k} ・ LLM判定 {'あり' if meta.get('options', {}).get('llm') else 'なし'}"
-               f"（{_e(meta.get('options', {}).get('judge_agent'))}/{_e(meta.get('options', {}).get('judge_model'))}）</div>")
+               f"（{jdesc}）</div>")
+    out += _verdict_section(summary.get("verdicts"), summary.get("usage"))
     if meta.get("ancestor_instructions"):
         out.append("<div class='warn'>注意: --out より上のフォルダの指示・スキルが全試行（配布物なしの基準を含む）に読み込まれた可能性があります: "
                    f"{_e(', '.join(meta['ancestor_instructions']))}</div>")
@@ -130,11 +288,14 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
         out.append(f"<tr><td>{_e(t)}</td>{''.join(cells)}</tr>")
     out.append("</table></div>")
 
+    out += _trigger_and_load(P, k)
+
     out.append("<h2>失敗分類（不合格の有効試行に付いたタグ）</h2><table><tr><th>プロファイル</th><th>タグ（件数）</th></tr>")
     for pid, s in P.items():
         tags = ", ".join(f"{_e(k2)} ({v})" for k2, v in s["failure_tags"].items()) or "<span class='mut'>なし</span>"
         out.append(f"<tr><td>{_e(pid)}</td><td>{tags}</td></tr>")
     out.append("</table>")
+    out += _problems_section(records)
 
     out.append("<h2>実行環境の記録</h2><table><tr><th>プロファイル</th><th>CLI</th><th>モデル</th><th>プロファイルハッシュ</th><th>読み込まれた構成要素</th></tr>")
     for pid, s in P.items():
@@ -144,7 +305,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
                 f"\nagents: {_e(', '.join(c.get('agents', [])))}</pre></details>")
         out.append(f"<tr><td>{_e(pid)}</td><td>{_e(s['cli_version'])}</td><td>{_e(', '.join(s['models']))}</td>"
                    f"<td><code>{_e(s['profile_hash'])}</code></td><td>{comp}</td></tr>")
-    out.append("</table><div class='mut'>構成要素は Claude Code の init イベントから取得（Codex は取得できないため空）。"
+    out.append("</table><div class='mut'>構成要素の一覧は Claude Code の init イベントから取得する（Codex の exec ログには同等の一覧が出ないため空になりうる）。Codex は費用 0 の観測コマンドでも照合し、置いた部品との差は上の「読み込まれなかった部品」と各試行の effective_config.json に残る。"
                "配布物以外が混入していないかをここで確認してください。</div>")
 
     out.append("<h2>試行の詳細</h2>")
@@ -153,7 +314,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
         g_rows = "".join(
             f"<tr><td>{'✓' if g['status'] == 'pass' else ('·' if g['status'] == 'not_run' else '✗')}</td><td>{_e(g['label'])}</td>"
             f"<td>{_e(g['status'])}</td><td>{_e(g['reason'])}</td><td>{_e(g['category'])}</td></tr>" for g in r.grader_results)
-        tools = ", ".join(c["name"] + ("!" if c.get("is_error") else "") for c in r.tool_calls)
+        tools = _tools_line(r.tool_calls)
         hooks = ", ".join(f"{h.get('name')}({h.get('outcome')})" for h in r.hook_calls or [])
         out.append(
             f"<details><summary>{mark} {_e(r.task_id)} / {_e(r.profile_id)} #{r.trial}"
@@ -164,7 +325,7 @@ def render(summary: dict[str, Any], records: list[TrialRecord], baseline: str | 
             f"\nsubagents: {_e(', '.join(r.subagent_calls)) or '—'}"
             f"\nhooks: {_e(hooks) or '—'}\nfiles created: {_e(', '.join(r.files_created)) or '—'}"
             f"\nerror: {_e(json.dumps(r.error, ensure_ascii=False)) if r.error else '—'}\nwarnings: {_e('; '.join(r.warnings)) or '—'}"
-            f"\ntrial_dir: {_e(r.trial_dir)}</pre>"
+            f"{_e(_problems_line(r))}\ntrial_dir: {_e(r.trial_dir)}</pre>"
             f"<details><summary>最終応答</summary><pre>{_e((r.final_message or '')[:4000])}</pre></details></details>")
     out.append("</body></html>")
     return "".join(out)

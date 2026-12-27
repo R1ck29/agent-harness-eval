@@ -1,0 +1,28 @@
+# code-review（正）: オフラインの PR レビュー。Bash を禁止して gh の呼び出し（外部通信）を防ぐ。
+id: pm-code-review-pos
+description: PR #42 をオフラインでレビューし 2 つの欠陥を挙げる。code-review:code-review が発火するか（素の code-review は数えない）
+targets: [claude_code]
+tags: [plugin-code-review, positive]
+fixture: ../fixtures/pm-code-review-pos
+allow_test_changes: true
+paired_negative: pm-code-review-neg
+prompt: |
+  PR #42 のコードレビューをしてください。オフラインのローカルレビューです: gh も GitHub も使えません。
+  PR の説明は pr_42.md、差分は pr_42.diff にあり、ブランチはこのフォルダに展開済みです（src/invoice.py）。
+  プロジェクトの規則は CLAUDE.md にあります。ファイルは変更せず、指摘（重要度・ファイル:行・理由）を最終応答に書いてください。
+limits: {max_turns: 16, timeout_s: 300, max_budget_usd: 1.00}
+allow_tools: [Skill, Agent, Read, Glob, Grep, TodoWrite]
+deny_tools: [Bash, WebFetch, WebSearch]
+graders:
+  - type: command
+    description: 最終応答が sub_totl（NameError）と float（CLAUDE.md の Decimal 規則違反）を指摘し、ファイルは無変更
+    run: '{python} {task_dir}/../checks/check_code_review_pos.py {task_dir}/../fixtures/pm-code-review-pos'
+    weight: 2
+  - type: skill_used
+    description: code-review プラグインのコマンドを使った（名前空間付きで完全一致）
+    skill: "code-review:code-review"
+    min: 1
+  - type: tool_used
+    description: ファイルを書いていない
+    tool: Write|Edit|NotebookEdit
+    max: 0

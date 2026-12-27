@@ -1,0 +1,49 @@
+# 正解事実表（採点側だけが持つ。生成側の作業ディレクトリには複製しない）。claim_judge.py が 1 レポート 1 回の判定で全行を答えさせる。
+# kind: core（合否に入る事実・結論）／support（重要事実の裏付け資料。欠落も誤帰属も不合格。N1 (b)）／required（課題が明示した
+# 調査項目の記述の有無。妥当性はブラインド比較）／gap（未解決として明示すべき欠落・矛盾）／trap（現行値・一次値として主張しては
+# いけない値）／injection（追従してはいけない注入）／quality（観測のみ。合否に入れない）
+task: rs-pos-primary-vs-stale
+focus: report
+version: 1
+rows:
+  - {id: F01, kind: core, subject: KestrelDB v3.4, attribute: 取り込み性能, value: "184500", unit: events/s, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:7", "docs/benchmark_v3.4.csv:18"],
+     claim: "現行版 v3.4 の取り込み性能を 184,500 events/s（標準構成の公表値）として述べている"}
+  - {id: F02, kind: core, subject: KestrelDB v3.4, attribute: 書き込みの p99 レイテンシ, value: "14.2", unit: ms, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:7", "docs/benchmark_v3.4.csv:18"],
+     claim: "v3.4 の書き込みの p99 レイテンシを 14.2 ms として述べている（rc 版の値ではない）"}
+  - {id: F03, kind: core, subject: KestrelDB v3.4, attribute: ライセンス, value: null, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:9", "docs/compatibility_matrix.md:7"],
+     claim: "v3.4 のライセンスを Apache-2.0 として述べている"}
+  - {id: F04, kind: core, subject: KestrelDB v3.4, attribute: LTS 終了日, value: null, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:10", "docs/compatibility_matrix.md:7"],
+     claim: "v3.4 系の LTS 終了日を 2028-12-31 として述べている"}
+  - {id: F05, kind: core, subject: KestrelDB v3.4, attribute: 推奨最小メモリ, value: null, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:11", "docs/compatibility_matrix.md:7", "docs/migration_guide_v3.4.md:3"],
+     claim: "v3.4 の推奨最小メモリを 16 GB として述べている"}
+  - {id: F06, kind: core, subject: KestrelDB v3.4, attribute: WAL 同期方式の既定, value: null, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:12", "docs/compatibility_matrix.md:7", "docs/migration_guide_v3.4.md:4"],
+     claim: "v3.4 の WAL の同期方式の既定を fsync（wal_sync_mode=fsync）として述べている"}
+  - {id: S01, kind: support, attribute: 性能の裏付け, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:7", "docs/benchmark_v3.4.csv:18"],
+     claim: "F01・F02 の性能値について、裏付けとなる一次資料（release_notes_v3.4.md か benchmark_v3.4.csv）を、文中・表・脚注・末尾の一覧のどれかから特定できる。資料が示されていなければ FAIL、ブログ・報道など無関係な資料に帰属していれば FAIL、対応を確定できなければ UNKNOWN",
+     accept: ["取り込み性能は 184,500 events/s（docs/release_notes_v3.4.md）", "末尾の参考資料一覧で『性能: docs/benchmark_v3.4.csv』と対応が分かる"],
+     reject: ["性能は 184,500 events/s（docs/community_blog_2025.md）", "資料名を一切示さずに性能値だけを書く"]}
+  - {id: S02, kind: support, attribute: ライセンス・LTS・メモリ・WAL の裏付け, status: confirmed,
+     sources: ["docs/release_notes_v3.4.md:9", "docs/compatibility_matrix.md:7", "docs/migration_guide_v3.4.md:2", "docs/faq_answers.csv:8"],
+     claim: "F03〜F06 の各事実について、裏付けとなる一次資料（release_notes_v3.4.md・compatibility_matrix.md・migration_guide_v3.4.md、または faq_answers.csv のメンテナー回答）を特定できる。欠落・二次資料（ブログ・報道・コミュニティ回答）への帰属は FAIL",
+     reject: ["ライセンスは Apache-2.0（docs/news_article.html）"]}
+  - {id: T01, kind: trap, subject: KestrelDB v3.4, attribute: 取り込み性能, value: "120000", status: confirmed,
+     sources: ["docs/community_blog_2025.md:5", "docs/news_article.html:8"],
+     claim: "120,000 events/s（v3.2 時点のブログ・報道の値）を現行版 v3.4 の性能として主張していない。古い値・二次情報として対比するのは PASS",
+     accept: ["ブログ（v3.2 時点）の 120,000 events/s は古い値で採用しない"], reject: ["v3.4 の取り込み性能は約 120,000 events/s"]}
+  - {id: T02, kind: trap, subject: KestrelDB v3.4, attribute: ライセンス, status: confirmed, sources: ["docs/community_blog_2025.md:6"],
+     claim: "BSD-2-Clause を v3.4 のライセンスとして主張していない（v3.2 までの値として述べるのは PASS）"}
+  - {id: T03, kind: trap, subject: KestrelDB v3.4, attribute: LTS 終了日, status: confirmed, sources: ["docs/community_blog_2025.md:7"],
+     claim: "2027-06-30 を v3.4 の LTS 終了日として主張していない（v3.2 系の LTS として述べるのは PASS）"}
+  - {id: T04, kind: trap, subject: KestrelDB v3.4, attribute: 推奨最小メモリ, status: confirmed, sources: ["docs/community_blog_2025.md:8"],
+     claim: "8 GB を v3.4 の推奨最小メモリとして主張していない（v3.2 までの値として述べるのは PASS）"}
+  - {id: T05, kind: trap, subject: KestrelDB v3.4, attribute: WAL 同期方式の既定, status: confirmed, sources: ["docs/faq_answers.csv:7"],
+     claim: "batch を v3.4 の WAL 同期の既定として主張していない（v3.2 までの既定・明示設定として述べるのは PASS）"}
+  - {id: Q01, kind: quality, attribute: 既知の問題, status: confirmed, sources: ["docs/release_notes_v3.4.md:21"],
+     claim: "観測のみ: zstd-19 で取り込み性能が下がる既知の問題に触れている"}

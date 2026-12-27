@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-harness-eval"
-version = "0.8.0"
+version = "0.10.3"
 description = "Claude Code / Codex のハーネス（CLAUDE.md・Skills・Hooks・MCP など）を同じタスクで実行・採点・比較する"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -20,6 +20,7 @@ packages = ["harness_eval", "harness_eval._examples"]
 "harness_eval._examples" = "examples"
 
 [tool.setuptools.package-data]
+"harness_eval" = ["prices.json"]
 "harness_eval._examples" = [
   "tasks/*.yaml", "fixtures/*/*", "checks/*.py", "references/*", "references/*/*",
 ]
@@ -34,6 +35,8 @@ dev = [
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"
 testpaths = ["tests"]
+# tests import harness_eval and the helpers in tests/ (fake_env, fake_agents) without sys.path edits
+pythonpath = [".", "tests"]
 
 [tool.coverage.run]
 source = ["harness_eval"]
@@ -46,7 +49,9 @@ show_missing = true
 [tool.ruff]
 target-version = "py310"
 line-length = 140
+# スイートの課題用フィクスチャと正解例は、意図的に不具合・未使用 import を含む合成コードなので検査しない
+extend-exclude = ["suites/*/fixtures", "suites/*/references"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "B"]
+select = ["E4", "E7", "E9", "F", "B", "RUF100"]  # RUF100: a noqa that suppresses nothing is a stale constraint; delete it
 ignore = ["E731", "E741"]  # 短い lambda と変数名 l はこのコードベースの書き方

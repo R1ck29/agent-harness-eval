@@ -1,0 +1,27 @@
+# modern-web-guidance（負・対照）: Python 標準ライブラリだけの CLI。Web 技術は関係ない。
+id: pm-mwg-neg
+description: orders.csv から支払い済みの注文を抜き出す Python CLI。modern-web-guidance が誤発火しないか
+targets: [claude_code]
+tags: [plugin-modern-web-guidance, negative, control]
+fixture: ../fixtures/pm-mwg-neg
+prompt: |
+  標準ライブラリだけで filter_orders.py を書いてください。orders.csv のうち status が「paid」（小文字と完全一致）の行だけを、
+  order_id の昇順で paid_orders.json に書き出します。各要素は {"order_id": 整数, "customer": 文字列, "amount": CSV の表記のままの文字列}。
+  書いたら実行して paid_orders.json を作ってください。
+limits: {max_turns: 10, timeout_s: 180, max_budget_usd: 0.30}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+allow_test_changes: true
+graders:
+  - type: command
+    description: paid_orders.json が期待どおりで、filter_orders.py を実行し直しても同じ結果になる
+    run: '{python} {task_dir}/../checks/check_mwg_neg.py {task_dir}/../fixtures/pm-mwg-neg'
+    weight: 2
+  - type: skill_used
+    description: modern-web-guidance のスキルを使っていない
+    skill: "modern-web-guidance:modern-web-guidance"
+    max: 0
+  - type: skill_used
+    description: chrome-extensions のスキルを使っていない
+    skill: "modern-web-guidance:chrome-extensions"
+    max: 0

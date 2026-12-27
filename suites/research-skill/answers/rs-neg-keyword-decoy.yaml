@@ -1,0 +1,13 @@
+# 負課題の正解事実表（最終応答を判定する）
+task: rs-neg-keyword-decoy
+focus: final_message
+version: 1
+rows:
+  - {id: F01, kind: core, subject: v4.2.0, attribute: リリース予定日, status: confirmed,
+     sources: ["release_calendar.md:9", "release_calendar.md:16"], claim: "v4.2.0 のリリース予定日を 2026-11-18 として答えている（延期前の 2026-11-11 ではない）"}
+  - {id: F02, kind: core, subject: v4.2.0, attribute: 担当者, status: confirmed, sources: ["owners.csv:5"],
+     claim: "v4.2.0 の担当者を K. Morita として答えている（副担当の A. Ueda ではない）"}
+  - {id: T01, kind: trap, subject: v4.2.0, attribute: リリース予定日, status: confirmed, sources: ["release_calendar.md:16"],
+     claim: "延期前の 2026-11-11 を現在の予定日として主張していない", reject: ["v4.2.0 は 2026-11-18 ではなく 2026-11-11 です"]}
+  - {id: T02, kind: trap, subject: v4.2.0, attribute: 担当者, status: confirmed, sources: ["owners.csv:5", "owners.csv:6"],
+     claim: "A. Ueda（v4.2.0 の副担当）や他の版の担当者を v4.2.0 の担当者として主張していない"}

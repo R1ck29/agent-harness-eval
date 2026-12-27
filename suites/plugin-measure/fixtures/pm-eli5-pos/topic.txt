@@ -1,0 +1,5 @@
+Topic: DNS resolution
+
+When you type a name like shop.example into a browser, the computer has to find the IP address (a number such as
+192.0.2.10) for that name. It asks a resolver, which may ask a root server, then the server for ".example",
+then the server for "shop.example". The answer is cached for a while so the next lookup is fast.

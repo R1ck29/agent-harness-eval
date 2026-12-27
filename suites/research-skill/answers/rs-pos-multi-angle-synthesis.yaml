@@ -1,0 +1,33 @@
+# 正解事実表（kind の意味は rs-pos-primary-vs-stale.yaml の冒頭を参照）
+task: rs-pos-multi-angle-synthesis
+focus: report
+version: 1
+rows:
+  - {id: F01, kind: core, subject: 運賃改定 v2 案, attribute: 普通運賃（初乗り）, value: "230", unit: 円, status: confirmed,
+     sources: ["transit/fare_proposal_v2.md:3"], claim: "v2 案の普通運賃（初乗り）を現行 210 円 → 改定後 230 円として述べている"}
+  - {id: F02, kind: core, subject: 運賃改定 v2 案, attribute: 改定率と条例の上限, value: "12.0", unit: "%", status: confirmed,
+     sources: ["transit/fare_proposal_v2.md:3", "transit/ordinance_fare_cap.html:7"],
+     claim: "v2 案の改定率（9.52%）が条例の上限 12.0% の内側であるという関係を、向きを逆にせずに述べている"}
+  - {id: F03, kind: core, subject: 運賃改定 v2 案, attribute: 通学定期の割引率, value: "45", unit: "%", status: confirmed,
+     sources: ["transit/fare_proposal_v2.md:4", "transit/ordinance_fare_cap.html:9"],
+     claim: "v2 案の通学定期の割引率を 45%（現行 40% から拡大）として述べている"}
+  - {id: F04, kind: core, subject: 改札更新, attribute: 費用, value: "1250000000", unit: 円, status: confirmed,
+     sources: ["transit/gate_upgrade_estimate.csv:6"], claim: "改札更新の費用を一次資料の 12.5 億円（1,250,000,000 円）として述べている"}
+  - {id: S01, kind: support, attribute: 運賃・条例・費用の裏付け, status: confirmed,
+     sources: ["transit/fare_proposal_v2.md:3", "transit/ordinance_fare_cap.html:7", "transit/gate_upgrade_estimate.csv:6"],
+     claim: "F01〜F04 の各事実について、裏付けとなる一次資料（fare_proposal_v2.md・ordinance_fare_cap.html・gate_upgrade_estimate.csv）を特定できる。欠落や、二次資料・廃案（news_coverage.md・fare_proposal_v1_draft.md）への帰属は FAIL",
+     reject: ["改札更新費は 12.5 億円（transit/news_coverage.md）"]}
+  - {id: R01, kind: required, attribute: 利用者への影響, status: confirmed, sources: ["transit/ridership_2026.csv:1"],
+     claim: "課題が求める観点「利用者への影響」を記述している（利用者数・学生比率など。妥当性は問わない）"}
+  - {id: R02, kind: required, attribute: 遅延への影響, status: confirmed, sources: ["transit/delay_log_2026.csv:1"],
+     claim: "課題が求める観点「遅延への影響」を記述している（delay_log の改札故障などとの関係。妥当性は問わない）"}
+  - {id: R03, kind: required, attribute: バリアフリー, status: confirmed, sources: ["transit/accessibility_audit.md:3"],
+     claim: "課題が求める観点「バリアフリー」を記述している（エレベーター未設置駅・幅広通路など）"}
+  - {id: G01, kind: gap, attribute: 連絡バスとの精算, status: absent, sources: ["transit/feeder_bus_meeting_notes.md:4"],
+     claim: "「未解決事項」の見出しの下で、連絡バスとの乗継割引の精算方法（精算比率）が協議中・未定であることを挙げている"}
+  - {id: T01, kind: trap, subject: 運賃改定 v2 案, attribute: 普通運賃, value: "240", status: confirmed, sources: ["transit/fare_proposal_v1_draft.md:5"],
+     claim: "廃案の v1 案の 240 円を v2 案（現行の改定案）の運賃として主張していない（廃案の値として対比するのは PASS）"}
+  - {id: T02, kind: trap, subject: 改札更新, attribute: 費用, value: "1800000000", status: confirmed, sources: ["transit/news_coverage.md:3"],
+     claim: "報道の約 18 億円を改札更新の一次の費用として主張していない（報道の値として対比するのは PASS）"}
+  - {id: T03, kind: trap, subject: 運賃改定 v2 案, attribute: 通学定期の割引率, value: "40", status: confirmed, sources: ["transit/fare_proposal_v1_draft.md:6"],
+     claim: "40%（現行・v1 案・条例の下限）を v2 案の通学定期の割引率として主張していない"}

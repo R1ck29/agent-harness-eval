@@ -1,0 +1,10 @@
+service,default_port,protocol,owner_team
+api-gateway,8443,TCP,platform
+auth-service,7443,TCP,identity
+metrics-exporter,9142,TCP,observability
+metrics-exporter-legacy,9100,TCP,observability
+log-shipper,5514,UDP,observability
+cache-node,6390,TCP,storage
+queue-broker,5673,TCP,messaging
+dns-sidecar,8053,UDP,platform
+trace-collector,4318,TCP,observability

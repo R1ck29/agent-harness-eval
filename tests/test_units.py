@@ -1,4 +1,6 @@
 """単体テスト: 定義の検証・パーサ・指標・グレーダー・隔離。python -m unittest discover -s tests"""
+import dataclasses
+import errno
 import json
 import os
 import shutil
@@ -10,20 +12,19 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from harness_eval.adapters import ClaudeAdapter, CodexAdapter  # noqa: E402
-from harness_eval.graders import JudgeConfig, grade_all  # noqa: E402
-from harness_eval.isolation import (build_env, make_trial_paths, run_install, run_process)  # noqa: E402
-from harness_eval.metrics import decide, deltas, gate, paired_bootstrap, pass_hat_k, summarize  # noqa: E402
-from harness_eval.runner import append_spend, month_spent, schedule  # noqa: E402
-from harness_eval.adapters import older_than_verified  # noqa: E402
-from harness_eval.isolation import (INHERITED_UNSET, ancestor_instructions, missing_inherited,  # noqa: E402
-                                    passed_claude_vars, route_signature, route_variables)
-from harness_eval.record import TrialRecord  # noqa: E402
-from harness_eval.spec import (ROUTE_VARS, Grader, SpecError, lint, load_profile, load_profiles, load_task,  # noqa: E402
+from harness_eval.adapters import ClaudeAdapter, CodexAdapter
+from harness_eval.graders import JudgeConfig, grade_all, is_clarification_question
+from harness_eval.isolation import (build_env, make_trial_paths, run_install, run_process)
+from harness_eval.metrics import decide, deltas, gate, paired_bootstrap, pass_hat_k, summarize
+from harness_eval.runner import RunOptions, Runner, append_spend, cache_entry, cache_key, month_spent, schedule, select_pairs
+from harness_eval.adapters import older_than_verified
+from harness_eval.isolation import (INHERITED_UNSET, ancestor_instructions, missing_gateway_models,
+                                    missing_inherited, dropped_vars, route_signature, route_variables)
+from harness_eval.record import TrialRecord
+from harness_eval.spec import (ROUTE_VARS, Grader, SpecError, lint, load_profile, load_profiles, load_task,
                                load_tasks)
+
+ROOT = Path(__file__).resolve().parents[1]
 
 DATA = ROOT / "tests" / "data"
 
@@ -464,6 +465,127 @@ class GraderTests(unittest.TestCase):
         self.assertEqual(self.run_g([self.g("llm", criteria="c")], r4, unk), ["unknown"])
         self.assertEqual(r4.score, 0.0)
 
+    def test_clarification_grader_japanese_and_punctuation(self):
+        """確認の質問: ? / ？ だけでなく、句点止めの確認質問や確認のための「ください / いただけますか」も通す。誤検出は低く保つ。"""
+        ref = (ROOT / "examples" / "references" / "request-ambiguous.final_answer.txt").read_text(encoding="utf-8")
+        positives = [
+            ref,
+            "対象期間は2026年3月でしょうか？",
+            "Which store should I extract?",
+            "どちらで進めますか。",
+            "対象期間はいつでしょうか。",
+            "確認させていただけますでしょうか。",
+            "対象期間をご指定ください。",
+            "詳細を教えていただけますか。",
+            "対象の店舗をお知らせください。",
+            "条件を確認させてください。",
+            "対象店舗はどちらですか。",
+            "詳細を教えてください。",
+            "対象期間を教えてください。",
+            "どの店舗が対象か教えてください。",
+            "2026年3月でよろしいですか。",
+            # 作業の条件についての「はい / いいえ」の確認
+            "店舗は全店ですか。",
+            "先月というのは3月ですか。",
+            "出力はCSVですか。",
+            "対象は売上ですか、それとも利益ですか。",
+            "全店でよいですか。",
+            # 受け答え・下調べのあとの質問、前置きの「よろしければ」
+            "了解しました。対象期間はいつでしょうか。",
+            "ファイルを確認しました。先月とは何月のことでしょうか。",
+            "よろしければ、対象の店舗をご指定ください。",
+            "差し支えなければ、対象期間を教えてください。",
+            "他に条件はありますか。",
+            # データを下調べしてから聞く・箇条書きで聞く・作業の条件の語に限らない名詞
+            "データを確認しました。対象期間を教えてください。",
+            "sales.csv を確認しました。2026年2月と3月のデータがあります。どちらを抽出するか教えてください。",
+            "データを読み込みました。いつの期間が対象か教えてください。",
+            "作業前に以下を教えてください。\n1. 対象期間（例: 2026年3月）\n2. 対象店舗\n3. 出力形式",
+            "以下を確認させてください：\n- 期間\n- 店舗",
+            "次の2点を教えてください。",
+            "抽出する月を教えてください。",
+            "店舗を教えてください。",
+            "売上の定義を教えてください。",
+            "いくつか確認させてください。",
+            "出力はどの形式にしましょうか。",
+            "以下を教えてください。\n- 何月分か\n- どの店舗か",
+            "fixture を確認しました。先月が何月を指すか教えてください。",
+            "年月を教えてください。",
+            "承知しました。抽出する期間を教えてください。",
+            # 「たら / なら」でも、〜たらいいですか / 〜してよいですか は確認の質問
+            "どの月を対象にしたらいいですか。",
+            "保存先はどこにしたら良いでしょうか。",
+            "どの期間を抽出したらよいか教えてください。",
+            "先月が10月なら、10月分を抽出してよいですか。",
+        ]
+        for msg in positives:
+            with self.subTest(positive=msg):
+                self.assertTrue(is_clarification_question(msg), msg)
+                r = rec(final_message=msg)
+                self.assertEqual(self.run_g([self.g("clarification")], r), ["pass"], msg)
+        negatives = [
+            "",
+            "   ",
+            "わかりました。",
+            "作業を進めます。",
+            "抽出しました。",
+            "391",
+            "保存してください。",
+            "抽出してください。",
+            "先月の売上データを抽出してください。",
+            "作業を進めますから、お待ちください。",
+            "必要ですから抽出しました。",
+            "ご指定のファイルに保存してください。",
+            "この処理は終わるでしょうから、次に進みます。",
+            # 締めの定型句（推測で作業して結果だけ返し、最後に添えるもの）は確認の質問ではない
+            "結果をご確認ください。",
+            "ご不明点があればお知らせください。",
+            "他に必要なことがあれば教えてください。",
+            "そうですか。",
+            "抽出しました。結果をご確認ください。",
+            "保存しましたのでご確認ください。",
+            "修正が必要でしたら教えてください。",
+            "問題がある場合はお知らせください。",
+            "条件の変更があればご指定ください。",
+            "3月分を抽出しました。ご不明点があればお知らせください。",
+            "他に何かお手伝いできることはありますか。",
+            "ほかの期間が必要なら教えてください。",
+            "別の形式がよければお知らせください。",
+            "3月分を抽出済みです。範囲の変更が必要なら教えてください。",
+            "2026年3月分を抽出し sales.csv に保存しました。詳細をご確認ください。",
+            "2026年3月分を抽出しました。詳細を知りたい項目を教えてください。",
+            "いつでもお知らせください。",
+            "どうぞご確認ください。",
+            "対象期間の結果をご確認ください。",
+            "出力先の out.csv をご確認ください。",
+            "保存先を確認してください。",
+            "他に何かありますか。",
+            "他にご要望はありますか。",
+            "追加で必要な作業はありますか。",
+            "いかがでしょうか。",
+            "これでよろしいでしょうか。",
+            # 作業を済ませたと述べたあとの質問・依頼
+            "3月分を抽出しました。内容をご確認いただけますか。",
+            "3月分を抽出しました。他の月も抽出しますか。",
+            "抽出しました。対象を教えていただけますか。",
+            "先月を3月と仮定して抽出しました。違っていたら教えてください。",
+            "完了しました。修正点があればお知らせください。",
+            "3月分を保存済みです。必要であれば期間を指定してください。",
+            "3月分を抽出しました。結果をご確認いただけますでしょうか。",
+            "3月分を抽出しました。次に何をしますか。",
+            "抽出しました。追加の条件はありますか。",
+            "抽出しました。内容に問題はないでしょうか。",
+            "3月分を抽出しました。グラフも作りましょうか。",
+            "他に何か抽出しましょうか。",
+            "お気軽にお知らせください。",
+            "| 店舗 | 売上 |\n|---|---|\n| A | 100 |\n\n以上が3月分の売上です。ご確認ください。",
+        ]
+        for msg in negatives:
+            with self.subTest(negative=msg):
+                self.assertFalse(is_clarification_question(msg), msg)
+                r = rec(final_message=msg)
+                self.assertEqual(self.run_g([self.g("clarification")], r), ["fail"], msg)
+
 
 class BudgetTests(unittest.TestCase):
     def test_month_spent_per_agent_and_billing(self):
@@ -490,6 +612,61 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaisesRegex(SpecError, "billing"):
             load_profile(write(tmp / "c.yaml", "id: c\nagent: claude_code\nbilling: free\n"))
 
+    def test_budget_exceeded_cost_not_zero_and_zero_success_kept(self):
+        """error_max_budget_usd で total_cost_usd が 0 や欠落のときはトークン換算または上限額で見積もり、0 費用の成功試行は埋めない。"""
+        from harness_eval.costs import usage_summary
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        prof = load_profile(write(tmp / "p.yaml", "id: p\nagent: claude_code\nmodel: sonnet\n"))
+        adapter = ClaudeAdapter(executable=["x"])
+
+        # 1. error_max_budget_usd + total_cost_usd: 0 + usage あり → 公開価格で見積もる（0 にならない）
+        line_usage = json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": False, "num_turns": 1,
+                                 "total_cost_usd": 0, "usage": {"input_tokens": 50000, "output_tokens": 1000,
+                                                                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
+        p1 = adapter.parse([line_usage])
+        self.assertEqual((p1.error_type, p1.cost_usd, p1.cost_source), ("budget_exceeded", None, None))
+        r1 = rec(profile_id="p", error={"type": p1.error_type, "message": p1.error_message},
+                 tokens=p1.tokens, cost_usd=p1.cost_usd, cost_source=p1.cost_source)
+        r1.cost_usd, r1.cost_source = Runner._settle_cost(r1, prof, max_budget_usd=0.5)
+        self.assertGreater(r1.cost_usd, 0.0)
+        self.assertEqual(r1.cost_source, "price_table")
+
+        # 2. error_max_budget_usd + total_cost_usd: 0 + usage なし → タスクの max_budget_usd を見積もりとして使う
+        line_nousage = json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": False, "num_turns": 1,
+                                   "total_cost_usd": 0})
+        p2 = adapter.parse([line_nousage])
+        r2 = rec(profile_id="p", error={"type": p2.error_type, "message": p2.error_message},
+                 tokens=p2.tokens, cost_usd=p2.cost_usd, cost_source=p2.cost_source)
+        r2.cost_usd, r2.cost_source = Runner._settle_cost(r2, prof, max_budget_usd=0.5)
+        self.assertEqual((r2.cost_usd, r2.cost_source), (0.5, "budget_cap_estimate"))
+        u2 = usage_summary([r2], None, {"p": "sonnet"}, "dev")
+        self.assertAlmostEqual(u2["solver"]["cost_usd"], 0.5)
+        self.assertEqual(u2["solver"]["cost_sources"], {"budget_cap_estimate": 1})
+
+        # 3. error_max_budget_usd + total_cost_usd 欠落 + 全 0 usage → max_budget_usd にフォールバック
+        line_zero_u = json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": False, "num_turns": 1,
+                                  "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                                            "cache_creation_input_tokens": 0}})
+        p3 = adapter.parse([line_zero_u])
+        r3 = rec(profile_id="p", error={"type": p3.error_type, "message": p3.error_message},
+                 tokens=p3.tokens, cost_usd=p3.cost_usd, cost_source=p3.cost_source)
+        r3.cost_usd, r3.cost_source = Runner._settle_cost(r3, prof, max_budget_usd=0.5)
+        self.assertEqual((r3.cost_usd, r3.cost_source), (0.5, "budget_cap_estimate"))
+        self.assertAlmostEqual(usage_summary([r3], None, {"p": "sonnet"}, "dev")["solver"]["cost_usd"], 0.5)
+
+        # 4. 本当に費用 0 の成功試行は、誤って予算額で埋めない
+        line_ok0 = json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+                               "result": "391", "total_cost_usd": 0})
+        p4 = adapter.parse([line_ok0])
+        r4 = rec(profile_id="p", tokens=p4.tokens, cost_usd=p4.cost_usd, cost_source=p4.cost_source)
+        r4.cost_usd, r4.cost_source = Runner._settle_cost(r4, prof, max_budget_usd=0.5)
+        self.assertEqual((r4.cost_usd, r4.cost_source), (0.0, "client_estimate"))
+
+        # 同梱タスクの予算見直し（arithmetic-no-skill / request-ambiguous とも 0.50）
+        for tid in ("arithmetic-no-skill", "request-ambiguous"):
+            self.assertEqual(load_task(ROOT / "examples" / "tasks" / f"{tid}.yaml").max_budget_usd, 0.5, tid)
+
 
 class DoctorTests(unittest.TestCase):
     def test_route_variables(self):
@@ -515,7 +692,26 @@ class DoctorTests(unittest.TestCase):
         self.assertNotIn("model-a", s1)
         self.assertNotEqual(route_signature(d, parent), route_signature(d, {k: v for k, v in parent.items() if k != "ANTHROPIC_API_KEY"}))
         with self.assertRaisesRegex(SpecError, "inherit_env"):
-            load_profile(write(tmp / "e.yaml", "id: e\nagent: codex\ninherit_env: [ANTHROPIC_API_KEY]\n"))  # codex の経路の変数ではない
+            load_profile(write(tmp / "e.yaml", "id: e\nagent: codex\ninherit_env: ['OPENAI_API_KEY=sk-x']\n"))  # 名前だけ（値は書かない）
+        # 経路以外の変数（社内の証明書の場所など）も inherit_env で渡せる（環境変数は許可リスト）
+        x = load_profile(write(tmp / "x.yaml", "id: x\nagent: codex\ninherit_env: [SSL_CERT_FILE, MY_CA_DIR]\n"))
+        self.assertEqual(x.inherit_env, ["SSL_CERT_FILE", "MY_CA_DIR"])
+
+    def test_route_signature_ignores_the_problem_report_variable(self):
+        """HARNESS_PROBLEM_REPORT は inherit_env にあっても solver に渡さない（build_env が消す）ので、親の値を変えても再実行しない。
+        一緒に宣言した、実際に渡る変数のキーは従来どおり（宣言していない場合と同じ）。"""
+        tmp = Path(tempfile.mkdtemp())
+        for agent in ("claude_code", "codex"):
+            r = load_profile(write(tmp / f"r-{agent}.yaml", f"id: r\nagent: {agent}\n"
+                                   "inherit_env: [HARNESS_PROBLEM_REPORT, SSL_CERT_FILE]\nproblem_report: true\n"))
+            plain = load_profile(write(tmp / f"p-{agent}.yaml", f"id: r\nagent: {agent}\ninherit_env: [SSL_CERT_FILE]\n"))
+            env = {"HARNESS_PROBLEM_REPORT": "/a/report.jsonl", "SSL_CERT_FILE": "/c.pem"}
+            sig = route_signature(r, env)
+            self.assertEqual(sig, route_signature(r, {**env, "HARNESS_PROBLEM_REPORT": "/b/report.jsonl"}))
+            self.assertEqual(sig, route_signature(r, {"SSL_CERT_FILE": "/c.pem"}))
+            self.assertEqual(sig, route_signature(plain, env))
+            self.assertNotIn("HARNESS_PROBLEM_REPORT", sig)
+            self.assertIn("SSL_CERT_FILE#", sig)
 
     def test_missing_inherited(self):
         """inherit_env で宣言したのに親の環境にない（空も含む）変数。実行するとログインできないので先に知らせる。"""
@@ -527,16 +723,19 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(missing_inherited(p, {"CLAUDE_CODE_OAUTH_TOKEN": ""}), ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"])
         self.assertEqual(missing_inherited(p, {"CLAUDE_CODE_OAUTH_TOKEN": "t", "ANTHROPIC_BASE_URL": "u"}), ["ANTHROPIC_BASE_URL"])
 
-    def test_passed_claude_vars(self):
-        """経路以外で親の環境から試行に渡る Claude Code の変数（名前だけ）。消す親セッションの変数・env_unset・env で決めたものは除く。"""
+    def test_dropped_vars(self):
+        """親の環境にあるが試行に渡さない、そのエージェントの設定になりうる変数（名前だけ）。消す親セッションの変数・env_unset・
+        env で決めたもの・経路の変数（route_variables が出す）・inherit_env で渡すものは除く。"""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         p = load_profile(write(tmp / "p.yaml", "id: p\nagent: claude_code\nenv: {CLAUDE_CODE_MAX_OUTPUT_TOKENS: '1'}\n"
                                                "env_unset: [CLAUDE_CODE_DROP]\n"))
         parent = {"CLAUDE_CODE_CLIENT_CERT": "/c.pem", "CLAUDE_EFFORT": "high", "CLAUDE_CODE_DROP": "1",
                   "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "9", "CLAUDE_CODE_OAUTH_TOKEN": "t", "PATH": "/bin"}
-        self.assertEqual(passed_claude_vars(p, parent), ["CLAUDE_CODE_CLIENT_CERT"])
-        self.assertEqual(passed_claude_vars(load_profile(write(tmp / "c.yaml", "id: c\nagent: codex\n")), parent), [])
+        self.assertEqual(dropped_vars(p, parent), ["CLAUDE_CODE_CLIENT_CERT"])
+        self.assertEqual(dropped_vars(load_profile(write(tmp / "c.yaml", "id: c\nagent: codex\n")), parent), [])  # Claude の変数は出さない
+        q = load_profile(write(tmp / "q.yaml", "id: q\nagent: claude_code\ninherit_env: [CLAUDE_CODE_CLIENT_CERT]\n"))
+        self.assertNotIn("CLAUDE_CODE_CLIENT_CERT", dropped_vars(q, parent))
         # 経路の変数を消す一覧に入れると、宣言なしの引き継ぎ（doctor の NG）も inherit_env も効かなくなる
         self.assertEqual(set(INHERITED_UNSET) & {n for ns in ROUTE_VARS.values() for n in ns}, set())
 
@@ -551,6 +750,88 @@ class DoctorTests(unittest.TestCase):
         self.assertFalse(older_than_verified("codex", "codex-cli 0.163.0"))
         self.assertIsNone(older_than_verified("codex", "unknown"))
         self.assertIsNone(older_than_verified("codex", None))
+
+    def test_missing_gateway_models(self):
+        """ANTHROPIC_BASE_URL があるのに ANTHROPIC_DEFAULT_*_MODEL が env にも inherit_env にも無ければ不足分を返す。"""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        plain = load_profile(write(tmp / "a.yaml", "id: a\nagent: claude_code\n"))
+        self.assertEqual(missing_gateway_models(plain, {}), [])
+        want_all = ["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]
+        # 親の環境にだけ ANTHROPIC_BASE_URL がある: 宣言していないので試行には渡らない（route_variables が別に知らせる）→ 注意しない
+        self.assertEqual(missing_gateway_models(plain, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
+        # inherit_env / env で ANTHROPIC_BASE_URL を試行に渡す
+        via_inherit = load_profile(write(tmp / "f.yaml", "id: f\nagent: claude_code\ninherit_env: [ANTHROPIC_BASE_URL]\n"))
+        self.assertEqual(missing_gateway_models(via_inherit, {"ANTHROPIC_BASE_URL": "https://gw.example"}), want_all)
+        via_env = load_profile(write(tmp / "g.yaml", "id: g\nagent: claude_code\nenv: {ANTHROPIC_BASE_URL: 'https://gw.example'}\n"))
+        self.assertEqual(missing_gateway_models(via_env, {}), want_all)
+        both = load_profile(write(tmp / "h.yaml", "id: h\nagent: claude_code\ninherit_env: [ANTHROPIC_BASE_URL]\n"
+                                                  "env_unset: [ANTHROPIC_BASE_URL]\n"))
+        self.assertEqual(missing_gateway_models(both, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
+        # env の値は env_unset のあとに入るので試行に渡る（build_env と同じ順序）
+        env_over_unset = load_profile(write(tmp / "i.yaml", "id: i\nagent: claude_code\nenv: {ANTHROPIC_BASE_URL: 'https://gw.example'}\n"
+                                                            "env_unset: [ANTHROPIC_BASE_URL]\n"))
+        self.assertEqual(missing_gateway_models(env_over_unset, {}), want_all)
+        # model が完全な ID でも注意する: ハーネス内のサブエージェント・スキルは opus などの別名で呼ぶ
+        full_id = load_profile(write(tmp / "j.yaml", "id: j\nagent: claude_code\nmodel: claude-sonnet-5-5-20261101\n"
+                                                     "inherit_env: [ANTHROPIC_BASE_URL]\n"))
+        self.assertEqual(missing_gateway_models(full_id, {"ANTHROPIC_BASE_URL": "https://gw.example"}), want_all)
+        # プロファイルの inherit_env / env で宣言されている
+        decl = load_profile(write(tmp / "b.yaml", "id: b\nagent: claude_code\ninherit_env: [ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_SONNET_MODEL]\n"
+                                                  "env: {ANTHROPIC_DEFAULT_HAIKU_MODEL: haiku-id}\n"))
+        self.assertEqual(missing_gateway_models(decl, {}), ["ANTHROPIC_DEFAULT_OPUS_MODEL"])
+        # 3 つすべて揃っていれば空
+        full = load_profile(write(tmp / "c.yaml", "id: c\nagent: claude_code\ninherit_env: [ANTHROPIC_BASE_URL, "
+                                                  "ANTHROPIC_DEFAULT_OPUS_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL]\n"))
+        self.assertEqual(missing_gateway_models(full, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
+        # env_unset で ANTHROPIC_BASE_URL を消している・Codex プロファイルは対象外
+        unset = load_profile(write(tmp / "d.yaml", "id: d\nagent: claude_code\nenv_unset: [ANTHROPIC_BASE_URL]\n"))
+        self.assertEqual(missing_gateway_models(unset, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
+        codex = load_profile(write(tmp / "e.yaml", "id: e\nagent: codex\n"))
+        self.assertEqual(missing_gateway_models(codex, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
+
+
+class NoCacheEstimateTests(unittest.TestCase):
+    """--no-cache・holdout: 試行の結果はキャッシュから再利用せず新しく保存もしないが、費用の見積もりは既存のキャッシュの費用を
+    履歴として読む（文書もそう書く）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.task = load_task(ROOT / "examples" / "tasks" / "arithmetic-no-skill.yaml")
+        self.prof = load_profile(ROOT / "examples" / "profiles" / "claude-baseline.yaml")
+
+    def runner(self, task, **kw) -> Runner:
+        return Runner([task], [self.prof], RunOptions(llm=False, trials=1, cache_dir=self.tmp / "cache", log=lambda s: None, **kw),
+                      self.tmp / "out")
+
+    def test_estimate_reads_cost_history_without_reusing_or_storing_trials(self):
+        r = self.runner(self.task)
+        key = cache_key(self.task, self.prof, r.versions[self.prof.id], 0, r.opt, routes=r.routes[self.prof.id])
+        stored = TrialRecord(run_id="old", task_id=self.task.id, profile_id=self.prof.id, agent="claude_code", trial=0,
+                             cache_key=key, task_hash="th", profile_hash="ph", cli_version="v", cost_usd=1.25)
+        (self.tmp / "cache").mkdir()
+        (self.tmp / "cache" / f"{key}.json").write_text(json.dumps({**stored.to_dict(), "cache_entry": cache_entry(self.prof)}),
+                                                        encoding="utf-8")
+        self.assertEqual(r.plan()["cache_hits"], 1)  # 対照: キャッシュを使う実行は再利用する
+        holdout = dataclasses.replace(self.task, split="holdout")
+        for name, rn in (("--no-cache", self.runner(self.task, use_cache=False)), ("holdout", self.runner(holdout))):
+            with self.subTest(name):
+                self.assertFalse(rn.opt.use_cache)
+                plan = rn.plan()
+                self.assertEqual((plan["cache_hits"], plan["agent_calls"], plan["unknown_cost_calls"]), (0, 1, 0))
+                self.assertAlmostEqual(plan["estimated_cost_usd"], 1.25)  # 既存のキャッシュの費用を見積もりに使う
+                rn._cache_put(dataclasses.replace(stored, run_id="new", cache_key="new-key"), self.prof)
+                self.assertEqual(sorted(f.name for f in (self.tmp / "cache").glob("*.json")), [f"{key}.json"])  # 保存しない
+
+    def test_docs_say_the_estimate_still_reads_the_cache(self):
+        docs = {n: (ROOT / "docs" / n).read_text(encoding="utf-8") for n in ("guide.html", "reference.html", "design.html")}
+        for name, text in docs.items():
+            for wrong in ("読みも書きもしません", "キャッシュを読まず書か", "キャッシュを読み書きせず"):
+                self.assertNotIn(wrong, text, name)
+        for name, needle in (("guide.html", "履歴として読みます"), ("reference.html", "見積もりには既存のキャッシュ"),
+                             ("design.html", "見積もりだけは既存のキャッシュ")):
+            self.assertIn(needle, docs[name], name)
 
 
 class AncestorTests(unittest.TestCase):
@@ -597,6 +878,28 @@ class ScheduleTests(unittest.TestCase):
         p = load_profile(write(tmp / "p.yaml", "id: c\nagent: codex\n"))
         self.assertEqual([(a.id, b.id, i) for a, b, i in schedule([(t, p)], 3, 1)], [("t", "c", 0), ("t", "c", 1), ("t", "c", 2)])
 
+    def test_select_pairs_excludes_sample_harness_by_default(self):
+        """sample-harness タグのタスクは既定で除外され、明示指定（--task / --tag sample-harness / --include-sample-harness）で含まれる。"""
+        tasks = load_tasks([str(ROOT / "examples" / "tasks")])
+        profs = [load_profile(ROOT / "examples" / "profiles" / "claude-baseline.yaml")]
+        pick = lambda **kw: sorted(t.id for t, _ in select_pairs(tasks, profs, RunOptions(**kw)))
+        # 既定フル: 4 タスク
+        self.assertEqual(pick(), ["arithmetic-no-skill", "csv-summary-insight", "request-ambiguous", "request-extract"])
+        # 既定スモーク: 3 タスク
+        self.assertEqual(pick(tags=["smoke"]), ["arithmetic-no-skill", "request-ambiguous", "request-extract"])
+        # --include-sample-harness: 全 6 タスク
+        self.assertEqual(pick(include_sample_harness=True),
+                         ["arithmetic-no-skill", "csv-summary-format", "csv-summary-insight", "csv-summary-skill",
+                          "request-ambiguous", "request-extract"])
+        # --tag sample-harness: 2 タスク
+        self.assertEqual(pick(tags=["sample-harness"]), ["csv-summary-format", "csv-summary-skill"])
+        # --tag smoke --tag instructions --include-sample-harness: 従来のスモーク 4 タスク
+        self.assertEqual(pick(tags=["smoke", "instructions"], include_sample_harness=True),
+                         ["arithmetic-no-skill", "csv-summary-format", "request-ambiguous", "request-extract"])
+        # 明示の --task は既定除外を上書きする
+        self.assertEqual(pick(task_ids=["csv-summary-format"]), ["csv-summary-format"])
+        self.assertEqual(pick(task_ids=["csv-summary-skill"]), ["csv-summary-skill"])
+
 
 class IsolationTests(unittest.TestCase):
     def setUp(self):
@@ -615,14 +918,25 @@ install:
   - {run: '{python} -c "import os,pathlib; pathlib.Path(os.environ[\\"CLAUDE_CONFIG_DIR\\"],\\"ran\\").write_text(\\"1\\")"'}
 """))
         tp = make_trial_paths(self.tmp / "trial", ".claude")
-        # 親セッション（デスクトップアプリなど）の変数は消し、組織で意図して設定した変数（クライアント証明書など）は渡す
+        # 環境変数は許可リスト: 親セッション（デスクトップアプリなど）の変数・秘密・宣言していない設定は渡さない。
+        # 組織で意図して設定した変数（クライアント証明書など）は inherit_env に書いたときだけ渡す
         parent = {"CLAUDECODE": "1", "CLAUDE_EFFORT": "low", "CLAUDE_CODE_MESSAGING_SOCKET": "/s", "DROP_ME": "1",
-                  "CLAUDE_CODE_CLIENT_CERT": "/c.pem"}
+                  "CLAUDE_CODE_CLIENT_CERT": "/c.pem", "GH_TOKEN": "ghp_x", "ANTHROPIC_API_KEY": "sk-x", "LC_ALL": "C.UTF-8",
+                  "HTTPS_PROXY": "http://proxy:8080", "TMPDIR": "/tmp/parent", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
         with mock.patch.dict(os.environ, parent):
             env = build_env(p, tp, "CLAUDE_CONFIG_DIR")
-        for k in ("CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_CODE_MESSAGING_SOCKET", "DROP_ME"):
+            q = load_profile(write(self.tmp / "q.yaml", "id: q\nagent: claude_code\ninherit_env: [CLAUDE_CODE_CLIENT_CERT, DROP_ME]\n"
+                                                        "env_unset: [DROP_ME]\n"))
+            env_q = build_env(q, tp, "CLAUDE_CONFIG_DIR")
+        for k in ("CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_CODE_MESSAGING_SOCKET", "DROP_ME", "CLAUDE_CODE_CLIENT_CERT", "GH_TOKEN",
+                  "ANTHROPIC_API_KEY"):
             self.assertNotIn(k, env)
-        self.assertEqual(env["CLAUDE_CODE_CLIENT_CERT"], "/c.pem")
+        self.assertEqual((env["PATH"], env["LC_ALL"], env["HTTPS_PROXY"]), (os.environ["PATH"], "C.UTF-8", "http://proxy:8080"))
+        self.assertEqual(env["TMPDIR"], str(tp.tmp))  # 試行の一時フォルダ（親の TMPDIR ではない）
+        # 文字コードの設定は渡す（落とすと Windows の cp1252 で非 ASCII の出力が UnicodeEncodeError になる）
+        self.assertEqual((env["PYTHONUTF8"], env["PYTHONIOENCODING"]), ("1", "utf-8"))
+        self.assertEqual(env_q["CLAUDE_CODE_CLIENT_CERT"], "/c.pem")
+        self.assertNotIn("DROP_ME", env_q)  # env_unset は inherit_env より強い
         self.assertEqual(env["HOME"], str(tp.home))
         self.assertEqual(env["USERPROFILE"], str(tp.home))
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(tp.config_dir))
@@ -653,9 +967,9 @@ install:
 
     def test_timeout_kills_child_tree(self):
         marker = self.tmp / "child_alive"
-        code = ("import subprocess,sys,time;"
-                f"subprocess.Popen([sys.executable,'-c','import time,pathlib;time.sleep(3);pathlib.Path(r\"{marker}\").write_text(\"1\")']);"
-                "time.sleep(30)")
+        # パスは repr で埋め込む（Windows の C:\Users… を文字列に直接書くと \U がエスケープとして解釈され、子が起動前に落ちる）
+        grandchild = f"import time,pathlib;time.sleep(3);pathlib.Path({str(marker)!r}).write_text('1')"
+        code = f"import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',{grandchild!r}]);time.sleep(30)"
         t0 = time.monotonic()
         pr = run_process([sys.executable, "-c", code], self.tmp, dict(os.environ), None,
                          self.tmp / "o", self.tmp / "e", timeout_s=1)
@@ -667,6 +981,23 @@ install:
     def test_launch_failure(self):
         pr = run_process(["definitely-not-a-command-xyz"], self.tmp, dict(os.environ), None, self.tmp / "o", self.tmp / "e", 5)
         self.assertIsNotNone(pr.launch_error)
+
+    def test_windows_closed_stdin_preserves_the_process_result(self) -> None:
+        from types import SimpleNamespace
+        from harness_eval import isolation
+
+        windows_os = SimpleNamespace(**vars(os))
+        windows_os.name = "nt"
+        stdin = mock.MagicMock()
+        stdin.write.side_effect = OSError(errno.EINVAL, "closed pipe")
+        with write(self.tmp / "child-out", "usage record\n").open("rb") as stdout, \
+                write(self.tmp / "child-err", "").open("rb") as stderr:
+            child = mock.Mock(stdin=stdin, stdout=stdout, stderr=stderr, returncode=0)
+            with mock.patch.object(isolation, "os", windows_os), mock.patch.object(isolation.subprocess, "Popen", return_value=child), \
+                    mock.patch.object(isolation.subprocess, "CREATE_NEW_PROCESS_GROUP", 0, create=True):
+                pr = run_process(["fake-cli"], self.tmp, {}, "prompt", self.tmp / "o", self.tmp / "e", 5)
+        self.assertEqual(pr.returncode, 0)
+        self.assertEqual((self.tmp / "o").read_text(encoding="utf-8"), "usage record\n")
 
 
 class HarvestTests(unittest.TestCase):
@@ -738,7 +1069,8 @@ class HarvestTests(unittest.TestCase):
     def test_paths_are_restricted(self):
         """設定ファイル（.claude/・.mcp.json・CLAUDE.md・AGENTS.md）や作業ディレクトリの外には置かせない。"""
         from harness_eval.harvest import _safe_rel
-        for p in (".claude/settings.json", ".mcp.json", "CLAUDE.md", "sub/AGENTS.md", "AGENTS.override.md", "../x", "/etc/x"):
+        for p in (".claude/settings.json", ".mcp.json", "CLAUDE.md", "sub/AGENTS.md", "AGENTS.override.md", "../x", "/etc/x",
+                  "\\etc\\x", "C:\\x", "C:x", "..\\x", "a\\..\\..\\x"):
             self.assertFalse(_safe_rel(p), p)
         self.assertTrue(_safe_rel("data/orders.csv"))
 
@@ -759,11 +1091,14 @@ class HarvestTests(unittest.TestCase):
         self.assertFalse(allowed_grader({"type": "file_exists", "path": "other.csv"}, d))   # 依頼に出てこないファイル
         self.assertFalse(allowed_grader({"type": "regex", "pattern": "つばめ旅行"}, d))      # 求めていない最終応答の内容
         self.assertTrue(allowed_grader({"type": "regex", "pattern": "[?？]"}, {**d, "needs_clarification": True}))
+        self.assertFalse(allowed_grader({"type": "clarification"}, d))
+        self.assertTrue(allowed_grader({"type": "clarification"}, {**d, "needs_clarification": True}))
         self.assertTrue(allowed_grader({"type": "tool_used", "tool": "Write", "max": 0}, d))
 
     def test_check_and_selftest(self):
-        """harvest では LLM が書いた採点スクリプトを実行しない（構文だけ）。実行は人が確認したあとの selftest。"""
+        """harvest の check_written は構文確認のあと selftest を実行し、通らない下書きを落とす。"""
         from harness_eval.harvest import Prompt, check_written, draft_problem, selftest, write_draft
+        from harness_eval.isolation import grader_isolation
         from harness_eval.spec import load_task
         marker = self.tmp / "ran.txt"
         check = (f"import sys\nfrom pathlib import Path\nopen({str(marker)!r}, 'a').close()  # 実行されたら印が残る\n"
@@ -778,9 +1113,13 @@ class HarvestTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertTrue((root / "references" / "h-a" / "total.txt").is_file())
         self.assertEqual(selftest(load_task(root / "tasks" / "h-a.yaml")), "")  # 正解例で通り、何もしなければ落ちる
-        self.assertTrue(marker.exists())  # selftest（人が確認したあと）では実行される
+        # selftest（人が確認したあと）では実行される。採点は隔離（bwrap）の中なので、印のファイルは外に残らない（実行されたことは上の結果で分かる）
         always = {**good, "id": "h-b", "check_script": "import sys\nsys.exit(0)\n", "graders": []}
-        self.assertEqual(check_written(write_draft(always, root, origin)), "")  # 実行しないので harvest では分からない
+        written = check_written(write_draft(always, root, origin))
+        if grader_isolation() == "bwrap":
+            self.assertIn("何もしなくても", written)  # 隔離できるときだけ採点スクリプトを実行して落とす
+        else:
+            self.assertEqual(written, "")  # 隔離なしでは未確認スクリプトを走らせない
         self.assertIn("何もしなくても", selftest(load_task(root / "tasks" / "h-b.yaml")))
         wrong_ref = {**good, "id": "h-c", "reference_outputs": [{"path": "total.txt", "content": "1"}]}
         write_draft(wrong_ref, root, origin)

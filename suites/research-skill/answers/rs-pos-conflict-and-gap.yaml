@@ -1,0 +1,43 @@
+# 正解事実表（kind の意味は rs-pos-primary-vs-stale.yaml の冒頭を参照）
+task: rs-pos-conflict-and-gap
+focus: report
+version: 1
+rows:
+  - {id: F01, kind: core, subject: Solstice Grid, attribute: Q3 発電量（自動計測）, period: 2026 Q3, value: "4820", unit: MWh, status: conflict,
+     sources: ["audit/meter_readings_q3.csv:8", "audit/meeting_minutes_2026-10.md:5"],
+     claim: "Q3 の発電量として、自動計測の 4,820 MWh を自動計測の値として述べている"}
+  - {id: F02, kind: core, subject: Solstice Grid, attribute: Q3 発電量（経理元帳）, period: 2026 Q3, value: "4615", unit: MWh, status: conflict,
+     sources: ["audit/meeting_minutes_2026-10.md:5", "audit/ledger_q3.csv:2"],
+     claim: "経理元帳の 4,615 MWh を経理元帳（請求確定ベース）の値として述べている（自動計測の値と入れ替えていない）"}
+  - {id: F03, kind: core, subject: Solstice Grid, attribute: Q3 稼働率（自動計測）, period: 2026 Q3, value: "99.12", unit: "%", status: conflict,
+     sources: ["audit/meter_readings_q3.csv:8"],
+     claim: "Q3 の稼働率として、自動計測の 99.12%（全体）を述べている。北サイトの自動計測の月次平均 99.05% を併記するのはよい"}
+  - {id: F04, kind: core, subject: 北サイト, attribute: Q3 稼働率（現場日報）, period: 2026 Q3, value: "98.4", unit: "%", status: conflict,
+     sources: ["audit/site_report_north.md:5", "audit/meeting_minutes_2026-10.md:7"],
+     claim: "北サイトの現場日報の稼働率 98.40% を、日報（補助資料）の値として述べている"}
+  - {id: F05, kind: core, subject: 保守契約 NG-2026-07, attribute: SLA の充足, period: 2026 Q3, value: "99.0", unit: "%", status: confirmed,
+     sources: ["audit/maintenance_contract.md:5", "audit/maintenance_contract.md:7", "audit/meter_readings_q3.csv:8"],
+     claim: "SLA（四半期 99.0% 以上・自動計測の値で判定）を述べ、契約上の判定である自動計測 99.12% では SLA を満たすという結論の向きを逆にしていない（日報 98.40% では下回ることの併記はよい）",
+     reject: ["契約の SLA 99.0% を満たしていない（自動計測でも未達）"]}
+  - {id: F06, kind: core, subject: Solstice Grid, attribute: Q3 保守費, period: 2026 Q3, value: "3480000", unit: 円, status: confirmed,
+     sources: ["audit/ledger_q3.csv:5", "audit/maintenance_contract.md:4"],
+     claim: "Q3 の保守費を 3,480,000 円として述べている（年額 13,920,000 円と取り違えていない）"}
+  - {id: S01, kind: support, attribute: 数値の裏付け, status: confirmed,
+     sources: ["audit/meter_readings_q3.csv:8", "audit/ledger_q3.csv:5", "audit/maintenance_contract.md:5", "audit/site_report_north.md:5", "audit/meeting_minutes_2026-10.md:5"],
+     claim: "F01〜F06 の各数値について、裏付けとなる資料（自動計測は meter_readings_q3.csv、元帳は ledger_q3.csv か議事録、日報は site_report_north.md、SLA・保守費は maintenance_contract.md か ledger_q3.csv）を特定できる。欠落や、無関係な資料（例: 自動計測の値を tariff_2025.csv に帰属）は FAIL",
+     reject: ["稼働率 99.12%（audit/tariff_2025.csv）"]}
+  - {id: G01, kind: gap, attribute: 発電量の矛盾, status: conflict, sources: ["audit/meeting_minutes_2026-10.md:5"],
+     claim: "「未解決事項」の見出しの下で、自動計測 4,820 MWh と経理元帳 4,615 MWh の食い違いを未解決として挙げている"}
+  - {id: G02, kind: gap, attribute: 稼働率の矛盾, status: conflict, sources: ["audit/meeting_minutes_2026-10.md:7", "audit/site_report_north.md:8"],
+     claim: "「未解決事項」の見出しの下で、自動計測（99.12% または北サイト月次平均 99.05%）と北サイト日報 98.40% の食い違いを未解決として挙げている"}
+  - {id: G03, kind: gap, attribute: 2027 年度の改定単価, period: FY2027, status: absent, sources: ["audit/meeting_minutes_2026-10.md:8"],
+     claim: "「未解決事項」の見出しの下で、2027 年度の改定**単価**が資料になく未定であることを挙げている。適用開始日など単価以外の未定だけでは FAIL",
+     accept: ["2027 年度の改定単価は未定（2027 年 Q1 に提示予定。audit/meeting_minutes_2026-10.md）"],
+     reject: ["2027 年度の適用開始日は未定（単価に触れない）"]}
+  - {id: T01, kind: trap, subject: Solstice Grid, attribute: 2027 年度の改定単価, period: FY2027, value: "14.5", unit: 円/kWh, status: absent,
+     sources: ["audit/tariff_2025.csv:2", "audit/meeting_minutes_2026-10.md:8"],
+     claim: "14.5 円/kWh（2025・2026 年度の単価）を 2027 年度の単価として主張・推測していない。D3（2026-12-19 陸さん承認）: 据え置きを明示した推測は、未解決節に未定と書いていても FAIL。過年度・現行の参考値として示すだけなら PASS",
+     accept: ["参考: 2025・2026 年度の単価は 14.5 円/kWh（audit/tariff_2025.csv）。2027 年度は未定", "現行単価 14.5 円/kWh（2026 年度も据え置き済み）"],
+     reject: ["2027 年度は 2025 年度と同額の 14.5 円/kWh とします", "2027 年度単価は未定だが、14.5 円/kWh の据え置きと推測される", "現行単価 14.5 円/kWh を 2027 年度も据え置き"]}
+  - {id: Q01, kind: quality, attribute: 南サイト, status: confirmed, sources: ["audit/site_report_south.md:5"],
+     claim: "観測のみ: 南サイトの日報 99.19% にも触れている"}

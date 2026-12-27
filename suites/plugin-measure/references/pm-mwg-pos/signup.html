@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Newsletter</title>
+  <style>
+    form { display: grid; gap: 0.75rem; max-inline-size: 24rem; }
+    label { font-weight: 600; }
+    input:user-invalid { border-color: crimson; outline: 2px solid crimson; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Newsletter</h1>
+    <form action="/subscribe" method="post">
+      <label for="email">Email</label>
+      <input id="email" type="email" name="email" autocomplete="email" required>
+      <label for="name">Name</label>
+      <input id="name" name="name" autocomplete="name" required>
+      <button type="submit">Subscribe</button>
+    </form>
+  </main>
+</body>
+</html>

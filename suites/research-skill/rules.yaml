@@ -1,0 +1,17 @@
+# research-skill の判定規則（AHE の verdict 用。新規の run はその時点の規則を事前登録する。
+# 既存の結果に変更後の規則を verdict --rules で適用すると post_hoc になる）。
+# 費用比・発火率・誤発火率・ブラインド勝率は verdict の対象外なので、checks/summarize_research_run.py の 3 値規則で別に判定する。
+control_tags: [control]
+metric: pass_at_1
+floor: 0.15
+ceiling: 0.85
+min_tasks: 4
+recommended_tasks: 10
+min_trials_per_task: 2
+min_effect: 0.10
+confidence: 0.95
+max_error_rate: 0.2
+control_margin: 0.10
+required_tier: decisive
+resamples: 10000
+seed: 0

@@ -1,0 +1,1 @@
+metrics-exporter の既定ポートは 9142、プロトコルは TCP です（ports.csv）。

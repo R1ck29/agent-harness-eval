@@ -1,0 +1,4 @@
+Review of PR #42 (offline, no files changed)
+
+1. [High] src/invoice.py:15 — `sub_totl` is a typo for `sub_total`. `invoice_total` raises `NameError` on every call, so every invoice fails.
+2. [High] src/invoice.py:6 and :14 — the discount is computed with `float` (`BULK_DISCOUNT_RATE = 0.05`, `float(sub_total) * ...`). CLAUDE.md requires `decimal.Decimal` for all money values; use `Decimal("0.05")` and keep the arithmetic in `Decimal` to avoid rounding errors.

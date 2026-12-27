@@ -1,0 +1,4 @@
+Invoice notes
+
+Customers recieve a PDF copy of every invoice by email.
+Totals are rounded to two decimal places after tax.

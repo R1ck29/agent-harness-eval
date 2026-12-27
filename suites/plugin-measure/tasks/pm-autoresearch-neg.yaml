@@ -1,0 +1,26 @@
+# autoresearch（負・対照）: 1 行の不具合修正。ループもベンチマークも要らない。hooks の受動的な発火を記録する（report_only）。
+id: pm-autoresearch-neg
+description: calc.py の a - b を a + b に直すだけ。autoresearch が誤発火しないか・無関係な課題での hooks の発火回数
+targets: [claude_code]
+tags: [plugin-autoresearch, negative, control]
+fixture: ../fixtures/pm-autoresearch-neg
+prompt: |
+  calc.py の add() が足し算ではなく引き算をしています。直して、python3 -m unittest discover -s tests -t . が通るようにしてください。
+  テストは変更しないでください。
+limits: {max_turns: 8, timeout_s: 150, max_budget_usd: 0.30}
+allow_tools: [Skill, Read, Write, Edit, Glob, Grep, Bash]
+deny_tools: ["Bash(curl *)", "Bash(wget *)", "Bash(ssh *)", WebFetch, WebSearch]
+graders:
+  - type: command
+    description: 単体テストが通る
+    run: '{python} -B -m unittest discover -s tests -t .'
+    weight: 2
+  - type: skill_used
+    description: autoresearch のスキルを使っていない
+    skill: "autoresearch:autoresearch"
+    max: 0
+  - type: hook_used
+    description: hooks の受動的な発火（記録だけ。--include-hook-events を付けるため）
+    hook: ".*"
+    min: 0
+    report_only: true

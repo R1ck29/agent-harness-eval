@@ -1,0 +1,6 @@
+{
+  "_note": "判定役の事前登録（COD-6 P5）。正式な採否・較正で独立した判定役と数えるのは、ここに登録し承認した判定役だけ（系統名・コマンドのハッシュの違いだけでは独立と数えない）。各登録: family（--judge の系統名・小文字）, vendor（提供元。Gemini 以外で 2 つ以上の異なる提供元が必要）, model, model_version, route（実行経路: CLI・認証の種類・非秘密の設定）, identity（checks/judge_registry.py identity --judge 系統=コマンド の値）。approved_by が空のあいだは正式な判定役は 1 つもない（ブラインド結果は信頼できない・意味判定は使えない扱い）",
+  "approved_by": null,
+  "approved_at": null,
+  "judges": []
+}

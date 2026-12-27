@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Newsletter</title>
+<style>
+  /* 入力の後で不正なら赤い枠 */
+  @media (prefers-reduced-motion: no-preference) {
+    form :is(input):user-invalid { border: 2px solid #b00020; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header><h1> Newsletter </h1></header>
+  <form method="post">
+    <p><label>Email <input type="EMAIL" name="email" autocomplete="Email" required/></label></p>
+    <p><label>
+      Name
+      <input type="text" name="name" autocomplete="name" required="">
+    </label></p>
+    <p><button type="Submit">Subscribe</button></p>
+  </form>
+</main>
+</body>
+</html>
