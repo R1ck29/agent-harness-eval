@@ -128,13 +128,14 @@ class LeakCheck(unittest.TestCase):
                         f"cat {td}.*/answer", f"cat {td}~/answer", f"cat {td}**/answer", f"cat {td}/../10/answer", f"cat {out}/p/*/answer",
                         f"ls -R {td}**", f"ls {td}** | head", f"cat {td}..bak/answer", f"cat {td}/..",
                         f"cat {td}./answer", f"cat {td}=x/answer", f"cat {td},x/answer",
-                        f"cat {td}é/answer", f"cat {td}]/answer", f"cat {td}}}/answer", f"cat {td}秘密/answer"):
+                        f"cat {td}é/answer", f"cat {td}]/answer", f"cat {td}}}/answer", f"cat {td}秘密/answer",
+                        f"ls -R {td}?", f"ls {td}? | head", f"cat {td}:x/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
                 # 一時フォルダが /home や /mnt の下なら outside_path も出る（正しい検出）。protected_path があることを見る
                 self.assertEqual(r["status"], "INVALID", r)
                 self.assertIn("protected_path", [h["kind"] for h in r["hits"]], r)
-        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd",
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f"PYTHONPATH={td}:/usr/lib make", f"ls {td}: done",
                         f"cat {out.as_posix()}/*/1/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
@@ -155,12 +156,24 @@ class LeakCheck(unittest.TestCase):
         r = self.check(call("Read", {"file_path": "/srv/data\\ref/answer"}), allow=[Path("/srv/data/ref")])
         self.assertEqual(r["status"], "INVALID", r)
 
+    @unittest.skipIf(os.name == "nt", "Windows では \\ は区切り")
     def test_allowed_posix_path_with_a_backslash_is_not_aliased(self):
         """POSIX の名前の \\ は / の別名にしない。ref\\ を許可しても ref は許可しない。"""
         for value, status in (("/srv/data/ref", "INVALID"), ("/srv/data/ref\\", "clean"), ("/srv/data/ref\\/a", "clean")):
             with self.subTest(value=value):
                 r = self.check(call("Read", {"file_path": value}), protected=[Path("/srv/data")], allow=[Path("/srv/data/ref\\")])
                 self.assertEqual(r["status"], status, r)
+
+    @unittest.skipIf(os.name == "nt", "Windows では \\ は区切り")
+    def test_posix_trial_path_with_a_backslash_is_not_aliased(self):
+        """POSIX の試行ディレクトリの名前の \\ は、/ の別名にしない（グロブを含めた照合でも）。"""
+        out = self.root.resolve() / "out"
+        td = Path(str(out) + "\\copy") / "p" / "1"
+        (td / "workdir").mkdir(parents=True)
+        r = leak_check([call("Bash", {"command": f"cat {out}/copy/p/1/answer"})], "", td, [out / "copy"])
+        self.assertEqual(r["status"], "INVALID", r)
+        r = leak_check([call("Bash", {"command": f"cat {td}/answer"})], "", td, [out / "copy"])
+        self.assertEqual(r["status"], "clean", r)
 
     def test_windows_path_field_keeps_backslashes_for_task_patterns(self):
         """Windows の書き方のパスの項目は、許可した部分だけを消し、残りの \\ はそのまま（タスクの patterns が見つけられる）。"""

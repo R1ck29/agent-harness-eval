@@ -66,14 +66,17 @@ URL = re.compile(r"https?://\S+")
 WEB_TOOLS = {"web_search", "WebSearch", "WebFetch"}
 # 許可したパスの終わり。許可したパスの直後が次のどれかのときだけ、許可したパスとして消す:
 # 区切り（…/1/…。ただし親へ戻る要素 …/1/../10 は除く。.. のあとが区切りかパスの終わりのときだけ親へ戻る要素とみなし、
-# …/1/..-notes・…/1/..,notes は中の名前）、パスの終わり（空白・引用符・シェルの記号・PATH の区切りの「:」・文末）、
-# 文章の句読点や日本語のあとのパスの終わり（文末の「.」・「, 」・…/refを見る）。
-# それ以外の文字が続けば（…/10・…/1.bak・…/1./・…/1=x・…/1é/・…/1]/・…/1*・…/1**・…/1秘密/…）、隣の別のパスとして扱う。
+# …/1/..-notes・…/1/..,notes は中の名前）、パスの終わり（空白・引用符・シェルの記号・文末。「:」は直後が空白か文末のとき）、
+# 文章の句読点や日本語のあとのパスの終わり（文末の「.」・「, 」・…/refを見る）、
+# PATH の値の中の区切りの「:」（PATH=…/1:$PATH。ほかの「:」は名前の文字。判定は _erase）。
+# それ以外の文字が続けば（…/10・…/1.bak・…/1./・…/1=x・…/1:x/・…/1?・…/1é/・…/1]/・…/1*・…/1**・…/1秘密/…）、隣の別のパスとして扱う。
 # 太字の「**」は、パスの直前にも「**」があるとき（**…/1** の閉じ）だけ、パスの終わりとみなす
-_TERM = r"$|[\s\"'`;|&()<>:]"
-_PROSE = r"[.,!?。、，．！？\u3040-\u30ff\u3400-\u9fff\uff01-\uff60]"
+_TERM = r"$|[\s\"'`;|&()<>]|:(?=\s|$)"
+_PROSE = r"[.,!。、，．！？\u3040-\u30ff\u3400-\u9fff\uff01-\uff60]"
 _UP = r"[/\\]+\.\.(?=$|[/\\\s\"'`;|&()<>])"
-_STRICT_END = rf"(?:(?=[/\\])(?!{_UP})|(?={_PROSE}*(?:{_TERM})))"
+_STRICT_END = rf"(?:(?=[/\\])(?!{_UP})|(?={_PROSE}*(?:{_TERM}))|(?=(?P<colon>:)))"
+# PATH の値（PATH=…・PYTHONPATH=… などの代入の値の中）。この中の「:」だけを区切りとみなす
+_PATH_LIST = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?\w*PATH=[^\s;&|]*$")
 # md は、パスの直前の「**」を捕まえる名前付きグループ。PATH_START と PATH_END は組で使う
 PATH_START = r"(?P<md>\*\*)?"
 PATH_END = rf"(?:(?(md)(?=\.?\*\*(?![\w./*\\]))|(?!))|{_STRICT_END})"
@@ -84,7 +87,7 @@ _UP_PART = re.compile(r"(^|/)\.\.(/|$)")
 
 def _windows_style(p: str) -> bool:
     """Windows の書き方のパス（C:\\… ・C:/… ・\\\\…）か。POSIX では \\ は名前の文字なので、区切りとして扱わない。"""
-    return bool(re.match(r"^(?:[A-Za-z]:[/\\]|\\\\)", p))
+    return os.name == "nt" or bool(re.match(r"^(?:[A-Za-z]:[/\\]|\\\\)", p))
 
 
 def _path_key(p: str) -> str:
@@ -98,6 +101,16 @@ def _allow_forms(p: str) -> list[str]:
     if "\\" in p and not _windows_style(p):
         return [f for f in _forms(p) if "\\" in f]
     return _forms(p)
+
+
+def _erase(m: re.Match[str]) -> str:
+    """許可したパスの一致を <ALLOWED> にする（直前の太字の「**」は残す）。
+    「:」で終わる一致は、PATH の値の中（PATH=…:…）のときだけ消し、ほかは名前の続きとみなして残す。"""
+    if m.group("colon") is not None:
+        line = m.string[m.string.rfind("\n", 0, m.start()) + 1:m.start()]
+        if not _PATH_LIST.search(line):
+            return m.group(0)
+    return (m.group("md") or "") + "<ALLOWED>"
 
 
 def _strict_allowed(value: str, allowed: list[str]) -> str | None:
@@ -263,7 +276,8 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
     # 最後の要素（試行の番号）が * のものは、ほかの試行も指すので許可しない
     own_glob = re.compile(PATH_START + "(?:" + "|".join(
         "/".join([*(f"(?:{re.escape(part)}|\\*)" for part in parts[:-1]), re.escape(parts[-1])])
-        for form in sorted(trial_forms, key=len, reverse=True) for parts in [form.replace("\\", "/").split("/")]) + ")" + PATH_END)
+        for form in sorted(trial_forms, key=len, reverse=True)
+        for parts in [(form.replace("\\", "/") if _windows_style(form) else form).split("/")]) + ")" + PATH_END)
     allowed_rx = re.compile(PATH_START + "(?:" + "|".join(re.escape(a) for a in allowed) + ")" + PATH_END)
     allowed_norm = sorted({_path_key(a) for a in allowed} - {""}, key=len, reverse=True)
     guard = sorted({f for p in protected for f in _forms(str(p)) if len(f) > 3}, key=len, reverse=True)
@@ -283,8 +297,8 @@ def leak_check(tool_calls: list[dict[str, Any]], transcript: str, trial_dir: Pat
             if is_path:
                 parts.append(_strict_allowed(text, allowed_norm) or text)
             else:
-                text = allowed_rx.sub(r"\g<md><ALLOWED>", text)
-                parts.append(own_glob.sub(r"\g<md><ALLOWED>", text))  # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの
+                text = allowed_rx.sub(_erase, text)
+                parts.append(own_glob.sub(_erase, text))  # 自分の試行ディレクトリを、途中をグロブ（*）にして書いたもの
         s = "\n".join(parts)
         for g in guard:
             if g not in s:
