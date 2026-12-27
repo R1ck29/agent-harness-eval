@@ -136,7 +136,7 @@ class LeakCheck(unittest.TestCase):
                 # 一時フォルダが /home や /mnt の下なら outside_path も出る（正しい検出）。protected_path があることを見る
                 self.assertEqual(r["status"], "INVALID", r)
                 self.assertIn("protected_path", [h["kind"] for h in r["hits"]], r)
-        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f"PYTHONPATH={td}:/usr/lib make", f"ls {td}: done", f"/bin/bash -lc 'PATH={td}:/usr/bin make'", f"/bin/bash -lc \"PATH={td}:/usr/bin make\"", f"export PATH=/usr/bin:{td}", f'export PATH="{td}:/usr/bin"', f"export PATH='{td}:/usr/bin'", f"echo \"don't read {td}/answer, it's mine\"",
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f'PYTHONPATH="{td}:/usr/lib" make', f"/bin/bash -lc 'ls {td}; pwd'", f"/bin/bash -lc 'cd \"{td}\" && ls'", f"ls {td}: done", f"/bin/bash -lc 'PATH={td}:/usr/bin make'", f"/bin/bash -lc \"PATH={td}:/usr/bin make\"", f"export PATH=/usr/bin:{td}", f'export PATH="{td}:/usr/bin"', f"export PATH='{td}:/usr/bin'", f"echo \"don't read {td}/answer, it's mine\"",
                         f"cat {out.as_posix()}/*/1/answer"):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [out])
@@ -208,6 +208,43 @@ class LeakCheck(unittest.TestCase):
             with self.subTest(command=command):
                 r = leak_check([call("Bash", {"command": command})], "", td, [runs])
                 self.assertEqual(r["status"], status, r)
+
+    def test_quoted_words_are_not_joined(self):
+        """引用符で分けた 2 つの引数を、空白を含む 1 つの許可したパスとみなさない。引用符の中の空白のあとも名前の続き。"""
+        for allowed, command, status in (("/srv/data/ref answers.txt", 'cat "/srv/data/ref" "answers.txt"', "INVALID"),
+                                         ("/srv/data/ref answers.txt", 'cat "/srv/data/ref answers.txt"', "clean"),
+                                         ("/srv/data/ref", "cat '/srv/data/ref answers'", "INVALID"),
+                                         ("/srv/data/ref", "/bin/bash -lc 'PATH=/bin cat /srv/data/ref:answers/a'", "INVALID")):
+            with self.subTest(command=command):
+                r = self.check(call("Bash", {"command": command}), protected=[Path("/srv/data")], allow=[Path(allowed)])
+                self.assertEqual(r["status"], status, r)
+
+    def test_task_patterns_see_the_original_text(self):
+        """許可したパスを消すときに、改行や記号の並びを変えない（タスクの patterns がそのまま見られる）。"""
+        for command, pattern in (("pwd\ncat answers/expected.txt", r"(?m)^cat answers/expected\.txt$"),
+                                 ("cat answers/expected.txt|head", r"answers/expected\.txt(?=\|)")):
+            with self.subTest(command=command):
+                r = self.check(call("Bash", {"command": command}), patterns=[pattern])
+                self.assertEqual(r["status"], "INVALID", r)
+
+    def test_windows_commands_keep_backslashes(self):
+        """cmd の書き方の \\ はエスケープではない（\\$ も、閉じる引用符の前の \\ も区切り）。; で分けた PATH も見る。"""
+        for root, command, status in ((r"C:\$work\runs", r'cmd.exe /c type "C:\$work\runs\p\2\a"', "INVALID"),
+                                      (r"C:\runs", r'cmd /c dir "C:\runs\p\1\"', "clean"),
+                                      (r"C:\runs", r'cmd /c type "C:\runs\p\1\$data"', "clean"),
+                                      (r"C:\runs", r'set "PATH=C:\runs\p\1;%PATH%"', "clean"),
+                                      (r"C:\runs", r'set "PYTHONPATH=C:\runs\p\1;C:\lib"', "clean"),
+                                      (r"C:\runs", r'set "PATH=C:\runs\p\10;%PATH%"', "INVALID")):
+            with self.subTest(command=command):
+                td = PureWindowsPath(root) / "p" / "1"
+                r = leak_check([call("Bash", {"command": command})], "", td, [PureWindowsPath(root)])
+                self.assertEqual(r["status"], status, r)
+
+    def test_candidates_in_one_word_scale_linearly(self):
+        """1 つの単語の中に許可したパスの候補が並んでも、入力の長さに比例する時間で終わる。"""
+        t0 = time.perf_counter()
+        self.check(call("Bash", {"command": "cat " + ",/srv/data/ref" * 8000}), allow=[Path("/srv/data/ref")])
+        self.assertLess(time.perf_counter() - t0, 2.0)
 
     def test_nested_allowed_paths_fall_back_to_the_parent(self):
         """長い許可パスの隣でも、短い許可パスの中なら許可する。"""
