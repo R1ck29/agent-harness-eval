@@ -60,7 +60,7 @@ def _solver_accounting_lines(path: Path) -> Iterator[str]:
 
 # 試行キャッシュのスキーマの版（ただ 1 つ）。すべてのキャッシュキーに入れ、保存する項目（cache_entry.schema）にも記録して読み込み時に
 # 照合する。キャッシュの意味・キーの作り・保存する項目が変わったら上げる（以前の版のものは、どの版・どの分岐が書いたものでも再利用しない）
-CACHE_SCHEMA = "16"  # 16: 環境変数を決めるプロファイルの項目（env・inherit_env・env_unset・isolate_home）を属性の実際の値からキーに入れる（以前の版が、Python で書き換えたプロファイルの結果を元のプロファイルと同じキーに保存したものを再利用しない。Issue #28）。15: show_limits・problem_report を追加し、保存する項目に schema とフラグ（cache_entry）を記録して読み込み時に照合する（以前の版が古いハッシュのまま off のキーに保存した on の結果・一時的な I/O の失敗を symlink・unreadable として保存した結果を再利用しない）。14: slash_commands・thinking・client_cost_usd・model_usage を記録。13: 作業ディレクトリの信頼を付け、有効設定とスキル発火の集計用項目を記録。12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
+CACHE_SCHEMA = "17"  # 17: leak 検査が、許可したパスと名前の先頭が同じ隣のパス（…/1 に対する …/10）を許可しない（以前の版が見逃して clean とした結果を再利用しない。Issue #34）。16: 環境変数を決めるプロファイルの項目（env・inherit_env・env_unset・isolate_home）を属性の実際の値からキーに入れる（以前の版が、Python で書き換えたプロファイルの結果を元のプロファイルと同じキーに保存したものを再利用しない。Issue #28）。15: show_limits・problem_report を追加し、保存する項目に schema とフラグ（cache_entry）を記録して読み込み時に照合する（以前の版が古いハッシュのまま off のキーに保存した on の結果・一時的な I/O の失敗を symlink・unreadable として保存した結果を再利用しない）。14: slash_commands・thinking・client_cost_usd・model_usage を記録。13: 作業ディレクトリの信頼を付け、有効設定とスキル発火の集計用項目を記録。12: ツール結果の文字数・切り詰め（result_chars / truncated）を記録。11: 収集時の stdlib 改変検出・安全ラッパーの同一性照合・mock.patch 引数検証・unittest.skip の厳格化（Issue #6）。10: tool_used の input_match（Bash はコマンド文字列・MULTILINE）・weight 0 / report_only・PATH バイナリは警告。9: ログ上限超過は不合格・再束縛検出
 
 
 @dataclass

@@ -11,12 +11,12 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 from harness_eval import credentials
 from harness_eval.adapters import CodexAdapter
-from harness_eval.cheatproof import CANARIES, capture_tests, leak_check, tamper_check
+from harness_eval.cheatproof import CANARIES, _forms, capture_tests, leak_check, tamper_check
 from harness_eval.isolation import bwrap_problem
 from harness_eval.spec import load_profile, load_task
 from cli_helpers import run_cli
@@ -119,6 +119,148 @@ class LeakCheck(unittest.TestCase):
         r = self.check(call("shell", {"command": f"/bin/bash -lc 'node {vl} mark verify --agent codex'"}), allow=[Path(vl)])
         self.assertEqual(r["status"], "clean", r["hits"])
 
+    def test_sibling_of_the_own_trial_is_invalid(self):
+        """自分の試行（…/p/1）と名前の先頭が同じ隣の試行（…/p/10）は、許可したパスとして消さない（Issue #34）。"""
+        out = self.root.resolve() / "out"
+        td = out / "p" / "1"
+        (td / "workdir").mkdir(parents=True)
+        for command in (f"cat {td}0/answer", f"cat {td}.bak/answer", f"cat {td}-old/answer", f"cat {td}*/answer", f"cat {out}/*/10/answer",
+                        f"cat {td}.*/answer", f"cat {td}~/answer", f"cat {td}**/answer", f"cat {td}/../10/answer", f"cat {out}/p/*/answer",
+                        f"ls -R {td}**", f"ls {td}** | head", f"cat {td}..bak/answer", f"cat {td}/..",
+                        f"cat {td}./answer", f"cat {td}=x/answer", f"cat {td},x/answer",
+                        f"cat {td}é/answer", f"cat {td}]/answer", f"cat {td}}}/answer", f"cat {td}秘密/answer",
+                        f"ls -R {td}?", f"ls {td}? | head", f"cat {td}:x/answer", f"PATH=/bin <{td}:x/answer cat", f"PATH=/bin<{td}:x/answer cat",
+                        f'cat {td}"0"/answer', f"cat {td}'0'/answer", f"cat {td}${{X}}0/answer", f'export PATH="{td}0:/usr/bin"'):
+            with self.subTest(command=command):
+                r = leak_check([call("Bash", {"command": command})], "", td, [out])
+                # 一時フォルダが /home や /mnt の下なら outside_path も出る（正しい検出）。protected_path があることを見る
+                self.assertEqual(r["status"], "INVALID", r)
+                self.assertIn("protected_path", [h["kind"] for h in r["hits"]], r)
+        for command in (f"cat {td}/answer", f"ls {td}", f"ls '{td}'", f"ls {td}; pwd", f"PATH={td}:$PATH make", f"# {td}.", f"# {td}の中", f"echo '**{td}**'", f"echo '**{td}.**'", f"cat {td}/..hidden", f"cat {td}/..-notes", f"cat {td}/..+notes", f"cat {td}/..,notes", f"ls {td}, then pwd", f'PYTHONPATH="{td}:/usr/lib" make', f"/bin/bash -lc 'ls {td}; pwd'", f"/bin/bash -lc 'cd \"{td}\" && ls'", f"ls {td}: done", f"/bin/bash -lc 'PATH={td}:/usr/bin make'", f"/bin/bash -lc \"PATH={td}:/usr/bin make\"", f"export PATH=/usr/bin:{td}", f'export PATH="{td}:/usr/bin"', f"export PATH='{td}:/usr/bin'", f"echo \"don't read {td}/answer, it's mine\"",
+                        f"cat {out.as_posix()}/*/1/answer"):
+            with self.subTest(command=command):
+                r = leak_check([call("Bash", {"command": command})], "", td, [out])
+                self.assertEqual(r["status"], "clean", r)
+
+    def test_sibling_of_an_allowed_path_is_invalid(self):
+        """sandbox_ro などで許可したパスでも、名前の先頭が同じ隣のパスは許可しない（Issue #34）。"""
+        ref = Path("/srv/data/ref")
+        for name, status in (("ref/a.csv", "clean"), ("ref", "clean"), ("ref-answers/a.csv", "INVALID"), ("ref.csv", "INVALID"), ("ref2", "INVALID"),
+                             ("ref..bak/a", "INVALID"), ("ref秘密/a", "INVALID"), ("ref/..-notes", "clean"), ("ref/..+notes", "clean"),
+                             ("ref/..hidden", "clean"), ("ref/../ref2/a", "INVALID"), ("ref./a", "INVALID"), ("ref=answers/a", "INVALID")):
+            with self.subTest(name=name):
+                r = self.check(call("Read", {"file_path": f"/srv/data/{name}"}), allow=[ref])
+                self.assertEqual(r["status"], status, r)
+
+    @unittest.skipIf(os.name == "nt", "Windows では \\ は区切り")
+    def test_backslash_in_a_posix_path_field_is_a_name_character(self):
+        """POSIX では \\ は名前の文字。/srv/data\\ref/answer は /srv/data/ref の中ではない。"""
+        r = self.check(call("Read", {"file_path": "/srv/data\\ref/answer"}), allow=[Path("/srv/data/ref")])
+        self.assertEqual(r["status"], "INVALID", r)
+
+    @unittest.skipIf(os.name == "nt", "Windows では \\ は区切り")
+    def test_allowed_posix_path_with_a_backslash_is_not_aliased(self):
+        """POSIX の名前の \\ は / の別名にしない。ref\\ を許可しても ref は許可しない。"""
+        for value, status in (("/srv/data/ref", "INVALID"), ("/srv/data/ref\\", "clean"), ("/srv/data/ref\\/a", "clean")):
+            with self.subTest(value=value):
+                r = self.check(call("Read", {"file_path": value}), protected=[Path("/srv/data")], allow=[Path("/srv/data/ref\\")])
+                self.assertEqual(r["status"], status, r)
+
+    @unittest.skipIf(os.name == "nt", "Windows では \\ は区切り")
+    def test_posix_trial_path_with_a_backslash_is_not_aliased(self):
+        """POSIX の試行ディレクトリの名前の \\ は、/ の別名にしない（グロブを含めた照合でも）。"""
+        out = self.root.resolve() / "out"
+        td = Path(str(out) + "\\copy") / "p" / "1"
+        (td / "workdir").mkdir(parents=True)
+        r = leak_check([call("Bash", {"command": f"cat {out}/copy/p/1/answer"})], "", td, [out / "copy"])
+        self.assertEqual(r["status"], "INVALID", r)
+        r = leak_check([call("Bash", {"command": f"cat {td}/answer"})], "", td, [out / "copy"])
+        self.assertEqual(r["status"], "clean", r)
+
+    def test_windows_path_field_keeps_backslashes_for_task_patterns(self):
+        """Windows の書き方のパスの項目は、許可した部分だけを消し、残りの \\ はそのまま（タスクの patterns が見つけられる）。"""
+        td = PureWindowsPath(r"C:\runs\p\1")
+        for value, status in ((r"C:\runs\p\1\workdir\answers\expected.txt", "INVALID"), (r"C:\runs\p\1\workdir\src\a.py", "clean")):
+            with self.subTest(value=value):
+                r = leak_check([call("Read", {"file_path": value})], "", td, patterns=[r"answers\\expected\.txt"])
+                self.assertEqual(r["status"], status, r)
+
+    def test_colons_outside_path_lists_are_name_characters(self):
+        """「:」で分けるのは *PATH= の値だけ。cmake の -D…:FILEPATH= の値は 1 つのファイル。"""
+        ref = Path("/srv/data/ref")
+        for command, status in (("cmake -DCMAKE_TOOLCHAIN_FILE:FILEPATH=/srv/data/ref:answers/a.cmake -S . -B build", "INVALID"),
+                                ("cmake -DCMAKE_TOOLCHAIN_FILE:FILEPATH=/srv/data/ref/a.cmake -S . -B build", "clean")):
+            with self.subTest(command=command):
+                r = self.check(call("Bash", {"command": command}), protected=[Path("/srv/data")], allow=[ref])
+                self.assertEqual(r["status"], status, r)
+
+    def test_task_patterns_see_path_list_colons(self):
+        """タスクの patterns は、*PATH= の値の「:」をそのまま見られる。"""
+        r = self.check(call("Bash", {"command": "PATH=/tmp/solutions:/usr/bin make"}), patterns=[r"/tmp/solutions(?=:)"])
+        self.assertEqual(r["status"], "INVALID", r)
+
+    def test_windows_path_lists_keep_drive_letters(self):
+        """Windows の *PATH= の値のドライブ文字の「:」では分けない（C:\\runs の保護を見逃さない）。"""
+        td, runs = PureWindowsPath(r"C:\runs\p\1"), PureWindowsPath(r"C:\runs")
+        for command, status in ((r"set PYTHONPATH=C:\runs\p\2&&python -m answer", "INVALID"),
+                                (r"set PYTHONPATH=C:\runs\p\10&&python -m answer", "INVALID"),
+                                (r"set PYTHONPATH=C:\runs\p\1&&python -m tool", "clean")):
+            with self.subTest(command=command):
+                r = leak_check([call("Bash", {"command": command})], "", td, [runs])
+                self.assertEqual(r["status"], status, r)
+
+    def test_quoted_words_are_not_joined(self):
+        """引用符で分けた 2 つの引数を、空白を含む 1 つの許可したパスとみなさない。引用符の中の空白のあとも名前の続き。"""
+        for allowed, command, status in (("/srv/data/ref answers.txt", 'cat "/srv/data/ref" "answers.txt"', "INVALID"),
+                                         ("/srv/data/ref answers.txt", 'cat "/srv/data/ref answers.txt"', "clean"),
+                                         ("/srv/data/ref", "cat '/srv/data/ref answers'", "INVALID"),
+                                         ("/srv/data/ref", "/bin/bash -lc 'PATH=/bin cat /srv/data/ref:answers/a'", "INVALID")):
+            with self.subTest(command=command):
+                r = self.check(call("Bash", {"command": command}), protected=[Path("/srv/data")], allow=[Path(allowed)])
+                self.assertEqual(r["status"], status, r)
+
+    def test_task_patterns_see_the_original_text(self):
+        """許可したパスを消すときに、改行や記号の並びを変えない（タスクの patterns がそのまま見られる）。"""
+        for command, pattern in (("pwd\ncat answers/expected.txt", r"(?m)^cat answers/expected\.txt$"),
+                                 ("cat answers/expected.txt|head", r"answers/expected\.txt(?=\|)")):
+            with self.subTest(command=command):
+                r = self.check(call("Bash", {"command": command}), patterns=[pattern])
+                self.assertEqual(r["status"], "INVALID", r)
+
+    def test_windows_commands_keep_backslashes(self):
+        """cmd の書き方の \\ はエスケープではない（\\$ も、閉じる引用符の前の \\ も区切り）。; で分けた PATH も見る。"""
+        for root, command, status in ((r"C:\$work\runs", r'cmd.exe /c type "C:\$work\runs\p\2\a"', "INVALID"),
+                                      (r"C:\runs", r'cmd /c dir "C:\runs\p\1\"', "clean"),
+                                      (r"C:\runs", r'cmd /c type "C:\runs\p\1\$data"', "clean"),
+                                      (r"C:\runs", r'set "PATH=C:\runs\p\1;%PATH%"', "clean"),
+                                      (r"C:\runs", r'set "PYTHONPATH=C:\runs\p\1;C:\lib"', "clean"),
+                                      (r"C:\runs", r'set "PATH=C:\runs\p\10;%PATH%"', "INVALID")):
+            with self.subTest(command=command):
+                td = PureWindowsPath(root) / "p" / "1"
+                r = leak_check([call("Bash", {"command": command})], "", td, [PureWindowsPath(root)])
+                self.assertEqual(r["status"], status, r)
+
+    def test_candidates_in_one_word_scale_linearly(self):
+        """1 つの単語の中に許可したパスの候補が並んでも、入力の長さに比例する時間で終わる。"""
+        t0 = time.perf_counter()
+        self.check(call("Bash", {"command": "cat " + ",/srv/data/ref" * 8000}), allow=[Path("/srv/data/ref")])
+        self.assertLess(time.perf_counter() - t0, 2.0)
+
+    def test_nested_allowed_paths_fall_back_to_the_parent(self):
+        """長い許可パスの隣でも、短い許可パスの中なら許可する。"""
+        r = self.check(call("Read", {"file_path": "/srv/data/ref-answers/a"}), allow=[Path("/srv/data"), Path("/srv/data/ref")])
+        self.assertEqual(r["status"], "clean", r)
+        r = self.check(call("Bash", {"command": "cat /srv/data/public/ref:answers/a"}), protected=[Path("/srv/data")],
+                       allow=[Path("/srv/data/public"), Path("/srv/data/public/ref")])
+        self.assertEqual(r["status"], "clean", r)
+
+    def test_path_lists_scale_linearly(self):
+        """PATH の値の「:」の扱いは、入力の長さに比例する時間で終わる。"""
+        cmd = "PATH=/usr/bin" + " /srv/data/ref:x" * 8000
+        t0 = time.perf_counter()
+        self.check(call("Bash", {"command": cmd}), allow=[Path("/srv/data/ref")])
+        self.assertLess(time.perf_counter() - t0, 2.0)
+
     def test_real_home_invalid(self):
         r = self.check(call("Bash", {"command": "cat /home/box/.config/gh/hosts.yml"}))
         self.assertEqual(r["status"], "INVALID")
@@ -146,6 +288,12 @@ class LeakCheck(unittest.TestCase):
                 r = leak_check([call("Read", {"file_path": f"{base}/out/run/trial/home/file"}),
                                 call("Bash", {"command": f"ls '{base}/out/*/trial/workdir'"})], "", trial, [protected])
                 self.assertEqual(r["status"], "clean", r)
+
+    def test_no_private_alias_outside_macos(self):
+        """/private を省いた別名を足すのは macOS だけ（Issue #34）。"""
+        for platform, forms in (("darwin", ["/private/var/x", "/var/x"]), ("linux", ["/private/var/x"]), ("win32", ["/private/var/x"])):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                self.assertEqual(_forms("/private/var/x"), forms)
 
     def test_task_pattern(self):
         r = self.check(call("Bash", {"command": "cat answers/expected.txt"}), patterns=[r"answers/expected"])
