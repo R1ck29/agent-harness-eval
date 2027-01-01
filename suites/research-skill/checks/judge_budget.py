@@ -62,7 +62,7 @@ ASSUMED: dict[str, Any] = {
     "overhead_tokens": JUDGE_ASSUMED_OVERHEAD_TOKENS,  # CLI が足す固定の指示（12,000）
     "instruction_tokens": 1500,  # claim_judge の手順
     "answer_table_tokens": 2500,  # 正解事実表
-    "output_tokens": {"claude_code": 600, "codex": 2000},
+    "output_tokens": {"claude_code": 600, "codex": 2000, "gemini": 2000},
     "models": {"claude_code": "claude-opus-5-5", "codex": "gpt-6.2-astra"},
     "chars_per_token": 1,
 }
@@ -107,7 +107,7 @@ def blind_call_usd(family: str, report_chars_each: int, model: str | None = None
 
 
 def model_price_family(model: str) -> str | None:
-    """価格表でのモデルの系統（claude_code / codex）。価格表にない・見積もりの仮定がないモデルは None。"""
+    """価格表でのモデルの系統（claude_code / codex / gemini）。価格表にない・見積もりの仮定がないモデルは None。"""
     _, row = resolve(model)
     fam = (row or {}).get("family")
     return fam if fam in ASSUMED["output_tokens"] else None

@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -15,6 +17,88 @@ from harness_eval.judging import judge_identity
 from harness_eval.spec import ROUTE_VARS
 
 CODEX_ROUTE = "codex-cli-session"
+AGY_ROUTE = "agy-stream-json"
+AGY_MODELS = {"gemini-4-neon-high": "Gemini Neon (High)"}
+
+
+def _protobuf_bytes(data: bytes, field: int) -> bytes:
+    """protobuf の指定フィールドを一つだけ読む。ネストした一覧の中身は検索しない。"""
+    pos = 0
+
+    def varint() -> int:
+        nonlocal pos
+        value = 0
+        for shift in range(0, 70, 7):
+            if pos >= len(data):
+                break
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError("gen_metadata の整数が不正です")
+
+    found = None
+    while pos < len(data):
+        number, wire = divmod(varint(), 8)
+        if not number or wire not in (0, 1, 2, 5):
+            raise ValueError("gen_metadata の形式が不正です")
+        if wire == 0:
+            varint()
+            continue
+        size = varint() if wire == 2 else {1: 8, 5: 4}[wire]
+        if pos + size > len(data):
+            raise ValueError("gen_metadata が途切れています")
+        if number == field:
+            if wire != 2 or found is not None:
+                raise ValueError("gen_metadata のフィールドが不正または重複しています")
+            found = data[pos:pos + size]
+        pos += size
+    if not found:
+        raise ValueError("gen_metadata のフィールドがありません")
+    return found
+
+
+def _verify_agy_db(conversation: str, model: str) -> None:
+    root = Path.home() / ".gemini/antigravity-cli/conversations"
+    path = root / f"{conversation}.db"
+    if root.is_symlink() or path.is_symlink() or not path.is_file() or list(root.rglob(path.name)) != [path]:
+        raise ValueError("会話 DB が一意に見つかりません")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT data FROM gen_metadata")
+        seen = False
+        for (data,) in rows:
+            # agy 1.6.7 の選択モデルはフィールド 1 内の 21。
+            if not isinstance(data, bytes) or _protobuf_bytes(_protobuf_bytes(data, 1), 21) != AGY_MODELS[model].encode():
+                raise ValueError("会話 DB のモデルが登録と一致しません")
+            seen = True
+        if not seen:
+            raise ValueError("gen_metadata がありません")
+
+
+def _agy_response(stdout: str, model: str) -> str:
+    conversation = None
+    response = None
+    for row in _records(stdout.split("\n")):
+        if row.get("event") == "init":
+            init = row.get("init")
+            if conversation or not isinstance(init, dict) or init.get("model") != model:
+                raise ValueError("agy の init が重複またはモデルが不一致です")
+            conversation = row.get("conversation_id")
+            if not isinstance(conversation, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", conversation):
+                raise ValueError("conversation_id が不正です")
+        elif row.get("event") == "result":
+            result = row.get("result")
+            if (not conversation or response is not None or not isinstance(result, dict)
+                    or result.get("conversation_id") != conversation or result.get("status") != "SUCCESS"):
+                raise ValueError("agy の result が不正です")
+            response = result.get("response")
+            if not isinstance(response, str) or not response.strip():
+                raise ValueError("agy の応答が空です")
+    if not conversation or not response:
+        raise ValueError("agy の init または result がありません")
+    _verify_agy_db(conversation, model)
+    return response
 
 
 def _records(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
@@ -89,6 +173,7 @@ class CommandJudge:
     prompt_for_item: Callable[[dict[str, Any]], str] | None = None
     model: str | None = None
     version: str = ""
+    agy: bool = False
     fake = False
 
     def __post_init__(self) -> None:
@@ -118,25 +203,52 @@ class CommandJudge:
             raise PermissionError("Codex の ChatGPT ログインを確認できません")
         return replace(self, model=entry["model"], version=entry["model_version"])
 
+    def for_agy(self, entry: dict[str, str]) -> CommandJudge:
+        model = entry["model"]
+        if Path(self.argv[0]).name != "agy" or model not in AGY_MODELS:
+            raise PermissionError("agy の実行ファイルまたはモデルが不正です")
+        required = {"--input-format": "stream-json", "--output-format": "stream-json", "--model": model}
+        args = iter(self.argv[1:])
+        for arg in args:
+            if arg in ("--print=", "--sandbox", "--disable-slash-commands"):
+                continue
+            flag, sep, value = arg.partition("=")
+            if flag not in required or required.pop(flag) != (value if sep else next(args, None)):
+                raise PermissionError("agy の引数が不正です")
+        if required:
+            raise PermissionError("agy の必須引数がありません")
+        return replace(self, model=model, version=entry["model_version"], agy=True)
+
     def __call__(self, first: Any, *rest: Any) -> str:
         prompt = self.prompt_for_item(first) if self.prompt_for_item else first
         env = os.environ.copy()
         try:
-            if self.model:
+            if self.agy:
+                env = {k: v for k, v in env.items() if not k.upper().endswith("API_KEY")
+                       and k not in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI")}
+                prompt = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+            elif self.model:
                 for key in ROUTE_VARS["codex"]:
                     env.pop(key, None)
                 env["CODEX_HOME"] = str(Path(env.get("CODEX_HOME") or Path.home() / ".codex").absolute())
             with tempfile.TemporaryDirectory(prefix="rs-judge-") as cwd:
+                if self.agy:
+                    cli = subprocess.run((self.argv[0], "--version"), capture_output=True, text=True,
+                                         timeout=self.timeout_s, cwd=cwd, env=env)
+                    if cli.returncode or "agy " + cli.stdout.strip().removeprefix("agy ") != self.version:
+                        return "ERROR agy の版が登録と一致しません"
                 result = subprocess.run(self.argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
                                         timeout=self.timeout_s, cwd=cwd, env=env)
             if result.returncode:
                 return f"ERROR exit={result.returncode}"
             if not self.model:
                 return result.stdout
+            if self.agy:
+                return _agy_response(result.stdout, self.model)
             thread, text = _response(result.stdout)
             _verify_rollout(Path(env["CODEX_HOME"]), thread, self.model, self.version)
             return text
-        except (OSError, subprocess.TimeoutExpired, UnicodeError, RecursionError) as exc:
+        except (sqlite3.Error, OSError, subprocess.TimeoutExpired, UnicodeError, RecursionError) as exc:
             return f"ERROR {type(exc).__name__}"
         except ValueError as exc:
             return f"ERROR {exc}"
