@@ -36,7 +36,7 @@ from .judge_phase import JudgePhase
 from .judging import FAMILIES, JudgeSettings, make_settings
 from .limits import limits_note
 from .isolation import (LOG_LIMIT, fresh_dir, ancestor_instructions, build_env, bwrap_problem, copy_credentials, fill, kill_running, make_trial_paths,
-                        placeholders, release_home, remove_tree, replace_text, route_signature, route_variables, run_install,
+                        placeholders, release_home, remove_tree, remove_trial_log, replace_text, route_signature, route_variables, run_install,
                         run_process, sandbox_cmd, sandbox_mode, snapshot)
 from .metrics import summarize
 from .record import EXCLUDED_ERRORS, TrialRecord
@@ -527,7 +527,8 @@ class Runner(JudgePhase):
         費用・記録を確定してから出す。試行が例外で終わったときは、その例外を出す（後始末の失敗はログと注記に残し、置き換えない）。"""
         adapter = get_adapter(profile.agent, profile)
         tdir = self.run_dir / "trials" / task.id / profile.id / str(trial)
-        tp = make_trial_paths(tdir, adapter.config_dirname)
+        tp = make_trial_paths(tdir, adapter.config_dirname, expected=self._trial_roots.get(tdir), log=self.opt.log)
+        tdir = tp.root
         self._trial_roots[tp.root] = tp.created[tp.root]
         try:
             rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
@@ -778,7 +779,8 @@ class Runner(JudgePhase):
         if self.opt.keep == "none" or (self.opt.keep == "failed" and rec.passed is True):
             steps.append(("remove workdir", lambda: self._remove_workdir(root / "workdir")))
         if self.opt.keep == "none":  # 生ログ（トランスクリプト）も残さない
-            steps += [(f"remove {name}", lambda f=root / name: f.unlink(missing_ok=True)) for name in ("stdout.jsonl", "stderr.txt")]
+            steps += [(f"remove {name}", lambda f=root / name: remove_trial_log(f, self._trial_roots[root], self.opt.log))
+                      for name in ("stdout.jsonl", "stderr.txt")]
         return run_steps(steps)
 
     def _remove_workdir(self, path: Path) -> None:
