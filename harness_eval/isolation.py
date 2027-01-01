@@ -193,29 +193,52 @@ class TrialPaths:
     created: dict[Path, tuple[int, int]] = field(default_factory=dict)  # 試行の開始時に作ったフォルダの (st_dev, st_ino)。差し替えの検出用
 
 
+def _make_fallback_trial_root(parent: Path, reason: Failure) -> Path:
+    """_DIR_FD=False で元の場所を使えないときの代替フォルダを、_check_path を通る書き込み可能な場所に作る。"""
+    candidates: list[Path] = [parent.absolute()]
+    last_error: OSError | None = None
+    try:
+        tempdir = Path(tempfile.gettempdir()).absolute()
+    except OSError as e:
+        last_error = e
+    else:
+        if tempdir not in candidates:
+            candidates.append(tempdir)
+    for candidate in candidates:
+        try:
+            _check_path(candidate)
+            return Path(tempfile.mkdtemp(prefix="trial-", dir=candidate))
+        except OSError as e:
+            last_error = e
+    raise RuntimeError(
+        f"前の試行のフォルダを消せず、安全な代替フォルダも作れないため、試行を始められません（{reason}）"
+    ) from last_error
+
+
 def make_trial_paths(root: Path, config_dirname: str, *, expected: tuple[int, int] | None = None,
                      log: Callable[[str], object] | None = None) -> TrialPaths:
     left = remove_tree(root, expected)  # 再試行では、前の試行の残りがある
     if left and _DIR_FD:
         raise RuntimeError(f"前の試行のフォルダを消せないため、試行を始められません（{left[0]}）")
     if not _DIR_FD:
-        # 残ったフォルダやリンクの先を再利用しない。親も差し替えられていたら、その上で新しく作る。
+        # 残ったフォルダやリンクの先を再利用しない。親が安全に使えないときは確認済みの一時フォルダへ逃がす。
         if not left:
             try:
                 root.mkdir(parents=True)
             except FileExistsError as e:
                 left = [Failure(f"mkdir {root}", e)]
         if left:
-            _tell(left[:1], log or logging.getLogger(__name__).warning,
-                  "  前の試行を安全に消せないため、別のフォルダで続けます（{}）")
-            parent = root.parent
-            while parent != parent.parent:
+            alt = _make_fallback_trial_root(root.parent, left[0])
+            try:
+                _tell(left[:1], log or logging.getLogger(__name__).warning,
+                      "  前の試行を安全に消せないため、別のフォルダで続けます（{}）")
+            except BaseException:
                 try:
-                    _check_path(parent)
-                    break
+                    alt.rmdir()
                 except OSError:
-                    parent = parent.parent
-            root = Path(tempfile.mkdtemp(prefix="trial-", dir=parent))
+                    pass
+                raise
+            root = alt
     home = root / "home"
     cfg = home / config_dirname
     wd = root / "workdir"
@@ -277,8 +300,46 @@ def copy_credentials(agent: str, tp: TrialPaths) -> None:
 
 # 報告先を固定する操作に加え、削除には記述子からの一覧取得・リンク非追従の stat・相対 rmdir が必要。
 _STALE = getattr(errno, "ESTALE", errno.EINVAL)
-_DIR_FD = (_REPORT_DIR_FD and os.listdir in os.supports_fd and os.stat in os.supports_follow_symlinks
-           and os.rmdir in os.supports_dir_fd)
+_FD_OPS = (all(hasattr(os, f) for f in ("O_DIRECTORY", "O_NOFOLLOW"))
+           and os.listdir in os.supports_fd and os.stat in os.supports_follow_symlinks
+           and {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd)
+_DIR_FD = _REPORT_DIR_FD and _FD_OPS
+
+# macOS のシステム標準シンボリックリンク（ルート直下）。macOS 上で実体（/private/...）も実フォルダと確かめられた場合だけ許容する。
+_MACOS_SYSTEM_LINKS: dict[Path, Path] = {
+    Path("/var"): Path("/private/var"),
+    Path("/tmp"): Path("/private/tmp"),
+    Path("/etc"): Path("/private/etc"),
+}
+
+
+def _macos_system_link_target(part: Path) -> Path | None:
+    """part が macOS の OS 標準シンボリックリンク（/var・/tmp・/etc -> /private/...）なら実体のパスを返す。"""
+    if sys.platform != "darwin":
+        return None
+    expected = _MACOS_SYSTEM_LINKS.get(part)
+    if expected is None:
+        return None
+    try:
+        st = os.lstat(part)
+        if not stat.S_ISLNK(st.st_mode):
+            return None
+        raw = Path(os.readlink(part))
+    except OSError:
+        return None
+    if ".." in raw.parts:
+        return None
+    resolved = raw if raw.is_absolute() else part.parent / raw
+    if resolved != expected:
+        return None
+    for ancestor in (*reversed(expected.parents), expected):
+        try:
+            ast = os.lstat(ancestor)
+        except OSError:
+            return None
+        if _is_link(ast) or not stat.S_ISDIR(ast.st_mode):
+            return None
+    return expected
 
 
 def _identity(st: os.stat_result) -> tuple[int, int]:
@@ -300,7 +361,8 @@ class _PinnedTree:
     開くのは base と今のフォルダだけ（戻るときは .. を開き、来たフォルダだと確かめる）なので、深さに限りがない。"""
 
     def __init__(self, base: Path, expected: tuple[int, int] | None) -> None:
-        self.base = self.fd = os.open(base, _DIR_FLAGS)
+        open_base = _macos_system_link_target(base.absolute()) or base
+        self.base = self.fd = os.open(open_base, _DIR_FLAGS)
         self.above = [os.fstat(self.base)]  # base から今のフォルダまで
         if expected not in (None, _identity(self.above[0])):
             self.close()
@@ -393,9 +455,15 @@ class _PinnedTree:
 
 def _check_path(path: Path) -> os.stat_result:
     """上から順に調べる。途中のリンク（junction を含む）の先で stat しない。"""
-    for part in (*reversed(path.absolute().parents), path):
+    target = path.absolute()
+    for part in (*reversed(target.parents), target):
         st = os.lstat(part)
-        if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+        if _is_link(st):
+            real = _macos_system_link_target(part)
+            if real is None:
+                raise _replaced(part)
+            st = os.lstat(real)
+        if not stat.S_ISDIR(st.st_mode):
             raise _replaced(part)
     return st
 
@@ -408,7 +476,7 @@ _WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 
 
 @contextmanager
-def _guard_dir(path: Path, expected: tuple[int, int]) -> Iterator[Path]:
+def _guard_dir(path: Path | str, expected: tuple[int, int], *, dir_fd: int | None = None) -> Iterator[Path | int]:
     """dir_fd がなくても、削除中に親を差し替えられない経路だけを使う。"""
     if not expected[1]:
         raise _replaced(path)
@@ -430,15 +498,27 @@ def _guard_dir(path: Path, expected: tuple[int, int]) -> Iterator[Path]:
             st = os.lstat(path)
             if _is_link(st) or not stat.S_ISDIR(st.st_mode) or _identity(st) != expected:
                 raise _replaced(path)
-            yield path
+            yield Path(path)
         finally:
             _winapi.CloseHandle(handle)
     else:
-        # dir_fd の操作が一部欠ける POSIX では、開いたフォルダを指すパスが使える場合だけ消す。
-        fd = os.open(path, _DIR_FLAGS)
+        # dir_fd の操作が一部欠ける POSIX では、開いたフォルダを指す /proc/self/fd か fd 相対操作が使える場合だけ消す。
+        fd = os.open(path, _DIR_FLAGS) if dir_fd is None else os.open(path, _DIR_FLAGS, dir_fd=dir_fd)
         try:
+            if _identity(os.fstat(fd)) != expected:
+                raise _replaced(path)
+            if dir_fd is not None:
+                yield fd
+                return
             alias = Path(f"/proc/self/fd/{fd}")
-            if _identity(os.fstat(fd)) != expected or _identity(os.stat(alias)) != expected:
+            try:
+                alias_st = os.stat(alias)
+            except OSError as e:
+                if isinstance(e, FileNotFoundError) and _FD_OPS:
+                    yield fd
+                    return
+                raise OSError(errno.ENOSYS, "dir_fd も /proc/self/fd も使えないため、安全に削除できません", str(path)) from e
+            if _identity(alias_st) != expected:
                 raise _replaced(path)
             yield alias
         finally:
@@ -448,16 +528,25 @@ def _guard_dir(path: Path, expected: tuple[int, int]) -> Iterator[Path]:
 class _PathTree:
     """dir_fd のない環境の削除。親を開いたまま子に入り、権限は変更しない。"""
     def __init__(self, base: Path, expected: tuple[int, int]) -> None:
-        self.stack: list[tuple[Path, ExitStack]] = []
+        self.stack: list[tuple[Path | int, ExitStack]] = []
         base = base.absolute()
         if _identity(_check_path(base)) != expected:
             raise _replaced(base)
         with ExitStack() as guards:
             if os.name == "nt":
+                seen = set(base.parents)
                 for parent in reversed(base.parents):
-                    if parent != parent.parent:
+                    if parent == parent.parent:
+                        continue
+                    real = _macos_system_link_target(parent)
+                    if real is not None:
+                        for p in (*reversed(real.parents), real):
+                            if p != p.parent and p not in seen:
+                                guards.enter_context(_guard_dir(p, _identity(os.lstat(p))))
+                    else:
                         guards.enter_context(_guard_dir(parent, _identity(os.lstat(parent))))
-            path = guards.enter_context(_guard_dir(base, expected))
+            open_base = _macos_system_link_target(base) or base
+            path = guards.enter_context(_guard_dir(open_base, expected))
             self.stack.append((path, guards.pop_all()))
 
     def close(self) -> None:
@@ -469,18 +558,23 @@ class _PathTree:
             self.leave()
 
     @property
-    def path(self) -> Path:
+    def path(self) -> Path | int:
         return self.stack[-1][0]
 
     def names(self) -> list[str]:
         return os.listdir(self.path)
 
     def lstat(self, name: str) -> os.stat_result:
+        if isinstance(self.path, int):
+            return os.stat(name, dir_fd=self.path, follow_symlinks=False)
         return os.lstat(self.path / name)
 
     def enter(self, name: str, st: os.stat_result) -> None:
         with ExitStack() as guards:
-            child = guards.enter_context(_guard_dir(self.path / name, _identity(st)))
+            if isinstance(self.path, int):
+                child = guards.enter_context(_guard_dir(name, _identity(st), dir_fd=self.path))
+            else:
+                child = guards.enter_context(_guard_dir(self.path / name, _identity(st)))
             self.stack.append((child, guards.pop_all()))
 
     def leave(self) -> None:
@@ -489,12 +583,18 @@ class _PathTree:
     def unlink(self, name: str) -> None:
         if _is_link(self.lstat(name)):
             raise _replaced(name)
-        os.unlink(self.path / name)
+        if isinstance(self.path, int):
+            os.unlink(name, dir_fd=self.path)
+        else:
+            os.unlink(self.path / name)
 
     def rmdir(self, name: str, st: os.stat_result) -> None:
         if _identity(self.lstat(name)) != _identity(st):
             raise _replaced(name)
-        os.rmdir(self.path / name)
+        if isinstance(self.path, int):
+            os.rmdir(name, dir_fd=self.path)
+        else:
+            os.rmdir(self.path / name)
 
 
 @contextmanager
