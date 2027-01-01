@@ -36,7 +36,7 @@ from .judge_phase import JudgePhase
 from .judging import FAMILIES, JudgeSettings, make_settings
 from .limits import limits_note
 from .isolation import (LOG_LIMIT, fresh_dir, ancestor_instructions, build_env, bwrap_problem, copy_credentials, fill, kill_running, make_trial_paths,
-                        placeholders, release_home, replace_text, route_signature, route_variables, run_install,
+                        placeholders, release_home, remove_tree, remove_trial_log, replace_text, route_signature, route_variables, run_install,
                         run_process, sandbox_cmd, sandbox_mode, snapshot)
 from .metrics import summarize
 from .record import EXCLUDED_ERRORS, TrialRecord
@@ -285,6 +285,7 @@ class Runner(JudgePhase):
         self.run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3] + f"-{random.randint(0, 0xff):02x}"
         # 絶対パスにする（エージェントは作業ディレクトリを cwd に起動するため、相対パスだと HOME などがずれる）
         self.run_dir = (Path(out_dir) / self.run_id).resolve()
+        self._trial_roots: dict[Path, tuple[int, int]] = {}  # 判定後の作業フォルダ削除でも、試行開始時のルートと照合する
         opt.cache_dir = Path(opt.cache_dir).resolve()
         self.lock = threading.Lock()
         self.spent = 0.0
@@ -526,7 +527,9 @@ class Runner(JudgePhase):
         費用・記録を確定してから出す。試行が例外で終わったときは、その例外を出す（後始末の失敗はログと注記に残し、置き換えない）。"""
         adapter = get_adapter(profile.agent, profile)
         tdir = self.run_dir / "trials" / task.id / profile.id / str(trial)
-        tp = make_trial_paths(tdir, adapter.config_dirname)
+        tp = make_trial_paths(tdir, adapter.config_dirname, expected=self._trial_roots.get(tdir), log=self.opt.log)
+        tdir = tp.root
+        self._trial_roots[tp.root] = tp.created[tp.root]
         try:
             rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
         except BaseException as e:
@@ -548,7 +551,8 @@ class Runner(JudgePhase):
         戻り値は (報告のハンドルを閉じる失敗, 一時ホームを消す失敗)。出さない。"""
         report, tp.report = tp.report, None
         closing = report.close() if report is not None else []
-        return closing, run_steps([("release_home", lambda: release_home(tp, self.opt.log))])
+        left: list[Failure] = []
+        return closing, run_steps([("release_home", lambda: left.extend(release_home(tp, self.opt.log)))]) + left
 
     @staticmethod
     def _collect_problems(rec: TrialRecord, tp) -> None:
@@ -773,10 +777,15 @@ class Runner(JudgePhase):
         root = Path(rec.trial_dir)
         steps = []
         if self.opt.keep == "none" or (self.opt.keep == "failed" and rec.passed is True):
-            steps.append(("remove workdir", lambda: shutil.rmtree(root / "workdir", ignore_errors=True)))
+            steps.append(("remove workdir", lambda: self._remove_workdir(root / "workdir")))
         if self.opt.keep == "none":  # 生ログ（トランスクリプト）も残さない
-            steps += [(f"remove {name}", lambda f=root / name: f.unlink(missing_ok=True)) for name in ("stdout.jsonl", "stderr.txt")]
+            steps += [(f"remove {name}", lambda f=root / name: remove_trial_log(f, self._trial_roots[root], self.opt.log))
+                      for name in ("stdout.jsonl", "stderr.txt")]
         return run_steps(steps)
+
+    def _remove_workdir(self, path: Path) -> None:
+        for f in remove_tree(path, expected_parent=self._trial_roots[path.parent])[:1]:  # 残っても結果には影響しないので、実行は止めずに知らせる
+            self.opt.log(f"  作業フォルダを消しきれません（{f}）")
 
     def _log_progress(self, prefix: str, rec: TrialRecord, *, show_cache: bool = True, cost_label: str | None = None) -> None:
         mark = _progress_mark(rec, show_cache=show_cache)

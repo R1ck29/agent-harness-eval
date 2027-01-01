@@ -568,6 +568,7 @@ class RunE2E(unittest.TestCase):
         args += ["--judge-agent", "claude_code", "--judge-executable", PY, str(FAKE / "fake_claude.py")] if llm else ["--no-llm"]
         with mock.patch.dict(os.environ, env):
             code, log = run_cli(*args)
+        self.last_log = log
         self.assertEqual(code, 0, log)
         run = sorted(d for d in out.iterdir() if d.is_dir())[-1]
         recs = [json.loads(x) for x in (run / "trials.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -768,6 +769,8 @@ class RunE2E(unittest.TestCase):
         with mock.patch.object(runner, "copy_credentials", fake_copy), mock.patch.object(credentials, "preflight", lambda *a, **k: None), \
                 mock.patch.dict(os.environ, {"FAKE_ARGV_LOG": str(argv_log)}):
             _, recs, _ = self.run_eval("ok", extra=install)
+        self.assertEqual(self.last_log.count("複製した認証ファイルがありません"), len(recs))
+        self.assertNotIn("lent-token-0123456789", self.last_log)
         self.assertEqual({r["agent"] for r in recs}, {"claude_code", "codex"})
         for r in recs:
             self.assertIn("CredentialUnreadable", r["meta"]["problems"]["disabled"], r["meta"])
