@@ -193,29 +193,52 @@ class TrialPaths:
     created: dict[Path, tuple[int, int]] = field(default_factory=dict)  # 試行の開始時に作ったフォルダの (st_dev, st_ino)。差し替えの検出用
 
 
+def _make_fallback_trial_root(parent: Path, reason: Failure) -> Path:
+    """_DIR_FD=False で元の場所を使えないときの代替フォルダを、_check_path を通る書き込み可能な場所に作る。"""
+    candidates: list[Path] = [parent.absolute()]
+    last_error: OSError | None = None
+    try:
+        tempdir = Path(tempfile.gettempdir()).absolute()
+    except OSError as e:
+        last_error = e
+    else:
+        if tempdir not in candidates:
+            candidates.append(tempdir)
+    for candidate in candidates:
+        try:
+            _check_path(candidate)
+            return Path(tempfile.mkdtemp(prefix="trial-", dir=candidate))
+        except OSError as e:
+            last_error = e
+    raise RuntimeError(
+        f"前の試行のフォルダを消せず、安全な代替フォルダも作れないため、試行を始められません（{reason}）"
+    ) from last_error
+
+
 def make_trial_paths(root: Path, config_dirname: str, *, expected: tuple[int, int] | None = None,
                      log: Callable[[str], object] | None = None) -> TrialPaths:
     left = remove_tree(root, expected)  # 再試行では、前の試行の残りがある
     if left and _DIR_FD:
         raise RuntimeError(f"前の試行のフォルダを消せないため、試行を始められません（{left[0]}）")
     if not _DIR_FD:
-        # 残ったフォルダやリンクの先を再利用しない。親自体が安全でないときは、ルートなど親の外へ逃げず止める。
+        # 残ったフォルダやリンクの先を再利用しない。親が安全に使えないときは確認済みの一時フォルダへ逃がす。
         if not left:
             try:
                 root.mkdir(parents=True)
             except FileExistsError as e:
                 left = [Failure(f"mkdir {root}", e)]
         if left:
-            parent = root.parent.absolute()
-            if parent == parent.parent:
-                raise RuntimeError(f"前の試行のフォルダを消せないため、試行を始められません（{left[0]}）")
+            alt = _make_fallback_trial_root(root.parent, left[0])
             try:
-                _check_path(parent)
-            except OSError as e:
-                raise RuntimeError(f"前の試行のフォルダを消せず、親フォルダも安全に使えないため、試行を始められません（{left[0]}）") from e
-            _tell(left[:1], log or logging.getLogger(__name__).warning,
-                  "  前の試行を安全に消せないため、別のフォルダで続けます（{}）")
-            root = Path(tempfile.mkdtemp(prefix="trial-", dir=parent))
+                _tell(left[:1], log or logging.getLogger(__name__).warning,
+                      "  前の試行を安全に消せないため、別のフォルダで続けます（{}）")
+            except BaseException:
+                try:
+                    alt.rmdir()
+                except OSError:
+                    pass
+                raise
+            root = alt
     home = root / "home"
     cfg = home / config_dirname
     wd = root / "workdir"
