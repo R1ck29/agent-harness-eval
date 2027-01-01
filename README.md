@@ -26,7 +26,7 @@ Claude Code と Codex の「ハーネス」（CLAUDE.md / AGENTS.md・Skills・S
 | 仕組み（図解）: 使う順番・実行の流れ・隔離・採点・指標・費用・harvest・出力・自己改善ループ（`improve`・`promote`） | 図解ガイド — [Web](https://r1ck29.github.io/agent-harness-eval/guide.html) / [`docs/guide.html`](docs/guide.html) |
 | タスク・プロファイルの書き方、グレーダー、認証、コマンドのオプション | リファレンス — [Web](https://r1ck29.github.io/agent-harness-eval/reference.html) / [`docs/reference.html`](docs/reference.html) |
 | なぜこの作りか、既存ツールとの比較、確かめた CLI の挙動、残るリスク、版の経緯 | 設計記録 — [Web](https://r1ck29.github.io/agent-harness-eval/design.html) / [`docs/design.html`](docs/design.html) |
-| 同梱の評価スイート | [`suites/gate-v1/`](suites/gate-v1/README.md)（関門の代表課題）、[`suites/code-review-graph/`](suites/code-review-graph/README.md)（仕込み欠陥のレビュー） |
+| 同梱の評価スイート | [`suites/gate-v1/`](suites/gate-v1/README.md)（関門の代表課題）、[`suites/code-review-graph/`](suites/code-review-graph/README.md)（仕込み欠陥のレビュー）、[`suites/plugin-measure/`](suites/plugin-measure/README.md)（プラグインごとの発火と消費）、[`suites/research-skill/`](suites/research-skill/README.md)（`deep-research` スキルの導入前評価） |
 | 日付付きの測定記録（当時のスナップショット） | [`docs/results/`](docs/results/) |
 
 どれも 1 ファイルの HTML で、外部と通信しません。clone や zip で手元にあるファイルをブラウザで開いても読めます。

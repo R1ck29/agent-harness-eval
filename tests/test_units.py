@@ -789,6 +789,28 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(missing_gateway_models(unset, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
         codex = load_profile(write(tmp / "e.yaml", "id: e\nagent: codex\n"))
         self.assertEqual(missing_gateway_models(codex, {"ANTHROPIC_BASE_URL": "https://gw.example"}), [])
+        # ANTHROPIC_SMALL_FAST_MODEL を env / inherit_env で宣言すれば HAIKU の指定は満たされる
+        gw = "id: {}\nagent: claude_code\nenv: {{ANTHROPIC_BASE_URL: 'https://gw.example'{}}}\ninherit_env: [{}]\n{}"
+        two = "ANTHROPIC_DEFAULT_OPUS_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL"
+        small = {"ANTHROPIC_SMALL_FAST_MODEL": "small-id"}
+        small_env = load_profile(write(tmp / "k.yaml", gw.format("k", ", ANTHROPIC_SMALL_FAST_MODEL: small-id", two, "")))
+        self.assertEqual(missing_gateway_models(small_env, {}), [])
+        self.assertEqual(missing_gateway_models(small_env, small), [])
+        small_inherit = load_profile(write(tmp / "l.yaml", gw.format("l", "", two + ", ANTHROPIC_SMALL_FAST_MODEL", "")))
+        self.assertEqual(missing_gateway_models(small_inherit, small), [])
+        # env_unset で消した宣言は数えない。親の環境にあれば、不足の末尾に ANTHROPIC_SMALL_FAST_MODEL も出す
+        small_unset = load_profile(write(tmp / "m.yaml", gw.format("m", "", two + ", ANTHROPIC_SMALL_FAST_MODEL",
+                                                                   "env_unset: [ANTHROPIC_SMALL_FAST_MODEL]\n")))
+        self.assertEqual(missing_gateway_models(small_unset, {}), ["ANTHROPIC_DEFAULT_HAIKU_MODEL"])
+        self.assertEqual(missing_gateway_models(small_unset, small),
+                         ["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
+        # 親の環境に非空であるのに未宣言: 3 つが宣言済みでも出す。空文字・未設定なら出さない
+        self.assertEqual(missing_gateway_models(full, small), ["ANTHROPIC_SMALL_FAST_MODEL"])
+        self.assertEqual(missing_gateway_models(full, {"ANTHROPIC_SMALL_FAST_MODEL": ""}), [])
+        self.assertEqual(missing_gateway_models(via_env, small), want_all + ["ANTHROPIC_SMALL_FAST_MODEL"])
+        self.assertEqual(missing_gateway_models(via_env, {"ANTHROPIC_SMALL_FAST_MODEL": ""}), want_all)
+        # ANTHROPIC_BASE_URL を試行に渡さないなら注意しない
+        self.assertEqual(missing_gateway_models(plain, small), [])
 
 
 class NoCacheEstimateTests(unittest.TestCase):

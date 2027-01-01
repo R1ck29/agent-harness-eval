@@ -11,7 +11,7 @@
 | 役割 | ファイル | 約束 |
 |---|---|---|
 | 入力 | `spec.py` | YAML の未知のキーはエラーにする（書き間違いを「設定したつもり」にしない） |
-| 実行 | `runner.py`・`isolation.py`・`credentials.py`・`cleanup.py` | 試行の順序・予算・記録は `runner.py`、プロセスと隔離は `isolation.py` に置く |
+| 実行 | `runner.py`・`isolation.py`・`credentials.py`・`cleanup.py`・`limits.py`・`problems.py`・`effective.py` | 試行の順序・予算・記録は `runner.py`、プロセスと隔離は `isolation.py`、制限表示・問題報告・有効設定の読み取りは専用モジュールに分ける |
 | CLI の差 | `adapters.py` | Claude Code と Codex の出力を、`record.py` の同じ形に変換する。取れない値は `None` のままにする。例外: Codex の `turn.completed` に `usage` がないと、トークン数は 0 になる |
 | 採点 | `graders.py`・`cheatproof.py`・`judge_phase.py`・`judging.py` | モデルを呼ばない検査を先に、LLM 判定は最後に行う |
 | 集計・結論 | `metrics.py`・`soundness.py`・`costs.py`・`report.py` | 記録だけから計算し、モデルを呼ばない |
