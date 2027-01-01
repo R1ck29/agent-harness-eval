@@ -13,13 +13,11 @@
 ブラインド比較（summarize_research_run.blind_view）と意味判定（claim_judge.aggregate・decide_v2.claims_problems）の両方が
 verify() を使う。登録簿が空・未承認のあいだは、正式な判定役は 1 つもない（安全側に倒す）。
 
-実効モデルの確認: 平文で答える CLI の出力からは、実際に応答したモデル・版・経路を機械的に確かめられない。登録の model・
-model_version・route は承認者の申告にすぎず、同じ実行ファイルを別の提供元として 2 回登録することもできてしまう。確かめる手段を
-実装した経路は今は 1 つもない（VERIFIABLE_ROUTES は空）ので、実判定役は承認・登録があっても拒む（安全側に倒す）。経路を足す
-には、呼び出しごとに実効モデル・版を応答から読み、登録と照合する実装が要る（実機の呼び出しが必要で、陸さんの承認が前提）。
+実効モデルの確認: codex-cli-session は、判定のたびに thread.started に対応する CLI のセッションから
+response_id のある token_usage_record と turn_context のモデルを登録と照合する。検証できなければ票を無効にする。
 
-判定の前（COD-6 r3）: pricing() が、実判定役を呼ぶ前に同じ登録との一致を求め、価格を登録のモデルから決める（系統名・--model の
-自己申告では決めない）。確かめられない判定役・価格表にないモデルは、1 回も呼ばずに拒む。
+判定の前（COD-6 r3）: resolve_judges() が、登録と照合し、予算換算の単価を登録モデルから決める（系統名・--model の
+自己申告では決めない）。確かめられない判定役・予算に換算できないモデルは、1 回も呼ばずに拒む。
 
   python judge_registry.py identity --judge codex="codex exec ..."   登録に書く identity を表示する（モデル呼び出し 0）
 """
@@ -35,11 +33,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import judge_budget  # noqa: E402  価格表の系統・偽判定役の型
+from judge_command import CODEX_ROUTE, CommandJudge  # noqa: E402
 
 REGISTRY = HERE.parent / "judge_registry.json"
 REQUIRED = ("family", "vendor", "model", "model_version", "route", "identity")
 MIN_VENDORS = 2
-VERIFIABLE_ROUTES: frozenset[str] = frozenset()  # 応答から実効モデル・版を確かめる実装のある実行経路（今はない）
+VERIFIABLE_ROUTES: frozenset[str] = frozenset({CODEX_ROUTE})
 
 
 def load(path: Path = REGISTRY) -> dict[str, Any]:
@@ -58,12 +57,22 @@ def _match(family: str, identity: Any, reg: dict[str, Any]) -> tuple[dict[str, A
         return None, f"{family}: 事前登録にない判定役です（identity {identity}）"
     if hit["route"] not in VERIFIABLE_ROUTES:
         return None, f"{family}: 実行経路 {hit['route']} では実効モデル・版を応答から確かめられません（登録の自己申告は信じない）"
+    if hit["route"] == CODEX_ROUTE and (hit["family"], hit["vendor"]) != ("codex", "openai"):
+        return None, f"{family}: Codex の経路は codex / openai 専用です"
     return hit, None
 
 
 def pricing(judges: dict[str, Any], registry: dict[str, Any] | None = None) -> dict[str, tuple[str, str | None]]:
     """系統 → (価格の系統, モデル)。実判定役は承認済みの登録（系統・identity・確かめられる経路）のモデルで決め、確かめられなければ
     PermissionError（1 回も呼ばない）。偽判定役は費用がかからないので、名前で見積もる。"""
+    return resolve_judges(judges, registry)[1]
+
+
+def resolve_judges(
+    judges: dict[str, Any], registry: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, tuple[str, str | None]]]:
+    """同じ登録から応答を検証する判定役と、見積もりに使う系統・登録モデルを決める。"""
+    bound = judges.copy()
     out: dict[str, tuple[str, str | None]] = {}
     real = {f: j for f, j in judges.items() if not judge_budget.is_verified_fake(j)}
     reg = (load() if registry is None else registry) if real else {}
@@ -76,11 +85,23 @@ def pricing(judges: dict[str, Any], registry: dict[str, Any] | None = None) -> d
         entry, why = _match(f, getattr(real[f], "identity", None), reg)
         if entry is None:
             raise PermissionError(f"実判定役の身元と価格を確かめられません: {why}")
-        kind = judge_budget.model_price_family(entry["model"])
+        model = entry["model"]
+        if entry["route"] == CODEX_ROUTE:
+            if type(real[f]) is not CommandJudge:
+                raise PermissionError(f"{f}: Codex CLI のコマンドを確認できません")
+            bound[f] = real[f].for_codex(entry)
+        kind = judge_budget.model_price_family(budget_model(bound[f], model))
         if kind is None:
             raise PermissionError(f"{f}: 登録のモデル {entry['model']} が価格表にないので、費用を見積もれません")
         out[f] = (kind, entry["model"])
-    return out
+    return bound, out
+
+
+def budget_model(judge: Any, model: str | None) -> str | None:
+    """購読枠の Astra 6.3 の予算換算だけ、事前登録した計画の Codex 単価を使う。"""
+    if type(judge) is CommandJudge and judge.model == model == "gpt-6.3-astra":
+        return judge_budget.ASSUMED["models"]["codex"]
+    return model
 
 
 def verify(judges: dict[str, Any] | None, registry: dict[str, Any] | None = None, families: list[str] | None = None) -> list[str]:

@@ -508,7 +508,7 @@ def registry_entry(family: str, vendor: str, identity: str) -> dict:
 
 
 def trusted_routes():
-    """試験用の経路 test-cli を、実効モデルを確かめられる経路として扱う（本番の VERIFIABLE_ROUTES は空で、実判定役は全部拒む。
+    """試験用の経路 test-cli を、実効モデルを確かめられる経路として扱う（本番では test-cli を拒む。
     COD-6 r3 P1-5。拒むこと自体は専用の試験で見る）。"""
     return mock.patch.object(judge_registry, "VERIFIABLE_ROUTES", frozenset({"test-cli"}))
 

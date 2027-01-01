@@ -210,12 +210,13 @@ class TestBudget(unittest.TestCase):
         b = {**self.budget, "approved_by": "riku" if approved else None, "ledger": str(path)}  # 登録した台帳（COD-6 r3）
         return BUDGET.Ledger(path, b, stage, calls, Decimal(usd), test_mode=test_mode)
 
-    def test_registered_budget_matches_the_plan_and_is_unapproved(self):
+    def test_registered_pilot_budget_matches_the_plan(self):
         plan = BUDGET.plan()
         self.assertEqual(self.budget["stages"], plan["stages"])
         self.assertEqual(self.budget["total_cap_usd"], plan["total_cap_usd"])
         self.assertEqual(Decimal(self.budget["total_cap_usd"]), sum(Decimal(s["cap_usd"]) for s in self.budget["stages"].values()))
-        self.assertIsNone(self.budget["approved_by"])  # 金額は陸さんが決める
+        self.assertEqual(self.budget["approved_by"], "Riku (2027-01-01, option A pilot, cap $18.34, subscription)")
+        self.assertEqual(self.budget["stages"]["pilot"]["cap_usd"], "18.34")
         self.assertEqual(set(self.budget["stages"]), set(BUDGET.STAGES))
 
     def test_unapproved_or_unknown_stage_refuses(self):
@@ -380,7 +381,9 @@ class TestClaimJudgeRun(unittest.TestCase):
         cmd = f"{sys.executable} -c \"open(r'{marker}', 'w')\""
         args = ["judge", "--claims-dir", str(self.claims), "--judge", f"codex={cmd}", "--judge", f"claude={cmd}",
                 "--stage", "stage1", "--ledger", str(self.tmp / "l.jsonl"), "--max-calls", "100", "--max-cost-usd", "50"]
-        self.assertEqual(CJ.main(args), 2)
+        unapproved = {**BUDGET.load_budget(), "approved_by": None, "ledger": str(self.tmp / "l.jsonl")}
+        with mock.patch.object(BUDGET, "load_budget", return_value=unapproved):
+            self.assertEqual(CJ.main(args), 2)
         self.assertFalse(marker.exists())  # 判定役を 1 回も呼ばない
         with self.assertRaises(SystemExit):
             CJ.main(["judge", "--claims-dir", str(self.claims), "--fake-judge", "all-pass", "--stage", "stage1",
