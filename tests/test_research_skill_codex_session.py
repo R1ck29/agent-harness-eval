@@ -35,19 +35,26 @@ def rollout(home: Path, *rows: dict, thread: str = THREAD) -> Path:
     return path
 
 
+def codex_entry(reg: dict) -> dict:
+    entry, = (judge for judge in reg["judges"] if judge["family"] == "codex")
+    return entry
+
+
 def registry(cmd: str = CMD) -> dict:
     # CLI のパスと内容が異なる CI でも、試験環境のコマンドを登録する。
     reg = REG.load()
-    reg["judges"][0]["identity"] = CJ.command_judge(cmd).identity
+    codex_entry(reg)["identity"] = CJ.command_judge(cmd).identity
     return reg
 
 
 def test_registration() -> None:
     reg = REG.load()
-    entry, = reg["judges"]
+    entry = codex_entry(reg)
     assert entry == {"family": "codex", "vendor": "openai", "model": MODEL, "model_version": "codex-cli 0.180.0",
                      "route": "codex-cli-session", "identity": "2c1696220fdf113b"}
-    reasons = REG.verify({"codex": entry["identity"]}, families=["codex"])
+    ids = {judge["family"]: judge["identity"] for judge in reg["judges"]}
+    assert {judge["vendor"] for judge in reg["judges"] if judge["family"] != "gemini"} == {"openai"}
+    reasons = REG.verify(ids, families=list(ids))
     assert len(reasons) == 1 and "提供元" in reasons[0]
 
 
@@ -63,7 +70,7 @@ def test_unregistered_command_and_spoofed_callable() -> None:
     with pytest.raises(PermissionError, match="identity"):
         REG.pricing({"codex": BLIND.command_judge(CMD + " --extra")}, reg)
     with pytest.raises(PermissionError):
-        REG.pricing({"codex": checks.key_judge(reg["judges"][0]["identity"], {})}, reg)
+        REG.pricing({"codex": checks.key_judge(codex_entry(reg)["identity"], {})}, reg)
 
 
 @pytest.mark.parametrize(("rows", "reason"), [

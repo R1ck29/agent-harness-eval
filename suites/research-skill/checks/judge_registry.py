@@ -33,12 +33,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import judge_budget  # noqa: E402  価格表の系統・偽判定役の型
-from judge_command import CODEX_ROUTE, CommandJudge  # noqa: E402
+from judge_command import AGY_ROUTE, CODEX_ROUTE, CommandJudge  # noqa: E402
 
 REGISTRY = HERE.parent / "judge_registry.json"
 REQUIRED = ("family", "vendor", "model", "model_version", "route", "identity")
 MIN_VENDORS = 2
-VERIFIABLE_ROUTES: frozenset[str] = frozenset({CODEX_ROUTE})
+VERIFIABLE_ROUTES: frozenset[str] = frozenset({CODEX_ROUTE, AGY_ROUTE})
 
 
 def load(path: Path = REGISTRY) -> dict[str, Any]:
@@ -49,9 +49,13 @@ def _gemini(family: str) -> bool:
     return "gemini" in str(family).lower()
 
 
+def _entries(reg: dict[str, Any]) -> list[dict[str, Any]]:
+    return [e for e in reg.get("judges") or [] if isinstance(e, dict)]
+
+
 def _match(family: str, identity: Any, reg: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     """系統・identity の両方が一致する登録と、使えない理由（使えるなら None）。"""
-    hit = next((e for e in reg.get("judges") or [] if isinstance(e, dict) and all(e.get(k) for k in REQUIRED)
+    hit = next((e for e in _entries(reg) if all(e.get(k) for k in REQUIRED)
                 and e["family"] == str(family).lower() and e["identity"] == identity), None)
     if hit is None:
         return None, f"{family}: 事前登録にない判定役です（identity {identity}）"
@@ -59,6 +63,8 @@ def _match(family: str, identity: Any, reg: dict[str, Any]) -> tuple[dict[str, A
         return None, f"{family}: 実行経路 {hit['route']} では実効モデル・版を応答から確かめられません（登録の自己申告は信じない）"
     if hit["route"] == CODEX_ROUTE and (hit["family"], hit["vendor"]) != ("codex", "openai"):
         return None, f"{family}: Codex の経路は codex / openai 専用です"
+    if hit["route"] == AGY_ROUTE and (hit["family"], hit["vendor"]) != ("gemini", "google"):
+        return None, f"{family}: agy の経路は gemini / google 専用です"
     return hit, None
 
 
@@ -90,6 +96,10 @@ def resolve_judges(
             if type(real[f]) is not CommandJudge:
                 raise PermissionError(f"{f}: Codex CLI のコマンドを確認できません")
             bound[f] = real[f].for_codex(entry)
+        elif entry["route"] == AGY_ROUTE:
+            if type(real[f]) is not CommandJudge:
+                raise PermissionError(f"{f}: agy のコマンドを確認できません")
+            bound[f] = real[f].for_agy(entry)
         kind = judge_budget.model_price_family(budget_model(bound[f], model))
         if kind is None:
             raise PermissionError(f"{f}: 登録のモデル {entry['model']} が価格表にないので、費用を見積もれません")
@@ -111,7 +121,7 @@ def verify(judges: dict[str, Any] | None, registry: dict[str, Any] | None = None
     out = []
     if not reg.get("approved_by"):
         out.append("判定役の事前登録（judge_registry.json）が承認されていません（approved_by が空）")
-    entries = [e for e in reg.get("judges") or [] if isinstance(e, dict)]
+    entries = _entries(reg)
     incomplete = [str(e.get("family")) for e in entries if any(not e.get(k) for k in REQUIRED)]
     if incomplete:
         out.append(f"判定役の登録に欠けた項目があります（{', '.join(REQUIRED)} が必要）: {incomplete}")

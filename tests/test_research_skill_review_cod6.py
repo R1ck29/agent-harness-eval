@@ -338,11 +338,17 @@ class TestP5JudgeIndependenceIsPreregistered(Tmp):
             res = SUMMARY.summarize(recs, "base", "cand", None, False, both, d)
         self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
 
-    def test_committed_registry_only_approves_codex(self) -> None:
+    def test_committed_registry_only_approves_codex_and_gemini(self) -> None:
         reg = REG.load()
-        self.assertEqual(reg["approved_by"], "Riku (2027-01-01, option A pilot, subscription)")
-        self.assertEqual([j["family"] for j in reg["judges"]], ["codex"])
+        self.assertEqual(
+            reg["approved_by"],
+            "Riku (2027-01-01, option A pilot, subscription); "
+            "Riku (2027-01-02 03:52 UTC+7, follow-up pilot, Gemini judge, subscription)",
+        )
+        self.assertEqual([j["family"] for j in reg["judges"]], ["codex", "gemini"])
         self.assertTrue(REG.verify({"codex": "id-codex", "claude": "id-claude"}))
+        reasons = REG.verify({"claude": "id-claude"}, reg, ["claude"])
+        self.assertTrue(any(reason.startswith("claude: 事前登録にない判定役") for reason in reasons))
 
     def test_claim_judges_must_be_registered(self) -> None:
         recs, run = self.run_dir(n=1)
