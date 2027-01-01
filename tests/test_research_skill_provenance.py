@@ -189,7 +189,7 @@ class TestProvenanceRejections(unittest.TestCase):
         with base.trusted_routes(), mock.patch.object(BLIND.judge_budget, "registered_ledger", lambda: path.resolve()):
             BLIND.judge(d, judges, led, reg)
             agg = BLIND.aggregate(d)
-        with self.assertRaisesRegex(ValueError, "登録した台帳"):  # 本番の登録は空なので、実判定の結果は集計しない（COD-6 r4 P1-4）
+        with self.assertRaisesRegex(ValueError, "登録した台帳"):  # 本番と異なる台帳の結果は集計しない（COD-6 r4 P1-4）
             BLIND.aggregate(d)
         self.assertFalse(agg["test_mode"])
         self.assertEqual(set(agg["judges"]), {"alpha", "beta"})

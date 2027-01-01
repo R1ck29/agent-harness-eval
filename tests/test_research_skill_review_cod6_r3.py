@@ -109,7 +109,10 @@ class TestP12OnlyDataFakesAreExempt(Tmp):
         marker, judges = self.marked()
         self.assertFalse(hasattr(BUDGET, "register_fake"))  # レビューの再現の入口（任意の関数の登録）はない
         real = judges["codex"]
-        real.fake = True  # type: ignore[attr-defined]
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            real.fake = True  # type: ignore[attr-defined]
+        object.__setattr__(real, "fake", True)  # 凍結を迂回しても、自己申告では免除しない
+        self.assertTrue(real.fake)
 
         class Disguised(BLIND.fake_judges.BlindFake):
             def __call__(self, item: dict) -> str:
@@ -199,8 +202,8 @@ class TestP14AssignmentsAndVerdictsAreBoundToTheRun(Tmp):
 
 
 class TestP15EffectiveIdentityIsRequired(Tmp):
-    def test_no_route_is_verifiable_yet_so_real_judges_are_refused_before_any_call(self) -> None:
-        self.assertEqual(COMMITTED_ROUTES, frozenset())
+    def test_unverifiable_route_is_refused_before_any_call(self) -> None:
+        self.assertEqual(COMMITTED_ROUTES, frozenset({"codex-cli-session"}))
         _, run = self.run_dir(n=1)
         d = self.blind_dir(run)
         claims = self.tmp / "claims"
@@ -360,7 +363,7 @@ class TestNewALedgerIsDedicated(Tmp):
                 # 新しい台帳を選んで支出を 0 に戻せない
                 BLIND.judge(d, judges, BUDGET.Ledger(path, b, "blind", 80, Decimal(50)), reg)
         self.assertFalse(marker.exists())
-        self.assertIsNone(BUDGET.load_budget()["ledger"])  # 台帳の場所は陸さんが承認のときに登録する
+        self.assertEqual(BUDGET.load_budget()["ledger"], "/home/box/coder-state/ahe-judge-ledger.jsonl")
 
     def test_previous_spending_counts_in_the_next_run(self) -> None:
         _, run = self.run_dir()

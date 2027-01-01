@@ -43,7 +43,7 @@ REGISTERED: dict[str, Path | None] = {"path": None}  # judge_budget.json に登�
 
 def ledger(path: Path, stage: str = "blind", calls: int = 1000, usd: str = "1000", approved: bool = True,
            test_mode: bool = False) -> BUDGET.Ledger:
-    b = {**approved_budget(), "ledger": str(path)} if approved else BUDGET.load_budget()  # 登録した台帳（COD-6 r3）
+    b = {**approved_budget(), "ledger": str(path)} if approved else {**BUDGET.load_budget(), "approved_by": None, "ledger": None}
     if approved:
         REGISTERED["path"] = Path(path).resolve()
     return BUDGET.Ledger(path, b, stage, calls, Decimal(usd), test_mode=test_mode)
@@ -73,7 +73,7 @@ class Tmp(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="rs-cod6-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        # 実判定役の流れを試すため、試験用の経路だけ確かめられる扱いにする（本番は空で全部拒む。cod6_r3 の P1-5 で見る）
+        # 実判定役の流れを試すため、試験用の経路だけ確かめられる扱いにする（本番では test-cli を拒む。cod6_r3 の P1-5 で見る）
         routes = base.trusted_routes()
         routes.start()
         self.addCleanup(routes.stop)
@@ -126,7 +126,8 @@ class TestP1BlindJudgesGoThroughTheLedger(Tmp):
         spec = ["--judge", f"codex={marker_cmd(marker)}", "--judge", f"claude={marker_cmd(marker)} "]
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             BLIND.main(["judge", "--blind-dir", str(d), *spec])
-        with mock.patch("sys.stderr"):  # 登録された予算（approved_by が空）では実判定を始めない
+        unapproved = {**BUDGET.load_budget(), "approved_by": None, "ledger": str(self.tmp / "l.jsonl")}
+        with mock.patch("sys.stderr"), mock.patch.object(BUDGET, "load_budget", return_value=unapproved):
             self.assertEqual(BLIND.main(["judge", "--blind-dir", str(d), *spec, "--ledger", str(self.tmp / "l.jsonl"),
                                          "--max-calls", "80", "--max-cost-usd", "50"]), 2)
         self.assertFalse(marker.exists())
@@ -324,7 +325,7 @@ class TestP5JudgeIndependenceIsPreregistered(Tmp):
         BLIND.judge(d, {"codex": key_judge(a.identity, key), "claude": key_judge(b.identity, key)},
                     ledger(self.tmp / "l.jsonl"), both)
         self.assertFalse(SUMMARY.verify_blind(None, d)["test_mode"])
-        for reg in (None,  # 登録簿（judge_registry.json）は未承認・空
+        for reg in (None, {"approved_by": None, "judges": []},
                     {**both, "approved_by": None},
                     {"approved_by": "riku", "judges": [base.registry_entry("codex", "openai", a.identity),
                                                        base.registry_entry("claude", "openai", b.identity)]},
@@ -332,15 +333,15 @@ class TestP5JudgeIndependenceIsPreregistered(Tmp):
             with self.subTest(reg=reg):
                 res = SUMMARY.summarize(recs, "base", "cand", None, False, reg, d)
                 self.assertNotEqual(res["verdict"], "ADOPT")
-        # 同じ実行ファイルを別の提供元として登録・承認しても、本番の経路の一覧（空）では採用しない（COD-6 r3 P1-5）
+        # 同じ実行ファイルを別の提供元として登録・承認しても、検証できる経路がなければ採用しない（COD-6 r3 P1-5）
         with mock.patch.object(REG, "VERIFIABLE_ROUTES", frozenset()):
             res = SUMMARY.summarize(recs, "base", "cand", None, False, both, d)
         self.assertEqual((res["verdict"], res["reason_code"]), ("HOLD", "H3_BLIND_UNRELIABLE"))
 
-    def test_committed_registry_is_unapproved_and_empty(self) -> None:
+    def test_committed_registry_only_approves_codex(self) -> None:
         reg = REG.load()
-        self.assertIsNone(reg["approved_by"])
-        self.assertEqual(reg["judges"], [])
+        self.assertEqual(reg["approved_by"], "Riku (2027-01-01, option A pilot, subscription)")
+        self.assertEqual([j["family"] for j in reg["judges"]], ["codex"])
         self.assertTrue(REG.verify({"codex": "id-codex", "claude": "id-claude"}))
 
     def test_claim_judges_must_be_registered(self) -> None:
@@ -459,9 +460,9 @@ class TestP7TuningWorkflowFitsTheRegisteredBudget(Tmp):
             CAL.prepare(items, "tuning", self.tmp / "t")
         self.assertEqual(CAL.selection_record(items, sel["seed"])["ids"], sel["ids"])
 
-    def test_budget_registration_is_unchanged_and_unapproved(self) -> None:
+    def test_budget_caps_are_unchanged_with_pilot_approval(self) -> None:
         self.assertEqual(BUDGET.load_budget()["stages"], BUDGET.plan()["stages"])
-        self.assertIsNone(BUDGET.load_budget()["approved_by"])
+        self.assertEqual(BUDGET.load_budget()["approved_by"], "Riku (2027-01-01, option A pilot, cap $18.34, subscription)")
 
 
 # ---------------------------------------------------------------- P8
