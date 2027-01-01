@@ -31,6 +31,7 @@ def registry(cmd: str = CMD) -> dict:
                                  "duplicate", "conversation", "version", "link", "blank"])
 def test_vote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("GOOGLE_GENAI_API_KEY", "secret")
     path = tmp_path / ".gemini/antigravity-cli/conversations/abc.db"
     path.parent.mkdir(parents=True)
