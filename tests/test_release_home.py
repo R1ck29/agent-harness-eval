@@ -807,5 +807,124 @@ class OpenChannelKeepsTheFirstError(unittest.TestCase):
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
 
+class WindowsDirGuard(unittest.TestCase):
+    """Windows の _guard_dir が共有判定に入るアクセスで FILE_SHARE_DELETE を拒否し、rmdir 前に閉じることを確かめる。"""
+
+    _SHARE_CHECKED_ACCESS = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000020 | 0x00010000
+    _FILE_SHARE_DELETE = 0x00000004
+    _REQUIRED_FLAGS = 0x02000000 | 0x00200000
+
+    def _fake_win_env(self):
+        calls: list[tuple[str, int, int, int]] = []
+        opened: dict[int, tuple[Path, int, int]] = {}
+        next_handle = [0]
+
+        class FakeWinapi:
+            OPEN_EXISTING = 3
+
+            @staticmethod
+            def CreateFile(name, access, share, sec, disp, flags, tmpl):
+                next_handle[0] += 1
+                h = next_handle[0]
+                calls.append((name, access, share, flags))
+                opened[h] = (Path(name).absolute(), access, share)
+                return h
+
+            @staticmethod
+            def CloseHandle(h):
+                opened.pop(h)
+
+        def blocks_delete(target: Path, *, include_descendants: bool) -> bool:
+            target = target.absolute()
+            for p, access, share in opened.values():
+                if not (access & self._SHARE_CHECKED_ACCESS) or (share & self._FILE_SHARE_DELETE):
+                    continue
+                if p == target or (include_descendants and target in p.parents):
+                    return True
+            return False
+
+        real_rename, real_rmdir = os.rename, os.rmdir
+
+        def nt_rename(src, dst, *a, **k):
+            if blocks_delete(Path(os.fsdecode(src)), include_descendants=True):
+                raise PermissionError(errno.EACCES, "sharing violation", os.fsdecode(src))
+            return real_rename(src, dst, *a, **k)
+
+        def nt_rmdir(target, *a, **k):
+            if blocks_delete(Path(os.fsdecode(target)), include_descendants=True):
+                raise PermissionError(errno.EACCES, "sharing violation", os.fsdecode(target))
+            return real_rmdir(target, *a, **k)
+
+        class FakeNtOs:
+            name = "nt"
+            rmdir = staticmethod(nt_rmdir)
+
+            def __getattr__(self, item):
+                return getattr(os, item)
+
+        return FakeWinapi(), FakeNtOs(), nt_rename, calls, opened
+
+    def test_guard_opens_with_share_checked_access_and_closes_on_error(self):
+        tmp = Path(tempfile.mkdtemp(prefix="he winguard "))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        target = tmp / "dir"
+        target.mkdir()
+        st = os.lstat(target)
+        fake_winapi, fake_nt_os, _, calls, opened = self._fake_win_env()
+
+        with mock.patch.dict(sys.modules, {"_winapi": fake_winapi}), mock.patch.object(isolation, "os", fake_nt_os):
+            with isolation._guard_dir(target, (st.st_dev, st.st_ino)) as guarded:
+                self.assertEqual(guarded, target)
+                self.assertEqual(len(opened), 1)
+            self.assertEqual(opened, {})
+            with self.assertRaises(OSError):
+                with isolation._guard_dir(target, (st.st_dev, st.st_ino + 1)):
+                    self.fail("別のフォルダを受け入れた")
+            self.assertEqual(opened, {})
+
+        self.assertEqual(len(calls), 2)
+        for _, access, share, flags in calls:
+            self.assertTrue(access & self._SHARE_CHECKED_ACCESS, f"共有判定に入らないアクセス: {access:#x}")
+            self.assertFalse(share & self._FILE_SHARE_DELETE, f"FILE_SHARE_DELETE を許している: {share:#x}")
+            self.assertEqual(flags & self._REQUIRED_FLAGS, self._REQUIRED_FLAGS)
+
+    def test_guard_blocks_config_dir_rename_before_unlink_and_allows_own_rmdir(self):
+        tmp = Path(tempfile.mkdtemp(prefix="he winguard swap "))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tp = isolation.make_trial_paths(tmp / "t", ".claude")
+        auth = tp.config_dir / AUTH
+        auth.write_text("{}", encoding="utf-8")
+        tp.lent.append(Lent("claude_code", tmp / "src", auth, ""))
+        outside = tmp / "outside"
+        (outside / "home" / ".claude").mkdir(parents=True)
+        (outside / "home" / ".claude" / AUTH).write_text("real", encoding="utf-8")
+        moved = tmp / "moved"
+        fake_winapi, fake_nt_os, nt_rename, _, opened = self._fake_win_env()
+        blocked: list[bool] = []
+        logs: list[str] = []
+
+        def swap():
+            try:
+                nt_rename(tp.config_dir, moved)
+            except PermissionError:
+                blocked.append(True)
+                return
+            tp.config_dir.symlink_to(outside / "home" / ".claude", target_is_directory=True)
+
+        with mock.patch.dict(sys.modules, {"_winapi": fake_winapi}), \
+                mock.patch.object(isolation, "_DIR_FD", False), \
+                mock.patch.object(isolation, "os", fake_nt_os), \
+                before_deleting(AUTH, swap):
+            left = isolation.release_home(tp, logs.append)
+
+        self.assertEqual(blocked, [True])
+        self.assertFalse(moved.exists())
+        self.assertEqual((outside / "home" / ".claude" / AUTH).read_text(encoding="utf-8"), "real")
+        self.assertEqual(left, [])
+        self.assertEqual(logs, [])
+        self.assertFalse(tp.home.exists() or tp.tmp.exists())
+        self.assertEqual(opened, {})
+
+
 if __name__ == "__main__":
     unittest.main()

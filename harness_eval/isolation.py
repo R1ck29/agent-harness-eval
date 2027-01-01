@@ -400,6 +400,13 @@ def _check_path(path: Path) -> os.stat_result:
     return st
 
 
+_WIN_FILE_LIST_DIRECTORY = 0x00000001
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_SHARE_WRITE = 0x00000002
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+
+
 @contextmanager
 def _guard_dir(path: Path, expected: tuple[int, int]) -> Iterator[Path]:
     """dir_fd がなくても、削除中に親を差し替えられない経路だけを使う。"""
@@ -408,8 +415,17 @@ def _guard_dir(path: Path, expected: tuple[int, int]) -> Iterator[Path]:
     if os.name == "nt":
         import _winapi
 
-        # FILE_SHARE_DELETE を許さず、ディレクトリ自身を開く（BACKUP_SEMANTICS | OPEN_REPARSE_POINT）。
-        handle = _winapi.CreateFile(str(path), 0, 3, 0, _winapi.OPEN_EXISTING, 0x02000000 | 0x00200000, 0)
+        # 共有判定の対象になるアクセス（FILE_LIST_DIRECTORY）で、FILE_SHARE_DELETE を許さずディレクトリ自身を開く
+        # （BACKUP_SEMANTICS | OPEN_REPARSE_POINT）。dwDesiredAccess=0 だと共有判定に入らず改名を防げない。
+        handle = _winapi.CreateFile(
+            str(path),
+            _WIN_FILE_LIST_DIRECTORY,
+            _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+            0,
+            _winapi.OPEN_EXISTING,
+            _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
         try:
             st = os.lstat(path)
             if _is_link(st) or not stat.S_ISDIR(st.st_mode) or _identity(st) != expected:
@@ -433,11 +449,12 @@ class _PathTree:
     """dir_fd のない環境の削除。親を開いたまま子に入り、権限は変更しない。"""
     def __init__(self, base: Path, expected: tuple[int, int]) -> None:
         self.stack: list[tuple[Path, ExitStack]] = []
+        base = base.absolute()
         if _identity(_check_path(base)) != expected:
             raise _replaced(base)
         with ExitStack() as guards:
             if os.name == "nt":
-                for parent in reversed(base.absolute().parents):
+                for parent in reversed(base.parents):
                     if parent != parent.parent:
                         guards.enter_context(_guard_dir(parent, _identity(os.lstat(parent))))
             path = guards.enter_context(_guard_dir(base, expected))
