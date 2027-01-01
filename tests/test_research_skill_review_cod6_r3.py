@@ -203,7 +203,7 @@ class TestP14AssignmentsAndVerdictsAreBoundToTheRun(Tmp):
 
 class TestP15EffectiveIdentityIsRequired(Tmp):
     def test_unverifiable_route_is_refused_before_any_call(self) -> None:
-        self.assertEqual(COMMITTED_ROUTES, frozenset({"codex-cli-session"}))
+        self.assertEqual(COMMITTED_ROUTES, frozenset({"codex-cli-session", "agy-stream-json"}))
         _, run = self.run_dir(n=1)
         d = self.blind_dir(run)
         claims = self.tmp / "claims"

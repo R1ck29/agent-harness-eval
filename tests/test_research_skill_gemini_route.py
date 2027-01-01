@@ -16,9 +16,14 @@ INIT = {"event": "init", "conversation_id": "abc", "init": {"model": MODEL}}
 RESULT = {"event": "result", "result": {"conversation_id": "abc", "status": "SUCCESS", "response": "ok"}}
 
 
+def gemini_entry(reg: dict) -> dict:
+    entry, = (judge for judge in reg["judges"] if judge["family"] == "gemini")
+    return entry
+
+
 def registry(cmd: str = CMD) -> dict:
     reg = REG.load()
-    reg["pilot_judges"][0]["identity"] = CJ.command_judge(cmd).identity
+    gemini_entry(reg)["identity"] = CJ.command_judge(cmd).identity
     return reg
 
 
@@ -74,7 +79,7 @@ def test_reject_before_call(part: str) -> None:
     cmd = CMD.replace(part, "other" if part == "agy" else "")
     reg = registry(cmd)
     if part == "identity":
-        reg["pilot_judges"][0]["identity"] = "unknown"
+        gemini_entry(reg)["identity"] = "unknown"
     with patch("subprocess.run") as run, pytest.raises(PermissionError):
         REG.pricing({"gemini": CJ.command_judge(cmd)}, reg)
     run.assert_not_called()
@@ -82,8 +87,8 @@ def test_reject_before_call(part: str) -> None:
 
 def test_pilot_registration_and_caps() -> None:
     reg = REG.load()
-    gemini, = reg["pilot_judges"]
-    codex, = reg["judges"]
+    gemini = gemini_entry(reg)
+    codex, = (judge for judge in reg["judges"] if judge["family"] == "codex")
     assert gemini == {"family": "gemini", "vendor": "google", "model": MODEL, "model_version": "agy 1.6.7",
                       "route": "agy-stream-json", "identity": "86d3fed94ca7e811"}
     ids = {entry["family"]: entry["identity"] for entry in (codex, gemini)}

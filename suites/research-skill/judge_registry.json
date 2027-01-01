@@ -10,9 +10,7 @@
       "model_version": "codex-cli 0.180.0",
       "route": "codex-cli-session",
       "identity": "2c1696220fdf113b"
-    }
-  ],
-  "pilot_judges": [
+    },
     {
       "family": "gemini",
       "vendor": "google",

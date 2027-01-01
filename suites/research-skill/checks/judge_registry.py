@@ -50,7 +50,7 @@ def _gemini(family: str) -> bool:
 
 
 def _entries(reg: dict[str, Any]) -> list[dict[str, Any]]:
-    return [e for key in ("judges", "pilot_judges") for e in reg.get(key) or [] if isinstance(e, dict)]
+    return [e for e in reg.get("judges") or [] if isinstance(e, dict)]
 
 
 def _match(family: str, identity: Any, reg: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
