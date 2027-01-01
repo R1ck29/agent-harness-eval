@@ -926,5 +926,217 @@ class WindowsDirGuard(unittest.TestCase):
         self.assertEqual(opened, {})
 
 
+class MacOSPathAliases(unittest.TestCase):
+    """macOS の OS 標準 symlink（/var・/tmp・/etc -> /private/...）と、/proc/self/fd のない環境・フォールバックの回帰テスト。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="he macos ")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.aliases: dict[Path, Path] = {}
+        for name in ("var", "tmp", "etc"):
+            real = self.root / "private" / name
+            real.mkdir(parents=True)
+            link = self.root / name
+            link.symlink_to(Path("private") / name, target_is_directory=True)
+            self.aliases[link] = real
+
+    def _no_proc_fd(self):
+        real_stat = os.stat
+
+        def stat_without_proc_fd(path, *a, **k):
+            if isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path).startswith("/proc/self/fd"):
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", os.fsdecode(path))
+            return real_stat(path, *a, **k)
+
+        return mock.patch.object(os, "stat", stat_without_proc_fd)
+
+    def test_macos_standard_symlinks_allow_initial_creation_and_safe_removal(self):
+        """macOS の /var・/tmp・/etc 下（直下と深い階層の両方）で初回作成と安全な削除ができる。"""
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(isolation, "_MACOS_SYSTEM_LINKS", self.aliases):
+            for pinned in ({False, isolation._DIR_FD}):
+                with mock.patch.object(isolation, "_DIR_FD", pinned):
+                    targets = [
+                        self.root / "var" / "folders" / f"p{int(pinned)}" / "t",
+                        self.root / "tmp" / f"t-{int(pinned)}",
+                        self.root / "etc" / f"sub-{int(pinned)}" / "t",
+                    ]
+                    for target in targets:
+                        with self.subTest(pinned=pinned, target=target):
+                            logs: list[str] = []
+                            tp = isolation.make_trial_paths(target, ".claude", log=logs.append)
+                            self.assertEqual(tp.root, target)
+                            self.assertEqual(logs, [])
+                            auth = tp.config_dir / AUTH
+                            auth.write_text("{}", encoding="utf-8")
+                            tp.lent.append(Lent("claude_code", self.root / "src", auth, ""))
+                            self.assertEqual(isolation.release_home(tp, logs.append), [])
+                            self.assertEqual(logs, [])
+                            self.assertFalse(tp.home.exists() or tp.tmp.exists())
+                            self.assertEqual(isolation.remove_tree(tp.root, tp.created[tp.root]), [])
+                            self.assertFalse(tp.root.exists())
+
+    def test_standard_symlink_allowance_is_macos_only_and_verifies_target_and_ancestors(self):
+        """macOS 以外・期待外のリンク先・実体途中のリンク・利用者リンクは引き続き拒否し、外部を消さない。"""
+        outside = self.root / "outside"
+        (outside / "t" / "keep").mkdir(parents=True)
+        (outside / "t" / "keep" / "f.txt").write_text("real", encoding="utf-8")
+
+        # 1. macOS 以外では標準リンク名でも拒否する
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(isolation, "_MACOS_SYSTEM_LINKS", self.aliases), \
+                mock.patch.object(isolation, "_DIR_FD", False):
+            with self.assertRaises(OSError):
+                isolation._check_path(self.root / "var")
+            with self.assertRaises(RuntimeError):
+                isolation.make_trial_paths(self.root / "var" / "folders" / "t", ".claude")
+
+        # 2. macOS でもリンク先が期待と違えば拒否し、外部を消さない
+        bad_root = self.root / "bad-target"
+        bad_root.mkdir()
+        (bad_root / "var").symlink_to(outside, target_is_directory=True)
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(isolation, "_MACOS_SYSTEM_LINKS", {bad_root / "var": bad_root / "private" / "var"}), \
+                mock.patch.object(isolation, "_DIR_FD", False):
+            with self.assertRaises(OSError):
+                isolation._check_path(bad_root / "var")
+            self.assertTrue(isolation.remove_tree(bad_root / "var" / "t"))
+            self.assertEqual((outside / "t" / "keep" / "f.txt").read_text(encoding="utf-8"), "real")
+
+        # 3. リンク先の名目上は /private/var でも、実体自体がリンクなら拒否する
+        chained = self.root / "chained"
+        (chained / "private").mkdir(parents=True)
+        (chained / "private" / "var").symlink_to(outside, target_is_directory=True)
+        (chained / "var").symlink_to(Path("private") / "var", target_is_directory=True)
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(isolation, "_MACOS_SYSTEM_LINKS", {chained / "var": chained / "private" / "var"}), \
+                mock.patch.object(isolation, "_DIR_FD", False):
+            with self.assertRaises(OSError):
+                isolation._check_path(chained / "var")
+            self.assertTrue(isolation.remove_tree(chained / "var" / "t"))
+            self.assertEqual((outside / "t" / "keep" / "f.txt").read_text(encoding="utf-8"), "real")
+
+        # 4. 正規の /var の下に利用者が作った親 symlink は引き続き拒否し、外部を消さない
+        user_link = self.root / "var" / "user_link"
+        user_link.symlink_to(outside, target_is_directory=True)
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(isolation, "_MACOS_SYSTEM_LINKS", self.aliases), \
+                mock.patch.object(isolation, "_DIR_FD", False):
+            with self.assertRaises(OSError):
+                isolation._check_path(user_link)
+            self.assertTrue(isolation.remove_tree(user_link / "t"))
+            with self.assertRaises(RuntimeError):
+                isolation.make_trial_paths(user_link / "t", ".claude")
+            self.assertEqual((outside / "t" / "keep" / "f.txt").read_text(encoding="utf-8"), "real")
+            self.assertEqual(list((self.root / "var").glob("trial-*")), [])
+
+    def test_fallback_never_leaves_parent_or_writes_to_filesystem_root(self):
+        """親フォルダが安全でない場合やルート直下では、親から離れて代替フォルダを作らない。"""
+        outside = self.root / "outside"
+        outside.mkdir()
+        link_parent = self.root / "link_parent"
+        link_parent.symlink_to(outside, target_is_directory=True)
+
+        with mock.patch.object(isolation, "_DIR_FD", False), \
+                mock.patch.object(isolation.tempfile, "mkdtemp", side_effect=AssertionError("親の外へ代替フォルダを作った")):
+            with self.assertRaises(RuntimeError):
+                isolation.make_trial_paths(link_parent / "t", ".claude")
+
+            fs_root_child = Path(self.root.anchor) / "he-never-create"
+            denied = [isolation.Failure(f"remove {fs_root_child}", PermissionError(errno.EACCES, "denied"))]
+            with mock.patch.object(isolation, "remove_tree", return_value=denied), self.assertRaises(RuntimeError):
+                isolation.make_trial_paths(fs_root_child, ".claude")
+
+        self.assertEqual(list(self.root.glob("trial-*")), [])
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_posix_without_proc_self_fd_removes_safely_and_fails_closed_without_fd_ops(self):
+        """/proc/self/fd がない POSIX（macOS 相当）でも _DIR_FD=False で安全に削除でき、fd 操作も無ければ fail-closed。"""
+        if os.name == "nt":
+            return
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(isolation, "_MACOS_SYSTEM_LINKS", self.aliases), \
+                mock.patch.object(isolation, "_DIR_FD", False), \
+                self._no_proc_fd():
+            target = self.root / "var" / "folders" / "noproc" / "t"
+            tp = isolation.make_trial_paths(target, ".claude")
+            auth = tp.config_dir / AUTH
+            auth.write_text("{}", encoding="utf-8")
+            (tp.workdir / "w.txt").write_text("w", encoding="utf-8")
+            outside = self.root / "outside-noproc"
+            (outside / "home" / ".claude").mkdir(parents=True)
+            (outside / "home" / ".claude" / AUTH).write_text("real", encoding="utf-8")
+            moved = self.root / "moved-noproc"
+
+            def swap():
+                if not moved.exists():
+                    tp.config_dir.rename(moved)
+                    tp.config_dir.symlink_to(outside / "home" / ".claude", target_is_directory=True)
+
+            tp.lent.append(Lent("claude_code", self.root / "src", auth, ""))
+            logs: list[str] = []
+            with before_deleting(AUTH, swap):
+                left = isolation.release_home(tp, logs.append)
+            self.assertEqual(left, [])
+            self.assertTrue(moved.exists())
+            self.assertFalse((moved / AUTH).exists())
+            self.assertEqual((outside / "home" / ".claude" / AUTH).read_text(encoding="utf-8"), "real")
+            self.assertEqual(isolation.remove_tree(tp.workdir, expected_parent=tp.created[tp.root]), [])
+            self.assertFalse(tp.workdir.exists())
+
+            # /proc/self/fd も fd 相対操作も使えないときは FileNotFoundError を「削除済み」と誤認せず fail-closed で残す
+            tp2 = isolation.make_trial_paths(self.root / "var" / "folders" / "nofdops" / "t", ".claude")
+            (tp2.workdir / "keep.txt").write_text("k", encoding="utf-8")
+            logs2: list[str] = []
+            with mock.patch.object(isolation, "_FD_OPS", False):
+                wd_left = isolation.remove_tree(tp2.workdir, expected_parent=tp2.created[tp2.root])
+                isolation.release_home(tp2, logs2.append)
+            self.assertEqual(len(wd_left), 1)
+            self.assertEqual(wd_left[0].error.errno, errno.ENOSYS)
+            self.assertTrue((tp2.workdir / "keep.txt").exists())
+            self.assertTrue(tp2.home.exists())
+            self.assertTrue(logs2)
+
+    def test_windows_dir_guard_under_macos_standard_symlink(self):
+        """macOS の /var symlink 配下で WindowsDirGuard 相当の模擬実行をしても成功する。"""
+        helper = WindowsDirGuard()
+        fake_winapi, fake_nt_os, nt_rename, _, opened = helper._fake_win_env()
+        outside = self.root / "outside-win"
+        (outside / "home" / ".claude").mkdir(parents=True)
+        (outside / "home" / ".claude" / AUTH).write_text("real", encoding="utf-8")
+        moved = self.root / "moved-win"
+        blocked: list[bool] = []
+        logs: list[str] = []
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(isolation, "_MACOS_SYSTEM_LINKS", self.aliases):
+            tp = isolation.make_trial_paths(self.root / "var" / "folders" / "winguard" / "t", ".claude")
+            auth = tp.config_dir / AUTH
+            auth.write_text("{}", encoding="utf-8")
+            tp.lent.append(Lent("claude_code", self.root / "src", auth, ""))
+
+            def swap():
+                try:
+                    nt_rename(tp.config_dir, moved)
+                except PermissionError:
+                    blocked.append(True)
+                    return
+                tp.config_dir.symlink_to(outside / "home" / ".claude", target_is_directory=True)
+
+            with mock.patch.dict(sys.modules, {"_winapi": fake_winapi}), \
+                    mock.patch.object(isolation, "_DIR_FD", False), \
+                    mock.patch.object(isolation, "os", fake_nt_os), \
+                    before_deleting(AUTH, swap):
+                left = isolation.release_home(tp, logs.append)
+
+        self.assertEqual(blocked, [True])
+        self.assertFalse(moved.exists())
+        self.assertEqual((outside / "home" / ".claude" / AUTH).read_text(encoding="utf-8"), "real")
+        self.assertEqual(left, [])
+        self.assertEqual(logs, [])
+        self.assertFalse(tp.home.exists() or tp.tmp.exists())
+        self.assertEqual(opened, {})
+
+
 if __name__ == "__main__":
     unittest.main()
