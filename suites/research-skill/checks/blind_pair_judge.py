@@ -8,13 +8,13 @@
               由来（X2）: 試行ごとに試行レコード・判定に渡す report.md・費用ログ（stdout.jsonl）の SHA-256 を provenance.json
               に書く。report.md が採点時点の刻印（research_check_lib.stamp）と違う組、刻印のない旧採点の組は skipped_pairs にする。
               同じ (課題, 腕, 試行番号) の記録が重複する実行は拒む。
-  judge     : 系統ごとに判定役のコマンド（--judge 系統=コマンド。プロンプトを標準入力に渡し、標準出力の 1 行目が
+  judge     : 系統ごとに判定役のコマンド（--judge 系統=コマンド。プロンプトを標準入力に渡し、検証した応答本文の 1 行目が
               WINNER: A / B / TIE）を呼ぶ。--fake-judge は試験用の偽判定（モデル呼び出し 0）。
               今回の系統と blind_items.jsonl のハッシュを judge_manifest.json に書く（aggregate はその系統だけを読む）。
               系統ごとの判定役の識別子（harness_eval.judging.judge_identity）と、偽判定役を使ったか（test_mode）も書く。
               予算（COD-6 P1）: 実判定役の呼び出しはすべて共有の予算の台帳（judge_budget.Ledger。段階 blind）を通す
               （承認・最悪の場合の見積もり S2・1 回ごとの上限 S5・呼ぶ前の台帳への記録）。台帳なしで動くのは偽判定役だけ。
-              実判定役の身元と価格は judge_registry.json の登録で確かめる（COD-6 r3。確かめられる経路が今はないので拒む）。
+              実判定役の身元と価格は judge_registry.json の登録で確かめる（COD-6 r3）。
   aggregate : AB と BA を腕へ戻し、位置の反転・引き分けは保守的に tie（0.5）とする。位置一致率・系統間一致率・勝率を出す。モデル呼び出し 0。
               blind_items.jsonl・key_secret.json・judge_manifest.json・provenance.json・各判定のハッシュが食い違えばエラーにする。
               結びつきの照合（COD-6 P4）: key_secret.json の SHA-256（provenance.json・judge_manifest.json・各判定）、評価基準の
@@ -39,9 +39,7 @@ import os
 import random
 import re
 import shlex
-import subprocess
 import sys
-import tempfile
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -53,7 +51,7 @@ sys.path.insert(0, str(SUITE.parents[1]))  # リポジトリのルート（harne
 
 import yaml  # noqa: E402
 
-from harness_eval.judging import blind, judge_identity  # noqa: E402
+from harness_eval.judging import blind  # noqa: E402
 
 sys.path.insert(0, str(HERE))
 import fake_judges  # noqa: E402  偽判定役（データだけの型。COD-6 r3 P1-2）
@@ -269,21 +267,7 @@ def split_command(cmd: str, windows: bool = False) -> list[str]:
 def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[dict[str, Any]], str]:
     """判定役のコマンド。呼び出しごとに空の一時ディレクトリを作業場所にする（key_secret.json・リポジトリの
     AGENTS.md / CLAUDE.md・references/ を判定役から見えなくする）。"""
-    argv = split_command(cmd, WINDOWS)
-    if not argv:
-        raise ValueError("判定役のコマンドが空です")
-
-    def run(item: dict[str, Any]) -> str:
-        try:
-            with tempfile.TemporaryDirectory(prefix="rs-judge-") as cwd:
-                r = subprocess.run(argv, input=judge_prompt(item), capture_output=True, text=True, encoding="utf-8",
-                                   timeout=timeout_s, cwd=cwd)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return f"ERROR {type(e).__name__}"
-        return r.stdout if r.returncode == 0 else f"ERROR exit={r.returncode}"
-    run.identity = judge_identity(argv, None, None)  # type: ignore[attr-defined]
-    run.fake = False  # type: ignore[attr-defined]
-    return run
+    return judge_registry.CommandJudge(tuple(split_command(cmd, WINDOWS)), timeout_s, judge_prompt)
 
 
 FAKE_MODES = fake_judges.BLIND_MODES
@@ -322,7 +306,8 @@ def judge(blind_dir: Path, judges: dict[str, Callable[[dict[str, Any]], str]],
             raise PermissionError(f"ブラインド比較は予算の段階 {STAGE} だけを使います（指定 {ledger.stage}）")
         ledger.require_outside(blind_dir)  # 下で出力を消す前に確かめる
     judge_budget.require_plain_outputs(blind_dir, judges, MANIFEST)
-    prices = judge_registry.pricing(judges, registry)
+    judges, prices = judge_registry.resolve_judges(judges, registry)
+    prices = {f: (kind, judge_registry.budget_model(judges[f], model)) for f, (kind, model) in prices.items()}
     _check_prepared(blind_dir, _read_key(blind_dir))  # 書き換えた評価基準・依頼文・対応表では 1 回も呼ばない（COD-6 r6）
     sha = _sha256(blind_dir / "blind_items.jsonl")
     key_sha = _sha256(blind_dir / "key_secret.json")

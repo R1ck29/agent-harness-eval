@@ -5,7 +5,7 @@
                かかわらず全件、判定の対象にする（AHE のゲートで判定が省かれない）。腕名・パスを伏せて items.jsonl に、
                対応表を key_secret.json に分ける。採点時点の刻印と違う report.md・40,000 字を超える本文は判定せず未確定
                （unjudged）にする。由来（試行レコード・本文・費用ログ・正解事実表・プロンプトの SHA-256）を manifest.json に書く。
-  judge      : 系統ごとの判定役（--judge 系統=コマンド。プロンプトを標準入力に渡し、標準出力の JSON を読む）を、事前登録した
+  judge      : 系統ごとの判定役（--judge 系統=コマンド。プロンプトを標準入力に渡し、検証した応答本文の JSON を読む）を、事前登録した
                票の手順（PROTOCOL）で呼ぶ。予算の台帳（judge_budget.py）で総額・段階・回数の上限を守る。--fake-judge は
                試験モードだけ（モデル呼び出し 0）。
   aggregate  : 生の票から集計し直す（引用の照合も集計のたびにやり直す）。人手裁定（adjudication.jsonl）で置き換える。
@@ -33,9 +33,7 @@ import json
 import random
 import re
 import secrets
-import subprocess
 import sys
-import tempfile
 import unicodedata
 from collections import Counter
 from decimal import Decimal
@@ -49,8 +47,6 @@ sys.path.insert(0, str(SUITE.parents[1]))
 sys.dont_write_bytecode = True
 
 import yaml  # noqa: E402
-
-from harness_eval.judging import judge_identity  # noqa: E402
 
 import blind_pair_judge as bpj  # noqa: E402  mask・split_command・family_names を再利用する
 import fake_judges  # noqa: E402  偽判定役（データだけの型。COD-6 r3 P1-2）
@@ -222,7 +218,7 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
 
 # ---------------------------------------------------------------- 票の読み取りと引用の照合
 def parse_vote(text: str | None, row_ids: list[str]) -> dict[str, dict[str, str]] | None:
-    """標準出力の全体が JSON オブジェクト 1 つで、全行がちょうど 1 回ずつあり、判定が PASS/FAIL/UNKNOWN のときだけ読む。"""
+    """応答本文の全体が JSON オブジェクト 1 つで、全行がちょうど 1 回ずつあり、判定が PASS/FAIL/UNKNOWN のときだけ読む。"""
     try:
         obj = json.loads((text or "").strip())
     except ValueError:
@@ -299,21 +295,8 @@ def fake_judge(mode: str, tag: str = "") -> fake_judges.ClaimFake:
 
 
 def command_judge(cmd: str, timeout_s: int = 600) -> Callable[[str, dict[str, Any], dict[str, Any]], str]:
-    """判定役のコマンド（プロンプトを標準入力に渡し、標準出力を返す。呼び出しごとに空の一時フォルダを作業場所にする）。"""
-    argv = bpj.split_command(cmd, bpj.WINDOWS)
-    if not argv:
-        raise ValueError("判定役のコマンドが空です")
-
-    def run(prompt: str, item: dict[str, Any], answers: dict[str, Any]) -> str:
-        try:
-            with tempfile.TemporaryDirectory(prefix="rs-claim-") as cwd:
-                r = subprocess.run(argv, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=timeout_s, cwd=cwd)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return f"ERROR {type(e).__name__}"
-        return r.stdout if r.returncode == 0 else f"ERROR exit={r.returncode}"
-    run.identity = judge_identity(argv, None, None)  # type: ignore[attr-defined]
-    run.fake = False  # type: ignore[attr-defined]
-    return run
+    """判定役のコマンド（プロンプトを標準入力に渡し、検証した応答本文を返す。呼び出しごとに空の一時フォルダを作業場所にする）。"""
+    return judge_registry.CommandJudge(tuple(bpj.split_command(cmd, bpj.WINDOWS)), timeout_s)
 
 
 class BudgetStop(Exception):
@@ -363,7 +346,8 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     test_mode = ledger.authorize(judges)
     ledger.require_outside(claims_dir)
     judge_budget.require_plain_outputs(claims_dir, judges, "judge_manifest.json")
-    prices = _prices(judges, models or {}, registry)
+    judges, prices = judge_registry.resolve_judges(judges, registry)
+    _check_models(judges, models or {}, prices)
     (claims_dir / "judge_manifest.json").unlink(missing_ok=True)
     for f in judges:
         (claims_dir / f"judgments-{f}.jsonl").write_text("", encoding="utf-8")
@@ -391,7 +375,7 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     def est(item: dict[str, Any], f: str) -> Decimal:
         kind, model = prices[f]
         return judge_budget.call_usd(kind, len(item["text"]) if item["focus"] == "report" else
-                                     max(len(item["text"]), judge_budget.NEG_MAX_CHARS), model)
+                                     max(len(item["text"]), judge_budget.NEG_MAX_CHARS), judge_registry.budget_model(judges[f], model))
 
     worst = sum((est(it, f) for it in items_to_judge for f in judges), Decimal(0)) * judge_budget.MAX_VOTES
     stop = ledger.preflight(worst, len(items_to_judge) * len(judges) * judge_budget.MAX_VOTES)
@@ -440,10 +424,9 @@ def judge(claims_dir: Path, judges: dict[str, Callable[..., str]], ledger: judge
     return manifest
 
 
-def _prices(judges: dict[str, Any], models: dict[str, str], registry: dict[str, Any] | None) -> dict[str, tuple[str, str | None]]:
+def _check_models(judges: dict[str, Any], models: dict[str, str], out: dict[str, tuple[str, str | None]]) -> None:
     """系統 → (価格の系統, モデル)。実判定役は事前登録のモデルだけで決め、--model の申告が違えば拒む（COD-6 r3）。偽判定役は
     名前か --model で見積もる（費用はかからない）。"""
-    out = judge_registry.pricing(judges, registry)
     for f, m in models.items():
         if f not in judges:
             continue
@@ -451,7 +434,6 @@ def _prices(judges: dict[str, Any], models: dict[str, str], registry: dict[str, 
             out[f] = (judge_budget.price_family(f, m), m)
         elif m != out[f][1]:
             raise ValueError(f"{f}: --model {m} が判定役の事前登録のモデル {out[f][1]} と一致しません")
-    return out
 
 
 # ---------------------------------------------------------------- aggregate
@@ -697,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
     j = sub.add_parser("judge")
     j.add_argument("--claims-dir", required=True)
     j.add_argument("--judge", action="append", default=[], help="系統=コマンド（系統名に claude か codex を含める）")
-    j.add_argument("--model", action="append", default=[], help="系統=価格表のモデル id（実判定役では事前登録のモデルと一致すること）")
+    j.add_argument("--model", action="append", default=[], help="系統=モデル id（実判定役では事前登録のモデルと一致すること）")
     j.add_argument("--fake-judge", action="append", default=[], choices=FAKE_MODES, help="試験用（--test-mode が必要）")
     j.add_argument("--test-mode", action="store_true")
     j.add_argument("--stage", required=True, help="judge_budget.json の段階（stage1 など）")
