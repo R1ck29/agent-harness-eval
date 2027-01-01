@@ -407,6 +407,25 @@ class RemoveTree(unittest.TestCase):
             self.assertIsInstance(failure.error, FileNotFoundError)
             self.assertIn("移されて", str(failure.error))
 
+    def test_a_moved_credential_replaced_by_a_link_or_directory_is_a_failure(self):
+        for replacement in ("link", "directory"):
+            with self.subTest(replacement=replacement):
+                self.tp = isolation.make_trial_paths(self.tmp / replacement, ".claude")
+                self.auth = self.tp.config_dir / AUTH
+                self.auth.write_text("SECRET", encoding="utf-8")
+                self.lend()
+                stray = self.auth.rename(self.tp.workdir / "x")
+                if replacement == "link":
+                    self.auth.symlink_to(stray)
+                else:
+                    self.auth.mkdir()
+                left = isolation.release_home(self.tp, self.logs.append)
+                self.assertEqual(stray.read_text(encoding="utf-8"), "SECRET")
+                self.assertEqual(len(left), 1)
+                if self.pinned:
+                    self.assertEqual(left[0].step, f"remove {self.auth}")
+                    self.assertIn("移されて", str(left[0].error))
+
     def test_a_credential_removed_by_install_is_a_failure(self):
         """install が成功しても失敗しても、削除と移動は区別できない。"""
         profile = mock.Mock(install=[{"run": "remove"}], base_dir=self.tmp)
@@ -648,6 +667,27 @@ class RemoveTreeByPath(RemoveTree):
 
 
 class RunnerReportsLeftovers(unittest.TestCase):
+    def test_keep_none_does_not_follow_a_replaced_parent_of_the_trial_root(self):
+        tmp = Path(tempfile.mkdtemp(prefix="he parent "))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        logs = []
+        r = runner.Runner(load_tasks([str(EX / "tasks" / "arithmetic-no-skill.yaml")]), [load_profile(profile_file(tmp))],
+                          runner.RunOptions(llm=False, use_cache=False, keep="none", log=logs.append), tmp / "out")
+        outside = tmp / "outside"
+        keep = outside / "0" / "workdir" / "keep.txt"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("real", encoding="utf-8")
+
+        def execute_in(task, profile, trial, key, adapter, tdir, tp):
+            tp.root.parent.rename(tmp / "moved")
+            tp.root.parent.symlink_to(outside, target_is_directory=True)
+            return r._record(task, profile, trial, key, trial_dir=str(tdir), passed=True)
+
+        with mock.patch.object(r, "_execute_in", execute_in):
+            rec = r._one(*r.pairs[0], 0, lambda rec: None)
+        self.assertEqual(keep.read_text(encoding="utf-8"), "real")
+        self.assertTrue(any(f"remove {Path(rec.trial_dir) / 'workdir'}" in line for line in logs), logs)
+
     def run_one(self, lent: bool):
         """認証の複製を消せない試行を _one で走らせる。戻り値: (出た例外, 記録, ログ, 確定した費用)。"""
         tmp = Path(tempfile.mkdtemp(prefix="he leftover "))

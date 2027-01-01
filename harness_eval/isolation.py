@@ -444,15 +444,15 @@ def _remove_dir(tree: _PinnedTree, path: Path, expected: tuple[int, int] | None 
     return failures or ([Failure(f"remove {path}", _replaced(path))] if kept else [])
 
 
-def remove_tree(path: Path, expected: tuple[int, int] | None = None) -> list[Failure]:
+def remove_tree(path: Path, expected: tuple[int, int] | None = None, *, expected_parent: tuple[int, int] | None = None) -> list[Failure]:
     """path を、親フォルダを足場にして消す。途中で消せないものがあっても残りを消し、権限が原因なら直して消す。残ったら、消せなかった場所と
-    理由を返す。親フォルダがリンクのとき（試行ルートを差し替えられたなど）と、path が expected のフォルダでないときは、消さずに失敗にする。
+    理由を返す。親フォルダがリンクか expected_parent と違うときと、path が expected のフォルダでないときは、消さずに失敗にする。
     残ったかを確かめられないとき（上のフォルダの権限がないなど）も失敗にする。"""
     with ExitStack() as stack:
         try:
             if not _DIR_FD and not _is_link(os.lstat(path.parent)):  # 初回の試行など、消すものがなければ固定できなくてもよい
                 os.lstat(path)
-            tree = stack.enter_context(_open_tree(path.parent))
+            tree = stack.enter_context(_open_tree(path.parent, expected_parent))
         except FileNotFoundError:
             return []
         except OSError as e:
@@ -480,10 +480,17 @@ def _remove_lent(tp: TrialPaths, tree: _PinnedTree, name: str) -> bool:
             if tp.created.get(d, _identity(st)) != _identity(st):
                 raise _replaced(d)
             tree.enter(d.name, st)
+        missing = "複製した認証ファイルがありません（別の場所に移されて残っている可能性があります）"
+        try:
+            st = tree.lstat(name)
+        except FileNotFoundError:
+            raise FileNotFoundError(errno.ENOENT, missing) from None
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ESTALE, "通常ファイルではありません（複製した認証が別の場所に移されて残っている可能性があります）")
         try:
             tree.unlink(name)
         except FileNotFoundError:
-            raise FileNotFoundError(errno.ENOENT, "複製した認証ファイルがありません（別の場所に移されて残っている可能性があります）") from None
+            raise FileNotFoundError(errno.ENOENT, missing) from None
         except OSError:  # 残っていれば、一時ホームの削除の失敗になる
             return False
         return True

@@ -285,6 +285,7 @@ class Runner(JudgePhase):
         self.run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3] + f"-{random.randint(0, 0xff):02x}"
         # 絶対パスにする（エージェントは作業ディレクトリを cwd に起動するため、相対パスだと HOME などがずれる）
         self.run_dir = (Path(out_dir) / self.run_id).resolve()
+        self._trial_roots: dict[Path, tuple[int, int]] = {}  # 判定後の作業フォルダ削除でも、試行開始時のルートと照合する
         opt.cache_dir = Path(opt.cache_dir).resolve()
         self.lock = threading.Lock()
         self.spent = 0.0
@@ -527,6 +528,7 @@ class Runner(JudgePhase):
         adapter = get_adapter(profile.agent, profile)
         tdir = self.run_dir / "trials" / task.id / profile.id / str(trial)
         tp = make_trial_paths(tdir, adapter.config_dirname)
+        self._trial_roots[tp.root] = tp.created[tp.root]
         try:
             rec = self._execute_in(task, profile, trial, key, adapter, tdir, tp)
         except BaseException as e:
@@ -780,7 +782,7 @@ class Runner(JudgePhase):
         return run_steps(steps)
 
     def _remove_workdir(self, path: Path) -> None:
-        for f in remove_tree(path)[:1]:  # 残っても結果には影響しないので、実行は止めずに知らせる
+        for f in remove_tree(path, expected_parent=self._trial_roots[path.parent])[:1]:  # 残っても結果には影響しないので、実行は止めずに知らせる
             self.opt.log(f"  作業フォルダを消しきれません（{f}）")
 
     def _log_progress(self, prefix: str, rec: TrialRecord, *, show_cache: bool = True, cost_label: str | None = None) -> None:
