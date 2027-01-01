@@ -16,7 +16,7 @@ Codex は OS の一時ディレクトリ配下の CODEX_HOME だと補助バイ�
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
 import hashlib
 import json
@@ -34,10 +34,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
 
 from . import credentials
 from .cleanup import Failure, fatal, log_each
+from .problems import _DIR_FD as _REPORT_DIR_FD, _DIR_FLAGS
 from .problems import ENV as PROBLEM_REPORT_ENV
 from .spec import ROUTE_VARS, Profile
 
@@ -188,6 +189,7 @@ class TrialPaths:
     lent: list = field(default_factory=list)  # 複製した認証ファイル（credentials.Lent）。試行のあと release_home で捨てる（書き戻さない）
     report: Any = None  # problem_report: solver を起動する前に開いた報告の経路（problems.Channel）。試行のあと閉じる
     report_off: str | None = None  # problem_report: その試行で報告を無効にした理由（準備の失敗・未対応の環境）
+    created: dict[Path, tuple[int, int]] = field(default_factory=dict)  # 試行の開始時に作ったフォルダの (st_dev, st_ino)。差し替えの検出用
 
 
 def make_trial_paths(root: Path, config_dirname: str) -> TrialPaths:
@@ -200,7 +202,8 @@ def make_trial_paths(root: Path, config_dirname: str) -> TrialPaths:
     tmp = root / "tmp"
     for d in (home, cfg, wd, tmp):
         d.mkdir(parents=True, exist_ok=True)
-    return TrialPaths(root, home, cfg, wd, root / "stdout.jsonl", root / "stderr.txt", tmp)
+    created = {d: _identity(os.lstat(d)) for d in (root, home, cfg)}
+    return TrialPaths(root, home, cfg, wd, root / "stdout.jsonl", root / "stderr.txt", tmp, created=created)
 
 
 def placeholders(tp: TrialPaths, profile: Profile) -> dict[str, str]:
@@ -252,71 +255,274 @@ def copy_credentials(agent: str, tp: TrialPaths) -> None:
         tp.lent.append(lent)
 
 
-def _is_link(p: str) -> bool:
-    """リンクか。Windows の junction（reparse point）も含む（os.path.islink はリンクと見なさない）。"""
-    st = os.lstat(p)
-    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+# 報告先を固定する操作に加え、削除には記述子からの一覧取得・リンク非追従の stat・相対 rmdir が必要。
+_DIR_FD = (_REPORT_DIR_FD and os.listdir in os.supports_fd and os.stat in os.supports_follow_symlinks
+           and os.rmdir in os.supports_dir_fd)
 
 
-def _make_deletable(path: Path) -> None:
-    """path の下を消せる権限にする（リンクはたどらない）。solver が書き込み不可にしたフォルダ（Go のモジュールキャッシュなど）があると、
-    中身を消せない。Windows では読み取り専用のファイルも消せない。"""
-    def allow(p: str) -> bool:
+def _identity(st: os.stat_result) -> tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _is_link(st: os.stat_result) -> bool:
+    """リンクか（st はリンクをたどらずに取る）。Windows の junction などの reparse point も含む（os.path.islink はリンクと見なさない）。"""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _replaced(where: object) -> OSError:
+    return OSError(errno.ESTALE, "試行の開始時・確かめた時のフォルダではありません（差し替えられています）", str(where))
+
+
+class _PinnedTree:
+    """base から下を消すための足場（dir_fd のある環境）。確かめて開いた base の記述子から 1 段ずつ、リンクをたどらずに開いて進み、
+    消す操作はすべて、今開いているフォルダからの相対で行う。途中のパスを差し替えられても、その先には届かない。
+    開くのは base と今のフォルダだけ（戻るときは .. を開き、来たフォルダだと確かめる）なので、深さに限りがない。"""
+
+    def __init__(self, base: Path, expected: tuple[int, int] | None) -> None:
+        self.base = self.fd = os.open(base, _DIR_FLAGS)
+        self.above = [os.fstat(self.base)]  # base から今のフォルダまで
+        if expected not in (None, _identity(self.above[0])):
+            self.close()
+            raise _replaced(base)
+
+    def close(self) -> None:
+        self.reset()
+        self._close(self.base)
+
+    def reset(self) -> None:
+        """base に戻る。"""
+        self._move(self.base)
+        del self.above[1:]
+
+    @staticmethod
+    def _close(fd: int) -> None:
         try:
-            if _is_link(p):
-                return False
-            os.chmod(p, stat.S_IRWXU)
-        except OSError:
-            pass  # 直せなければ、次の削除の失敗として残る
-        return True
+            os.close(fd)
+        except OSError:  # 読み取り専用のフォルダの記述子なので、閉じる失敗は消した結果に影響しない
+            pass
 
-    if not allow(str(path)):
-        return
-    for d, dirs, files in os.walk(path):  # 上から順に、フォルダは中を読む前に直す
-        dirs[:] = [name for name in dirs if allow(os.path.join(d, name))]
-        for name in files if os.name == "nt" else ():
-            allow(os.path.join(d, name))
+    def _move(self, fd: int) -> None:
+        old, self.fd = self.fd, fd
+        if old not in (self.base, fd):
+            self._close(old)
+
+    def names(self) -> list[str]:
+        return os.listdir(self.fd)
+
+    def lstat(self, name: str) -> os.stat_result:
+        return os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+
+    def enter(self, name: str, st: os.stat_result) -> None:
+        """今のフォルダの中の、st のフォルダ name に入る。solver が権限をなくしていたら直す。"""
+        try:
+            fd = os.open(name, _DIR_FLAGS, dir_fd=self.fd)
+        except PermissionError as e:
+            try:
+                self._unlock(name, st)
+            except (OSError, NotImplementedError):
+                raise e from None
+            fd = os.open(name, _DIR_FLAGS, dir_fd=self.fd)
+        try:
+            now = os.fstat(fd)
+            if _identity(now) != _identity(st):
+                raise _replaced(name)
+            if now.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+                try:
+                    os.chmod(fd, stat.S_IRWXU)
+                except OSError:
+                    pass  # 直せなければ（他人のものなど）、中を消すときの失敗として残る
+            os.stat(".", dir_fd=fd)  # 中をたどれないフォルダ（.. も開けず、戻れなくなる）には入らない
+        except BaseException:
+            self._close(fd)
+            raise
+        self._move(fd)
+        self.above.append(now)
+
+    def _unlock(self, name: str, st: os.stat_result) -> None:
+        """開けないフォルダ name を開ける権限にする。名前を指定した chmod はリンクをたどるので、たどらない方法だけを使う。"""
+        if not sys.platform.startswith("linux"):
+            os.chmod(name, stat.S_IRWXU, dir_fd=self.fd, follow_symlinks=False)
+            return
+        fd = os.open(name, os.O_PATH | _DIR_FLAGS, dir_fd=self.fd)  # O_PATH は権限がなくても開ける。fchmod はできないので /proc を通す
+        try:
+            if _identity(os.fstat(fd)) != _identity(st):
+                raise _replaced(name)
+            os.chmod(f"/proc/self/fd/{fd}", stat.S_IRWXU)
+        finally:
+            self._close(fd)
+
+    def leave(self) -> None:
+        """1 つ上のフォルダに戻る。今のフォルダが別の場所へ移されていたら OSError。"""
+        up = self.above[-2]
+        fd = self.base if len(self.above) == 2 else os.open("..", _DIR_FLAGS, dir_fd=self.fd)
+        if fd != self.base and _identity(os.fstat(fd)) != _identity(up):
+            self._close(fd)
+            raise _replaced("..")
+        self._move(fd)
+        self.above.pop()
+
+    def unlink(self, name: str) -> None:
+        os.unlink(name, dir_fd=self.fd)
+
+    def rmdir(self, name: str, st: os.stat_result) -> None:
+        if _identity(self.lstat(name)) != _identity(st):
+            raise _replaced(name)
+        os.rmdir(name, dir_fd=self.fd)
 
 
-def remove_tree(path: Path) -> list[Failure]:
-    """path を消す。途中で消せないものがあっても残りを消し、権限が原因なら直してもう一度消す。それでも残ったら、消せなかった場所と理由を返す。"""
+@contextmanager
+def _open_tree(base: Path, expected: tuple[int, int] | None = None) -> Iterator[_PinnedTree]:
+    """base（リンクなら OSError。expected を渡せば、それと違うときも）の中を消すための足場。"""
+    if not _DIR_FD:
+        raise OSError(errno.ENOSYS, "dir_fd でフォルダを固定できないため、安全に削除できません", str(base))
+    tree = _PinnedTree(base, expected)
+    try:
+        yield tree
+    finally:
+        tree.close()
+
+
+def _remove_pass(tree: _PinnedTree, path: Path, expected: tuple[int, int] | None, kept: set[tuple[int, int]]) -> list[Failure]:
+    """tree の base の直下のフォルダ path を中身ごと消す。消せないものがあっても残りを消し、失敗を返す（深いものから順）。
+    フォルダを消せたら kept から除く。再帰しない（深いフォルダで RecursionError にしない）。"""
     failures: list[Failure] = []
+    inside: list[tuple[str, os.stat_result]] = []  # base から今のフォルダまでに入ったフォルダ
+    todo = [[path.name]]  # 各段の、まだ見ていない名前
 
-    def failed(_func, where, exc) -> None:
-        failures.append(Failure(f"remove {where}", exc if isinstance(exc, OSError) else exc[1]))  # onerror は (型, 例外, traceback) を渡す
+    def failed(depth: int, name: str, error: OSError) -> None:  # 利用者が消せるよう、場所の全体を出す
+        failures.append(Failure(f"remove {path.parent.joinpath(*(x for x, _ in inside[:depth]), name)}", error))
 
-    handler: dict[str, Any] = {"onexc" if sys.version_info >= (3, 12) else "onerror": failed}
-    for retry in (False, True):
-        if not os.path.lexists(path):
-            return []
-        failures.clear()
+    while todo[-1] or inside:
+        depth = len(inside)
+        if todo[-1]:
+            name = todo[-1].pop()
+            try:
+                st = tree.lstat(name)
+                if not inside and expected not in (None, _identity(st)):
+                    raise _replaced(path)
+                if stat.S_ISDIR(st.st_mode) and not _is_link(st):
+                    tree.enter(name, st)
+                    inside.append((name, st))
+                    todo.append([])
+                    todo[-1] = tree.names()
+                elif not inside:
+                    raise NotADirectoryError(errno.ENOTDIR, "フォルダではありません（リンクなどに差し替えられています）", str(path))
+                else:
+                    tree.unlink(name)
+            except FileNotFoundError:  # もうない
+                pass
+            except OSError as e:
+                failed(depth, name, e)
+            continue
+        todo.pop()
+        name, st = inside.pop()
         try:
-            if retry:
-                _make_deletable(path)
-            shutil.rmtree(path, **handler)
-        except RecursionError as e:  # 3.12 までの rmtree は再帰なので、とても深いフォルダで出る（OSError ではなく handler に渡らない）
-            failures.append(Failure(f"remove {path}", e))
-    return (failures or [Failure(f"remove {path}", OSError(errno.ENOTEMPTY, "消したあとも残っています"))]) if os.path.lexists(path) else []
+            tree.leave()
+        except OSError as e:
+            failed(depth - 1, name, e)
+            break  # 今いる場所が分からないので、ここでやめる
+        try:
+            tree.rmdir(name, st)
+            kept.discard(_identity(st))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            failed(depth - 1, name, e)
+    tree.reset()
+    return failures
+
+
+def _remove_dir(tree: _PinnedTree, path: Path, expected: tuple[int, int] | None = None,
+                must: Iterable[tuple[int, int]] = ()) -> list[Failure]:
+    """tree の base の直下のフォルダ path を消す（なければ何もしない）。失敗したら 1 回だけやり直す（途中で増えたファイルなど）。
+    差し替えを見つけたときは、やり直して成功に見せない。expected は path が同じフォルダのままかの確認用。must のフォルダを消して
+    いなければ、どこかへ移されて残りうるので失敗にする。"""
+    kept = set(must)
+    failures = _remove_pass(tree, path, expected, kept)
+    if failures and not any(isinstance(f.error, OSError) and f.error.errno == errno.ESTALE for f in failures):
+        failures = _remove_pass(tree, path, expected, kept)
+    return failures or ([Failure(f"remove {path}", _replaced(path))] if kept else [])
+
+
+def remove_tree(path: Path, expected: tuple[int, int] | None = None) -> list[Failure]:
+    """path を、親フォルダを足場にして消す。途中で消せないものがあっても残りを消し、権限が原因なら直して消す。残ったら、消せなかった場所と
+    理由を返す。親フォルダがリンクのとき（試行ルートを差し替えられたなど）と、path が expected のフォルダでないときは、消さずに失敗にする。
+    残ったかを確かめられないとき（上のフォルダの権限がないなど）も失敗にする。"""
+    with ExitStack() as stack:
+        try:
+            if not _DIR_FD and not _is_link(os.lstat(path.parent)):  # 初回の試行など、消すものがなければ固定できなくてもよい
+                os.lstat(path)
+            tree = stack.enter_context(_open_tree(path.parent))
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            return [Failure(f"remove {path}", e)]
+        if expected is None:  # 速い rmtree で消してから、残ったもの（権限のないフォルダ・深いフォルダ）を _remove_dir で消す
+            try:
+                shutil.rmtree(path.name, ignore_errors=True, dir_fd=tree.fd)
+            except TypeError as e:  # Python 3.10 は dir_fd 未対応。パスでは呼び直さず、固定した足場だけを使う
+                if "unexpected keyword argument 'dir_fd'" not in str(e):
+                    raise
+            except NotImplementedError:  # dir_fd が引数にあっても使えない環境
+                pass
+            except RecursionError:  # 3.12 までの rmtree は再帰なので、とても深いフォルダで出る
+                pass
+        return _remove_dir(tree, path, expected)
+
+
+def _remove_lent(tp: TrialPaths, tree: _PinnedTree, name: str) -> bool:
+    """設定フォルダに複製した認証ファイル name を先に消す。戻り値は、試行の開始時に作った設定フォルダの中から消せたか。試行ルート（tree の
+    base）から 1 段ずつ、試行の開始時に作ったフォルダだと確かめながら入る。違う・ない・確かめられないときは、複製が別の場所に残りうるので
+    OSError を出す。install 後の不在も、削除と移動を区別できない。"""
+    try:
+        for d in (tp.home, tp.config_dir):
+            st = tree.lstat(d.name)
+            if tp.created.get(d, _identity(st)) != _identity(st):
+                raise _replaced(d)
+            tree.enter(d.name, st)
+        try:
+            tree.unlink(name)
+        except FileNotFoundError:
+            raise FileNotFoundError(errno.ENOENT, "複製した認証ファイルがありません（別の場所に移されて残っている可能性があります）") from None
+        except OSError:  # 残っていれば、一時ホームの削除の失敗になる
+            return False
+        return True
+    finally:
+        tree.reset()
 
 
 def release_home(tp: TrialPaths, log: Callable[[str], object] | None = None) -> list[Failure]:
     """試行の一時ホームと一時フォルダを消す。複製した認証は捨てるだけ（本物へは書き戻さない。solver が書ける複製を本物へ戻すと、
     solver が本物のログインを書き換えられるため）。消せずに残ったとき、認証を複製した試行なら失敗を返し（複製が残りうる。solver は
-    名前を変えられるので、元の名前の有無では判断しない）、そうでなければログに残すだけにする（結果には影響しない）。"""
+    名前を変えられるので、元の名前の有無では判断しない）、そうでなければログに残すだけにする（結果には影響しない。log がなければ
+    モジュールのロガーに出す）。試行ルートが差し替えられていたら何も消さない。一時ホーム・設定フォルダが差し替えられていたり、複製が
+    元の場所になかったりしたら、複製が別の場所に残りうるので失敗にする。"""
     lent, tp.lent = tp.lent, []
-    for x in lent:  # 木の途中で削除が止まっても残らないよう、複製した認証は先に消す（失敗は下の remove_tree の失敗になる）
-        try:
-            real = os.path.join(os.path.realpath(tp.root), os.path.relpath(x.dst.parent, tp.root))
-            if os.path.realpath(x.dst.parent) == real:  # 途中のフォルダをリンクに差し替えられていたら、その先（本物の認証など）は消さない
-                os.unlink(x.dst)
-        except (OSError, ValueError):
-            pass
-    failures = [f for d in (tp.home, tp.tmp) if d is not None for f in remove_tree(d)[:1]]
+    try:
+        with _open_tree(tp.root, tp.created.get(tp.root)) as tree:
+            failures = _remove_home(tp, tree, lent)
+    except OSError as e:
+        gone = isinstance(e, FileNotFoundError) and not lent  # 試行ルートごと、もうない
+        failures = [] if gone else [Failure(f"remove {tp.home}", e)]
     if lent:
         return failures
-    if log is not None:
-        _tell(failures, log, "  一時ホームを消しきれません（{}）")
+    _tell(failures, log or logging.getLogger(__name__).warning, "  一時ホームを消しきれません（{}）")
     return []
+
+
+def _remove_home(tp: TrialPaths, tree: _PinnedTree, lent: list) -> list[Failure]:
+    """release_home の本体。試行ルート（tree の base）の中の一時ホームと一時フォルダを消し、失敗をそれぞれ 1 件まで返す。"""
+    moved: list[Failure] = []
+    deleted = True
+    for x in lent:  # 木の途中で削除が止まっても残らないよう、複製した認証は先に消す
+        try:
+            deleted = _remove_lent(tp, tree, x.dst.name) and deleted
+        except OSError as e:
+            moved.append(Failure(f"remove {x.dst}", e))
+    # 先に消せていなければ、複製のあったフォルダそのものを消せたことを確かめる
+    must = [] if deleted else [tp.created[d] for d in (tp.home, tp.config_dir) if d in tp.created]
+    failures = (moved + _remove_dir(tree, tp.home, must=must))[:1]
+    return failures + (_remove_dir(tree, tp.tmp)[:1] if tp.tmp is not None else [])
 
 
 def _tell(failures: list[Failure], log: Callable[[str], object], message: str) -> None:
@@ -331,7 +537,7 @@ def discard_home(tp: TrialPaths, log: Callable[[str], object]) -> None:
     try:
         _tell(release_home(tp, log), log, "警告: 複製した認証ファイルが残っている可能性があります。確かめて消してください（{}）")
     finally:
-        remove_tree(tp.root)
+        remove_tree(tp.root, tp.created.get(tp.root))
 
 
 # ---------------------------------------------------------------- 隔離（bubblewrap）
@@ -582,10 +788,17 @@ def open_new(path: Path, mode: str = "wb"):
 
 def clear_path(path: Path) -> None:
     """solver が置いたかもしれないリンク・特殊ファイル・フォルダを、リンクの先に触れずに取り除く。"""
-    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
-        os.unlink(path)
-    elif os.path.isdir(path):
-        shutil.rmtree(path, ignore_errors=True)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    with _open_tree(path.parent) as tree:
+        if stat.S_ISDIR(st.st_mode) and not _is_link(st):
+            failures = _remove_dir(tree, path, expected=_identity(st))
+            if failures:
+                raise failures[0].error
+        else:
+            tree.unlink(path.name)
 
 
 def replace_text(path: Path, text: str) -> None:

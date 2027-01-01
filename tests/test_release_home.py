@@ -3,21 +3,62 @@ import errno
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Callable, Iterator
 from unittest import mock
 
 from harness_eval import isolation, problems, runner
 from harness_eval.credentials import Lent
 from harness_eval.spec import load_profile, load_tasks
+from fd_helpers import fd_count
 from test_cleanup_paths import EX, POSIX_FD, profile_file
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 
 AUTH = ".credentials.json"
 
 
+@contextmanager
+def few_files() -> Iterator[None]:
+    """開けるファイルの数の上限を下げる（1 段ごとに開いたままにすると、深いフォルダで足りなくなる）。"""
+    if resource is None:
+        yield
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def before_deleting(name: str, action: Callable[[], object]):
+    """名前が name のファイルを消す・改名する直前に action を呼ぶ（例外を出せば消せない）。"""
+    def hook(real):
+        def call(path, *a, **k):
+            if Path(os.fsdecode(path)).name == name:
+                action()
+            return real(path, *a, **k)
+        return call
+    return mock.patch.multiple(os, unlink=hook(os.unlink), rename=hook(os.rename))
+
+
 class RemoveTree(unittest.TestCase):
+    pinned = isolation._DIR_FD  # フォルダを記述子で固定して消す方式か
+    depth = 3000 if pinned else 50
+    swap_points = ("open", "stat", "lstat", "listdir", "unlink", "rename", "rmdir", "chmod")  # 消す操作の直前も含む
+
     def setUp(self):
+        patch = mock.patch.object(isolation, "_DIR_FD", self.pinned)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.tmp = Path(tempfile.mkdtemp(prefix="he release "))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.tp = isolation.make_trial_paths(self.tmp / "t", ".claude")
@@ -30,37 +71,47 @@ class RemoveTree(unittest.TestCase):
         self.tp.lent.append(Lent("claude_code", self.tmp / "src", self.auth, ""))
 
     def undeletable(self, name: str, error: OSError):
-        """名前が name のファイルだけ、os.unlink が失敗する。"""
-        real = os.unlink
+        return before_deleting(name, mock.Mock(side_effect=error))
 
-        def unlink(path, *a, **k):
-            if Path(os.fsdecode(path)).name == name:
-                raise error
-            return real(path, *a, **k)
-        return mock.patch.object(os, "unlink", unlink)
+    def check_release(self) -> None:
+        """固定できれば削除成功、できなければ削除せず、認証の有無に応じて失敗を返すかログに残す。"""
+        lent = bool(self.tp.lent)
+        self.logs.clear()
+        left = isolation.release_home(self.tp, self.logs.append)
+        if self.pinned:
+            self.assertEqual((left, self.logs), ([], []))
+            self.assertFalse(self.tp.home.exists() or self.tp.tmp.exists())
+        else:
+            self.assertEqual((len(left), len(self.logs)), (1, 0) if lent else (0, 1))
+            self.assertIn("dir_fd", str((left or self.logs)[0]))
+            self.assertTrue(self.tp.home.exists() and self.tp.tmp.exists())
+        self.assertEqual(self.tp.lent, [])
 
     def test_everything_is_removed(self):
         self.lend()
-        self.assertEqual(isolation.release_home(self.tp, self.logs.append), [])
-        self.assertFalse(self.tp.home.exists() or self.tp.tmp.exists())
-        self.assertEqual((self.tp.lent, self.logs), ([], []))
-        self.assertEqual(isolation.release_home(self.tp, self.logs.append), [])  # もうなくても失敗にしない
+        self.check_release()
+        self.assertEqual(self.auth.exists(), not self.pinned)
+        self.check_release()  # もうなくても失敗にしない
 
     def test_leftover_credentials_are_returned_as_a_failure(self):
         """複製した認証ファイルを消せなければ失敗を返す。ほかのファイルは消す。"""
         self.lend()
         with self.undeletable(AUTH, PermissionError(errno.EACCES, "denied")):
             (failure,) = isolation.release_home(self.tp, self.logs.append)
-        self.assertEqual(failure.step, f"remove {self.auth}")  # 利用者が消せるよう、場所の全体を出す
-        self.assertIsInstance(failure.error, PermissionError)
+        self.assertEqual(failure.step, f"remove {self.auth if self.pinned else self.tp.home}")
+        if self.pinned:
+            self.assertIsInstance(failure.error, PermissionError)
+        else:
+            self.assertIn("dir_fd", str(failure.error))
         self.assertTrue(self.auth.exists())
-        self.assertFalse((self.tp.home / "other.txt").exists() or self.tp.tmp.exists())
+        self.assertEqual((self.tp.home / "other.txt").exists(), not self.pinned)
+        self.assertEqual(self.tp.tmp.exists(), not self.pinned)
 
     def test_leftover_without_credentials_is_only_logged(self):
         with self.undeletable("other.txt", PermissionError(errno.EACCES, "denied")):
             self.assertEqual(isolation.release_home(self.tp, self.logs.append), [])
         self.assertEqual(len(self.logs), 1)
-        self.assertIn("denied", self.logs[0])
+        self.assertIn("denied" if self.pinned else "dir_fd", self.logs[0])
         with self.undeletable("other.txt", PermissionError(errno.EACCES, "denied")):  # ログの失敗は、呼び出し側の結果を失わせない
             self.assertEqual(isolation.release_home(self.tp, mock.Mock(side_effect=OSError(errno.ENOSPC, "full"))), [])
 
@@ -90,6 +141,358 @@ class RemoveTree(unittest.TestCase):
         isolation.release_home(self.tp, self.logs.append)
         self.assertEqual((real / AUTH).read_text(encoding="utf-8"), "real")
 
+    def link(self, where: Path, target: Path) -> None:
+        try:
+            where.symlink_to(target, target_is_directory=True)
+        except OSError:
+            self.skipTest("リンクを作れない環境")
+
+    def external(self) -> Path:
+        """試行と同じ名前のフォルダを持つ、試行の外のフォルダ。"""
+        outside = self.tmp / "outside"
+        for name in ("home/.claude", "tmp"):
+            (outside / name).mkdir(parents=True)
+            (outside / name / AUTH).write_text("real", encoding="utf-8")
+        return outside
+
+    def assert_untouched(self, outside: Path) -> None:
+        for name in ("home/.claude", "tmp"):
+            self.assertEqual((outside / name / AUTH).read_text(encoding="utf-8"), "real")
+
+    def test_a_trial_root_replaced_by_a_link_is_not_followed(self):
+        """試行ルートを外のフォルダへのリンクに差し替えられても、外の home/・tmp/ は消さず、失敗にする（PR #45 レビュー r1）。"""
+        outside, moved = self.external(), self.tmp / "moved"
+        self.tp.root.rename(moved)
+        self.link(self.tp.root, outside)
+        for lent in (True, False):
+            with self.subTest(lent=lent):
+                if lent:
+                    self.lend()
+                left = isolation.release_home(self.tp, self.logs.append)
+                self.assertEqual(bool(left), lent)
+                self.assert_untouched(outside)
+        self.assertTrue(self.logs)  # 認証を複製していなくても、消せなかったことはログに残す
+        self.lend()
+        isolation.discard_home(self.tp, self.logs.append)
+        self.assert_untouched(outside)
+        self.assertTrue((moved / "home" / ".claude" / AUTH).exists())
+
+    def swap_before(self, k: int, folder: Path, target: Path, moved: Path):
+        """k 回目のファイル操作の直前に、folder を moved へ移して target へのリンクに差し替える。戻り値: (patch, 差し替えたか)。"""
+        count, done = [0], []
+
+        def hook(real):
+            def call(*a, **kw):
+                count[0] += 1
+                if count[0] == k:
+                    folder.rename(moved)
+                    done.append(True)
+                    self.link(folder, target)
+                return real(*a, **kw)
+            return call
+        fake = {name: hook(getattr(os, name)) for name in self.swap_points}
+        return mock.patch.multiple(os, **fake), done
+
+    def test_a_folder_swapped_at_any_moment_is_not_followed(self):
+        """どのファイル操作の直前に試行ルート・一時ホーム・設定フォルダを外へのリンクに差し替えられても、外のファイルを消さない。
+        複製した認証が移動先に残ったら失敗にする（PR #45 レビュー r2）。"""
+        outside = self.external()
+        for which, target in (("root", outside), ("home", outside / "home"), ("config_dir", outside / "home" / ".claude")):
+            for k in range(1, 1000):
+                with self.subTest(which=which, k=k):
+                    self.tp = isolation.make_trial_paths(self.tmp / f"{which}{k}", ".claude")
+                    self.auth = self.tp.config_dir / AUTH
+                    self.auth.write_text("{}", encoding="utf-8")
+                    self.lend()
+                    moved = self.tmp / f"moved-{which}{k}"
+                    patch, done = self.swap_before(k, getattr(self.tp, which), target, moved)
+                    with patch:
+                        left = isolation.release_home(self.tp, self.logs.append)
+                    self.assert_untouched(outside)
+                    self.assertTrue(left or not list(moved.rglob(AUTH)), "認証が残ったのに成功にした")
+                if not done:  # すべての操作を試した
+                    break
+            if self.pinned:
+                self.assertGreater(k, 5)
+            else:
+                self.assertEqual(k, 1)  # 最初のファイル操作より前に拒否する
+                self.assertTrue(left)
+                self.assertTrue(self.auth.exists())
+
+    def test_a_trial_root_replaced_right_before_the_removal_is_not_followed(self):
+        """試行ルートを確かめたあと、消す直前に外へのリンクに差し替えられても、外には触れない。記述子で固定できる環境では、
+        確かめたフォルダのほうを消す（PR #45 レビュー r2）。"""
+        outside, moved, real = self.external(), self.tmp / "moved", os.listdir
+
+        def listdir(path):
+            if not moved.exists():
+                self.tp.root.rename(moved)
+                self.link(self.tp.root, outside)
+            return real(path)
+
+        self.lend()
+        with mock.patch.object(os, "listdir", listdir):
+            left = isolation.release_home(self.tp, self.logs.append)
+        self.assertEqual(moved.exists(), self.pinned)
+        self.assert_untouched(outside)
+        self.assertEqual(bool(left), not self.pinned)
+        root = moved if self.pinned else self.tp.root
+        self.assertEqual((root / "home").exists(), not self.pinned)
+        self.assertEqual((root / "tmp").exists(), not self.pinned)
+
+    def test_a_trial_root_replaced_by_another_folder_is_not_emptied(self):
+        """リンクではなく別の本物のフォルダに差し替えられていても、試行の開始時に作ったものでなければ消さない。"""
+        outside = self.external()
+        self.tp.root.rename(self.tmp / "moved")
+        outside.rename(self.tp.root)
+        self.lend()
+        self.assertTrue(isolation.release_home(self.tp, self.logs.append))
+        self.lend()
+        isolation.discard_home(self.tp, self.logs.append)
+        self.assert_untouched(self.tp.root)
+
+    @unittest.skipIf(os.name == "nt", "POSIX の権限")
+    def test_a_folder_whose_permissions_cannot_be_changed_is_still_removed(self):
+        """権限を直せない（他人のものなど）フォルダでも、空で読めるなら消す。"""
+        (self.tp.home / "foreign").mkdir(mode=0o555)
+        self.lend()
+        with mock.patch.object(os, "chmod", side_effect=PermissionError(errno.EPERM, "not owner")):
+            self.check_release()
+        self.assertEqual((self.tp.home / "foreign").exists(), not self.pinned)
+
+    @unittest.skipIf(os.name == "nt", "削除の途中のフォルダの名前を変えられない環境")
+    def test_a_trial_root_replaced_before_the_retry_is_not_followed(self):
+        """1 回目の削除が失敗したあと、権限を直してもう一度消す前に試行ルートを差し替えられても、外のフォルダには触れない。"""
+        outside, moved = self.external(), self.tmp / "moved"
+
+        def swap_and_fail():
+            if not moved.exists():
+                self.tp.root.rename(moved)
+                self.link(self.tp.root, outside)
+            raise PermissionError(errno.EACCES, "denied")
+
+        self.lend()
+        with before_deleting("other.txt", swap_and_fail):
+            self.assertTrue(isolation.release_home(self.tp, self.logs.append))
+        self.assertEqual(moved.exists(), self.pinned)
+        root = moved if self.pinned else self.tp.root
+        self.assertEqual((root / "home" / ".claude" / AUTH).exists(), not self.pinned)
+        self.assert_untouched(outside)
+
+    def test_a_config_dir_swapped_right_before_the_unlink_is_not_followed(self):
+        """検査のあと、消す直前に設定フォルダを本物へのリンクに差し替えられても、本物は消さない（PR #45 レビュー r1・再設計 r1）。
+        記述子で固定できる環境では複製のほうを消し、できない環境では失敗にする。"""
+        outside, moved = self.external(), self.tmp / "moved"
+
+        def swap():
+            if not moved.exists():
+                self.tp.config_dir.rename(moved)
+                self.link(self.tp.config_dir, outside / "home" / ".claude")
+
+        self.lend()
+        with before_deleting(AUTH, swap):
+            left = isolation.release_home(self.tp, self.logs.append)
+        self.assertEqual(moved.exists(), self.pinned)
+        self.assert_untouched(outside)
+        self.assertEqual(bool(left), not self.pinned)
+        self.assertFalse((moved / AUTH).exists())
+        self.assertEqual(self.auth.exists(), not self.pinned)
+
+    def test_a_workdir_behind_a_replaced_trial_root_is_not_removed(self):
+        """--keep none の作業フォルダの削除でも、試行ルートを外へのリンクに差し替えられていたら、外の workdir には触れず失敗にする
+        （PR #45 再設計 r1）。"""
+        outside = self.tmp / "outside"
+        locked = outside / "workdir" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "keep.txt").write_text("real", encoding="utf-8")
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        mode = locked.stat().st_mode
+        self.tp.root.rename(self.tmp / "moved")
+        self.link(self.tp.root, outside)
+        self.assertEqual(len(isolation.remove_tree(self.tp.workdir)), 1)
+        self.assertEqual((locked / "keep.txt").read_text(encoding="utf-8"), "real")
+        self.assertEqual(locked.stat().st_mode, mode)
+
+    def test_a_trial_root_swapped_right_before_the_workdir_removal_is_not_followed(self):
+        """親を確かめたあと、rmtree の直前に試行ルートを差し替えられても、外の workdir は消さない。"""
+        outside, moved, real = self.tmp / "outside", self.tmp / "moved", shutil.rmtree
+        (outside / "workdir").mkdir(parents=True)
+
+        def rmtree(*a, **k):
+            self.assertIsNotNone(k.get("dir_fd"))
+            self.tp.root.rename(moved)
+            self.link(self.tp.root, outside)
+            return real(*a, **k)
+
+        with mock.patch.object(shutil, "rmtree", rmtree):
+            left = isolation.remove_tree(self.tp.workdir)
+        self.assertEqual(bool(left), not self.pinned)
+        self.assertTrue((outside / "workdir").exists())
+        self.assertEqual(moved.exists(), self.pinned)
+        self.assertEqual(self.tp.root.is_symlink(), self.pinned)
+        self.assertTrue(self.tp.workdir.is_dir())
+        self.assertFalse((moved / "workdir").exists())
+
+    def test_a_leftover_without_a_log_argument_goes_to_the_module_logger(self):
+        """log を渡さず、認証も複製していないときも、消せなかったことを見えなくしない（PR #45 再設計 r1）。"""
+        with self.undeletable("other.txt", PermissionError(errno.EACCES, "denied")), \
+                self.assertLogs("harness_eval.isolation", "WARNING") as logs:
+            self.assertEqual(isolation.release_home(self.tp), [])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("denied" if self.pinned else "dir_fd", logs.output[0])
+
+    def test_a_credential_moved_out_of_the_home_is_a_failure(self):
+        """複製した認証ファイルだけを一時ホームの外へ移されたら、一時ホームを消せても失敗にする（PR #45 再設計 r1）。"""
+        self.lend()
+        stray = self.tp.workdir / "x"
+        self.auth.rename(stray)
+        (failure,) = isolation.release_home(self.tp, self.logs.append)
+        self.assertEqual(failure.step, f"remove {self.auth if self.pinned else self.tp.home}")
+        self.assertTrue(stray.exists())
+        self.assertEqual(self.tp.home.exists(), not self.pinned)
+        self.assertEqual(self.tp.tmp.exists(), not self.pinned)
+        self.check_release()
+
+    def test_workdir_removal_without_rmtree_dir_fd_never_follows_a_swap(self):
+        """親の確認後に試行ルートを差し替える。Python 3.10 の rmtree にはパスで渡さない。"""
+        outside, moved = self.tmp / "outside", self.tmp / "moved"
+        real = outside / "workdir" / "keep.txt"
+        real.parent.mkdir(parents=True)
+        real.write_text("real", encoding="utf-8")
+        (self.tp.workdir / "trial.txt").touch()
+        rmtree, stat_at = shutil.rmtree, os.stat
+
+        def swap():
+            if not moved.exists():
+                self.tp.root.rename(moved)
+                self.link(self.tp.root, outside)
+
+        def by_path(path, ignore_errors=False, onerror=None):
+            swap()
+            return rmtree(path, ignore_errors=ignore_errors)
+
+        def stat_after_swap(path, *a, **k):
+            if path == "workdir" and k.get("dir_fd") is not None:
+                swap()
+            return stat_at(path, *a, **k)
+
+        with mock.patch.object(shutil, "rmtree", by_path), mock.patch.object(os, "stat", stat_after_swap), \
+                mock.patch.object(isolation, "sys", version_info=(3, 10), platform=sys.platform):
+            left = isolation.remove_tree(self.tp.workdir)
+        self.assertEqual(real.read_text(encoding="utf-8"), "real")
+        if self.pinned:
+            self.assertTrue(moved.exists())
+            self.assertFalse((moved / "workdir").exists())
+            self.assertEqual(left, [])
+        else:
+            self.assertTrue(left)
+            self.assertTrue((self.tp.workdir / "trial.txt").exists())
+
+    def test_a_credential_moved_by_install_is_a_failure(self):
+        self.lend()
+        stray = self.tp.workdir / "moved"
+        profile = mock.Mock(install=[{"run": "move"}], base_dir=self.tmp)
+
+        def move(*a, **k):
+            self.auth.rename(stray)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(isolation.subprocess, "run", move):
+            isolation.run_install(profile, self.tp, {})
+        (failure,) = isolation.release_home(self.tp, self.logs.append)
+        self.assertEqual(stray.read_text(encoding="utf-8"), "{}")
+        self.assertEqual(failure.step, f"remove {self.auth if self.pinned else self.tp.home}")
+        if self.pinned:
+            self.assertIsInstance(failure.error, FileNotFoundError)
+            self.assertIn("移されて", str(failure.error))
+
+    def test_a_credential_removed_by_install_is_a_failure(self):
+        """install が成功しても失敗しても、削除と移動は区別できない。"""
+        profile = mock.Mock(install=[{"run": "remove"}], base_dir=self.tmp)
+        for code in (0, 3):
+            with self.subTest(code=code):
+                self.tp = isolation.make_trial_paths(self.tmp / f"install-{code}", ".claude")
+                self.auth = self.tp.config_dir / AUTH
+                self.auth.write_text("{}", encoding="utf-8")
+                self.lend()
+                done = mock.Mock(returncode=code, stderr="")
+                with mock.patch.object(isolation.subprocess, "run", side_effect=lambda *a, done=done, **k: self.auth.unlink() or done), \
+                        mock.patch.object(isolation, "placeholders", return_value={}):
+                    if code:
+                        with self.assertRaises(RuntimeError):
+                            isolation.run_install(profile, self.tp, {})
+                    else:
+                        isolation.run_install(profile, self.tp, {})
+                (failure,) = isolation.release_home(self.tp, self.logs.append)
+                self.assertEqual(failure.step, f"remove {self.auth if self.pinned else self.tp.home}")
+                self.assertEqual(self.tp.home.exists(), not self.pinned)
+
+    def test_credentials_are_not_deleted_by_path_first_when_directories_cannot_be_pinned(self):
+        """固定できなければ、複製を先に消す操作も木を消す操作も行わない。"""
+        self.lend()
+        with mock.patch.object(os, "unlink", side_effect=AssertionError("先に消した")) as unlink:
+            if self.pinned:
+                with isolation._open_tree(self.tp.root) as tree, self.assertRaises(AssertionError):
+                    isolation._remove_lent(self.tp, tree, AUTH)
+                self.assertIsNotNone(unlink.call_args.kwargs["dir_fd"])
+            else:
+                with self.assertRaisesRegex(OSError, "dir_fd"), isolation._open_tree(self.tp.root):
+                    self.fail("固定できないのに削除に進んだ")
+        self.assertEqual(unlink.called, self.pinned)
+        self.assertTrue(self.auth.exists())
+        self.check_release()
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "権限で参照が失敗しない環境（Windows・root）")
+    def test_an_unreadable_home_or_config_dir_is_removed_without_a_failure(self):
+        """solver が一時ホーム・設定フォルダそのものの権限をなくしても、直して消せたら失敗にしない（PR #45 レビュー r2）。"""
+        for name in ("home", "config_dir"):
+            for mode in (0, 0o300, 0o500, 0o600):
+                with self.subTest(name=name, mode=oct(mode)):
+                    self.tp = isolation.make_trial_paths(self.tmp / f"{name}-{mode}", ".claude")
+                    self.auth = self.tp.config_dir / AUTH
+                    self.auth.write_text("{}", encoding="utf-8")
+                    self.lend()
+                    folder = getattr(self.tp, name)
+                    folder.chmod(mode)
+                    if not self.pinned:
+                        self.addCleanup(folder.chmod, 0o700)
+                    self.check_release()
+                    if not self.pinned:
+                        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), mode)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "権限で参照が失敗しない環境（Windows・root）")
+    def test_an_inaccessible_trial_root_is_a_failure(self):
+        """試行ルートの検索権限がなく、一時ホームの有無を確かめられないときは、消えたと見なさない（PR #45 レビュー r1）。"""
+        self.lend()
+        self.addCleanup(self.tp.root.chmod, 0o700)
+        self.tp.root.chmod(0)
+        left = isolation.release_home(self.tp, self.logs.append)
+        self.tp.root.chmod(0o700)
+        self.assertTrue(left)
+        if self.pinned:
+            self.assertIsInstance(left[0].error, PermissionError)
+        else:
+            self.assertIn("dir_fd", str(left[0].error))
+        self.assertTrue(self.auth.exists())
+
+    def test_a_moved_home_or_config_dir_is_a_failure(self):
+        """一時ホーム・設定フォルダを別の場所に移されたら（空のフォルダを作り直しても、なくしたままでも）、複製した認証が移動先に
+        残りうるので失敗にする（PR #45 レビュー r1）。"""
+        for name in ("home", "config_dir"):
+            for recreate in (True, False):
+                with self.subTest(name=name, recreate=recreate):
+                    self.tp = isolation.make_trial_paths(self.tmp / f"{name}-{recreate}", ".claude")
+                    self.auth = self.tp.config_dir / AUTH
+                    self.auth.write_text("{}", encoding="utf-8")
+                    self.lend()
+                    d = getattr(self.tp, name)
+                    d.rename(self.tp.root / "home2")
+                    if recreate:
+                        d.mkdir()
+                    self.assertEqual(len(isolation.release_home(self.tp, self.logs.append)), 1)
+                    self.assertEqual(len(list((self.tp.root / "home2").rglob(AUTH))), 1)
+
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "権限で削除が失敗しない環境（Windows・root）")
     def test_unwritable_directories_are_removed(self):
         """solver が書き込み・読み取り不可にしたフォルダ（Go のモジュールキャッシュなど）も、権限を直して消す。"""
@@ -100,26 +503,38 @@ class RemoveTree(unittest.TestCase):
             (d / "f").write_text("x", encoding="utf-8")
             for x in (d, d.parent):
                 x.chmod(mode)
-        self.assertEqual(isolation.release_home(self.tp, self.logs.append), [])
-        self.assertFalse(self.tp.home.exists())
+                if not self.pinned:
+                    self.addCleanup(x.chmod, 0o700)
+        self.check_release()
 
-    def test_recursion_error_is_a_failure_and_credentials_are_gone(self):
-        """とても深いフォルダで rmtree が RecursionError を出しても（3.12 まで）、例外にせず、認証は先に消しておく。"""
-        real = shutil.rmtree
-
-        def rmtree(path, *a, **k):
-            if Path(path) == self.tp.home:
-                raise RecursionError("too deep")
-            return real(path, *a, **k)
-
+    def test_very_deep_folders_are_removed(self):
+        """再帰の上限・開けるファイルの数・パスの長さの上限より深いフォルダも、失敗にせず消す。"""
         for lent in (True, False):
-            with self.subTest(lent=lent), mock.patch.object(shutil, "rmtree", rmtree):
+            with self.subTest(lent=lent):
+                self.tp = isolation.make_trial_paths(self.tmp / f"deep-{lent}", ".claude")
+                self.auth = self.tp.config_dir / AUTH
                 if lent:
+                    self.auth.write_text("{}", encoding="utf-8")
                     self.lend()
-                left = isolation.release_home(self.tp, self.logs.append)
-                self.assertEqual([type(f.error) for f in left], [RecursionError] if lent else [])
-                self.assertFalse(self.auth.exists() or self.tp.tmp.exists())
-        self.assertIn("too deep", self.logs[0])
+                self.nest(self.tp.home, self.depth)
+                before = fd_count() if POSIX_FD else 0
+                with few_files():
+                    self.check_release()
+                self.assertEqual(fd_count() if POSIX_FD else 0, before)
+                if not self.pinned:
+                    self.assertTrue(any(self.tp.home.iterdir()))
+
+    def nest(self, top: Path, depth: int) -> None:
+        if not problems._DIR_FD:
+            (top / "/".join("d" * depth)).mkdir(parents=True)
+            return
+        fd = os.open(top, os.O_RDONLY)
+        for _ in range(depth):
+            os.mkdir("deep-folder", dir_fd=fd)
+            child = os.open("deep-folder", os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        os.close(fd)
 
     def test_interrupt_while_logging_is_not_swallowed(self):
         with self.undeletable("other.txt", PermissionError(errno.EACCES, "denied")), self.assertRaises(KeyboardInterrupt):
@@ -127,8 +542,10 @@ class RemoveTree(unittest.TestCase):
 
     def test_a_retry_does_not_start_with_leftovers(self):
         (self.tp.workdir / "stale.txt").write_text("x", encoding="utf-8")
-        with self.undeletable("stale.txt", PermissionError(errno.EACCES, "denied")), self.assertRaisesRegex(RuntimeError, "stale.txt"):
+        reason = "stale.txt" if self.pinned else "dir_fd"
+        with self.undeletable("stale.txt", PermissionError(errno.EACCES, "denied")), self.assertRaisesRegex(RuntimeError, reason):
             isolation.make_trial_paths(self.tp.root, ".claude")
+        self.assertTrue((self.tp.workdir / "stale.txt").exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX の権限")
     def test_permissions_outside_the_tree_are_not_changed(self):
@@ -139,6 +556,23 @@ class RemoveTree(unittest.TestCase):
             isolation.release_home(self.tp, self.logs.append)
         self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o500)
 
+    def test_clear_path_does_not_follow_a_replaced_parent(self):
+        outside = self.external()
+        self.tp.config_dir.rename(self.tmp / "moved")
+        self.link(self.tp.config_dir, outside / "home" / ".claude")
+        with self.assertRaises(OSError):
+            isolation.clear_path(self.auth)
+        self.assert_untouched(outside)
+
+    def test_clear_path_removes_a_directory_only_when_pinned(self):
+        if self.pinned:
+            isolation.clear_path(self.tp.config_dir)
+            self.assertFalse(self.tp.config_dir.exists())
+        else:
+            with self.assertRaisesRegex(OSError, "dir_fd"):
+                isolation.clear_path(self.tp.config_dir)
+            self.assertTrue(self.auth.exists())
+
     def test_discard_home_warns_instead_of_raising(self):
         """判定・harvest・改善役は、費用を確定する前なので例外にせず、認証が残りうることを知らせる。"""
         self.lend()
@@ -148,12 +582,77 @@ class RemoveTree(unittest.TestCase):
         self.assertIn("認証ファイルが残っている可能性", self.logs[0])
 
 
+class RemoveTreeByPath(RemoveTree):
+    """フォルダを記述子で固定できない環境（Windows など）では削除を拒否する。"""
+    pinned = False
+    depth = 50
+
+    def test_no_path_mutation_without_dir_fd(self):
+        self.lend()
+        deny = mock.Mock(side_effect=AssertionError("パスで削除・改名・権限変更した"))
+        with mock.patch.multiple(os, rename=deny, unlink=deny, rmdir=deny, chmod=deny), mock.patch.object(shutil, "rmtree", deny):
+            for path in (self.auth, self.tp.home):
+                with self.assertRaisesRegex(OSError, "dir_fd"):
+                    isolation.clear_path(path)
+            self.assertTrue(isolation.remove_tree(self.tp.workdir))
+            isolation.discard_home(self.tp, self.logs.append)
+        deny.assert_not_called()
+        self.assertIn("dir_fd", self.logs[0])
+        self.assertTrue(self.auth.exists() and self.tp.workdir.exists() and self.tp.tmp.exists())
+
+    def test_the_real_file_survives_a_second_swap_or_an_interrupt(self):
+        """消す直前に設定フォルダを本物へのリンクに差し替え、そのあとリンクを外す・元に戻す・中断しても、本物は本物のフォルダに残る
+        （試行ルートごと消す discard_home でも。PR #45 再設計 r1）。"""
+        for then in ("unlink", "swap back", "interrupt"):
+            with self.subTest(then=then):
+                self.logs.clear()
+                self.tp = isolation.make_trial_paths(self.tmp / f"trial-{then}", ".claude")
+                self.auth = self.tp.config_dir / AUTH
+                self.auth.write_text("{}", encoding="utf-8")
+                self.lend()
+                self.discard_with_second_swap(then)
+
+    def discard_with_second_swap(self, then: str) -> None:
+        real_dir, moved, config_dir = self.tmp / f"real {then}", self.tmp / f"moved {then}", self.tp.config_dir
+        real_dir.mkdir()
+        (real_dir / AUTH).write_text("real", encoding="utf-8")
+        rename, lstat, stop = os.rename, os.lstat, []
+
+        def swapping(src, dst):
+            if Path(src).name != AUTH or moved.exists():
+                return rename(src, dst)
+            rename(config_dir, moved)
+            self.link(config_dir, real_dir)
+            rename(src, dst)
+            if then == "interrupt":
+                stop.append(True)
+                return
+            os.rmdir(config_dir) if os.name == "nt" else os.unlink(config_dir)
+            if then == "swap back":
+                rename(moved, config_dir)
+                moved.mkdir()
+
+        def interrupting(path, *a, **k):
+            if stop:
+                stop.clear()
+                raise KeyboardInterrupt
+            return lstat(path, *a, **k)
+
+        with mock.patch.multiple(os, rename=swapping, lstat=interrupting):
+            isolation.discard_home(self.tp, self.logs.append)
+        self.assertTrue(self.logs)
+        self.assertEqual((real_dir / AUTH).read_text(encoding="utf-8"), "real")
+        self.assertFalse(moved.exists())
+        self.assertTrue(self.auth.exists())
+        self.assertEqual([f.read_text(encoding="utf-8") for f in real_dir.iterdir()], ["real"])
+
+
 class RunnerReportsLeftovers(unittest.TestCase):
     def run_one(self, lent: bool):
         """認証の複製を消せない試行を _one で走らせる。戻り値: (出た例外, 記録, ログ, 確定した費用)。"""
         tmp = Path(tempfile.mkdtemp(prefix="he leftover "))
         self.addCleanup(shutil.rmtree, tmp, True)
-        logs, records, real = [], [], os.unlink
+        logs, records = [], []
         r = runner.Runner(load_tasks([str(EX / "tasks" / "arithmetic-no-skill.yaml")]), [load_profile(profile_file(tmp))],
                           runner.RunOptions(llm=False, use_cache=False, keep="none", ledger=tmp / "spend.jsonl", log=logs.append), tmp / "out")
         task, profile = r.pairs[0]
@@ -167,13 +666,9 @@ class RunnerReportsLeftovers(unittest.TestCase):
             rec.cost_usd, rec.cost_source, rec.score, rec.passed = 1.25, "cli", 1.0, True
             return rec
 
-        def unlink(path, *a, **k):
-            if Path(os.fsdecode(path)).name == AUTH:
-                raise PermissionError(errno.EACCES, "denied")
-            return real(path, *a, **k)
-
         raised = None
-        with mock.patch.object(r, "_execute_in", execute_in), mock.patch.object(os, "unlink", unlink):
+        denied = mock.Mock(side_effect=PermissionError(errno.EACCES, "denied"))
+        with mock.patch.object(r, "_execute_in", execute_in), before_deleting(AUTH, denied):
             try:
                 r._one(task, profile, 0, records.append)
             except OSError as e:
@@ -182,9 +677,24 @@ class RunnerReportsLeftovers(unittest.TestCase):
 
     def test_leftover_credentials_stop_the_run_after_accounting(self):
         raised, records, logs, spent = self.run_one(lent=True)
-        self.assertIsInstance(raised, PermissionError)
+        if isolation._DIR_FD:
+            self.assertIsInstance(raised, PermissionError)
+            self.assertTrue(any(AUTH in x for x in logs), logs)
+        else:
+            self.assertIsInstance(raised, OSError)
+            self.assertIn("dir_fd", str(raised))
         self.assertEqual((len(records), spent), (1, 1.25))
-        self.assertTrue(any(AUTH in x for x in logs), logs)
+
+    def test_no_dir_fd_reports_home_and_workdir_after_accounting(self):
+        with mock.patch.object(isolation, "_DIR_FD", False):
+            raised, records, logs, spent = self.run_one(lent=True)
+        self.assertIsInstance(raised, OSError)
+        self.assertEqual((len(records), spent), (1, 1.25))
+        root = Path(records[0].trial_dir)
+        self.assertTrue((root / "home" / ".claude" / AUTH).exists())
+        self.assertTrue((root / "workdir").is_dir())
+        for name in ("home", "workdir"):
+            self.assertTrue(any(str(root / name) in line and "dir_fd" in line for line in logs), logs)
 
     def test_other_leftovers_do_not_stop_the_run(self):
         raised, records, logs, spent = self.run_one(lent=False)
