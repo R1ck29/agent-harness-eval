@@ -34,7 +34,7 @@ def test_readme_table_matches_registered_judges() -> None:
 
 def test_readme_states_non_gemini_vendors() -> None:
     """正式な採否に使えない理由（Gemini 以外の提供元の数）を、採否の前提と判定役の節の 2 か所に書いている。"""
-    vendors = sorted({j["vendor"] for j in REG.load()["judges"] if j["family"] != "gemini"})
+    vendors = sorted({j["vendor"] for j in REG.load()["judges"] if not REG._gemini(j["family"])})
     claims = re.findall(r"Gemini 以外の提供元は (.+?) だけなので", _readme())
     assert [sorted(_codes(c)) for c in claims] == [vendors] * 2, "sync the README with the non-Gemini vendors in judge_registry.json"
     assert len(vendors) < REG.MIN_VENDORS, "the README says formal adoption is unavailable; update it"
