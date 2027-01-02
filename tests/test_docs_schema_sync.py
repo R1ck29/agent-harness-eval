@@ -1,10 +1,10 @@
-"""Docs must state the cache schema version and the meta.problems keys that the code actually uses."""
+"""Docs must state the values the code actually uses: cache schema version, meta.problems keys, default categories, secret names."""
 import re
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness_eval import problems
+from harness_eval import isolation, problems, spec
 from harness_eval.runner import CACHE_SCHEMA
 
 DOCS = Path(__file__).resolve().parent.parent / "docs"
@@ -43,6 +43,18 @@ class DocsSchemaSyncTests(unittest.TestCase):
         self.assertEqual(len(lists), 1, "docs/reference.html must have one sentence listing the meta.problems fields")
         self.assertEqual(set(re.findall(r"（<code>(\w+)</code>", lists[0])), written_problem_keys(),
                          "sync the meta.problems field list in docs/reference.html with harness_eval/problems.py")
+
+    def test_reference_lists_all_default_failure_categories(self):
+        lists = re.findall(r"失敗分類のタグ。既定は種類ごとに(.*?)）", _doc("reference.html"))
+        self.assertEqual(len(lists), 1, "docs/reference.html must have one sentence listing the default failure categories")
+        self.assertEqual(set(re.findall(r"<code>(\w+)</code>", lists[0])), set(spec.DEFAULT_CATEGORY.values()),
+                         "sync the default category list in docs/reference.html with spec.DEFAULT_CATEGORY")
+
+    def test_reference_lists_all_secret_name_parts(self):
+        lists = re.findall(r"秘密（名前に (.*?) を含む）", _doc("reference.html"))
+        self.assertEqual(len(lists), 1, "docs/reference.html must have one sentence saying which names are secret")
+        self.assertEqual(set(lists[0].split("・")), set(isolation._SECRET),
+                         "sync the secret name parts in docs/reference.html with isolation._SECRET")
 
 
 if __name__ == "__main__":

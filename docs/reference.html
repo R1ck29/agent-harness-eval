@@ -99,7 +99,7 @@ graders:
 <tr><td><code>hook_used</code></td><td>hook の実行回数（Claude Code のみ）</td><td><code>hook</code>（<code>イベント:マッチャー</code> の正規表現・完全一致）, <code>outcome</code>, <code>min</code>, <code>max</code></td><td>過程</td></tr>
 </table>
 <ul>
-<li>全グレーダー共通: <code>weight</code>（既定 1。0 も可）・<code>report_only</code>（true なら合否・スコア・<code>code_ok</code> に使わない。既定の weight は 0）・<code>negate</code>（判定を反転）・<code>category</code>（失敗分類のタグ。既定は種類ごとに <code>wrong_output</code>・<code>process_violation</code>・<code>skill_selection</code>・<code>delegation</code>・<code>hook</code>）・<code>description</code>。</li>
+<li>全グレーダー共通: <code>weight</code>（既定 1。0 も可）・<code>report_only</code>（true なら合否・スコア・<code>code_ok</code> に使わない。既定の weight は 0）・<code>negate</code>（判定を反転）・<code>category</code>（失敗分類のタグ。既定は種類ごとに <code>wrong_output</code>・<code>clarification</code>・<code>process_violation</code>・<code>skill_selection</code>・<code>delegation</code>・<code>hook</code>）・<code>description</code>。</li>
 <li><code>min</code>・<code>max</code> を省くと「1 回以上」、<code>max</code> だけ書くと「0〜max 回」。</li>
 <li><code>llm</code> の判定役に渡すのは <code>criteria</code> と、最終応答か <code>focus</code> のファイル 1 つ（<code>max_chars</code> まで）だけです。会話の記録・ツールの入出力は渡しません。プロファイル id・モデル名・ハーネスの名前・パスは伏せます。段階・系統・多数決は <a href="#run-judge">7 章「判定役」</a>。</li>
 <li><code>skill_used</code>・<code>subagent_used</code>・<code>hook_used</code> で 1 回以上を求める判定は「配布物がないと通らない判定」として扱います（<a href="guide.html#metrics">図解ガイド 7 章</a>の Δ から両側とも除く。試行の合否とスコアには入る）。</li>
@@ -219,7 +219,7 @@ executable: null              <span class="c"># CLI の場所（例: ["C:/tools/
 <p>試行の環境変数は許可リストです。親の環境から渡すのは、<code>PATH</code>・<code>PATHEXT</code>・<code>LANG</code>・<code>LANGUAGE</code>・<code>LC_*</code>・<code>TERM</code>・<code>COLORTERM</code>・<code>TZ</code>・<code>SHELL</code>・<code>USER</code>・<code>LOGNAME</code>・<code>USERNAME</code>、文字コード（<code>PYTHONUTF8</code>・<code>PYTHONIOENCODING</code>・<code>PYTHONLEGACYWINDOWSSTDIO</code>）、Windows で子プロセスが動くのに要るもの（<code>SYSTEMROOT</code>・<code>COMSPEC</code>・<code>APPDATA</code> など）、モデルの API に届くためのネットワークの設定（<code>HTTP(S)_PROXY</code>・<code>NO_PROXY</code>・<code>ALL_PROXY</code>・<code>SSL_CERT_FILE</code>・<code>SSL_CERT_DIR</code>・<code>NODE_EXTRA_CA_CERTS</code>・<code>REQUESTS_CA_BUNDLE</code>・<code>CURL_CA_BUNDLE</code>）と、<code>inherit_env</code> に書いた名前だけです。一覧は <code>harness_eval/isolation.py</code> の <code>BASE_ENV</code>。</p>
 <ul>
 <li>親の環境にあるのに宣言していない経路の変数・エージェントの設定（<code>ANTHROPIC_*</code>・<code>CLAUDE*</code>・<code>AWS_*</code>・<code>CODEX_*</code>・<code>OPENAI_*</code> など）は試行に渡りません。<code>doctor</code> と <code>run</code> が名前だけを出します（値は表示しません）。組織のゲートウェイ（<code>ANTHROPIC_BASE_URL</code>）・クライアント証明書・<code>AWS_PROFILE</code> など、意図して設定したものは <code>inherit_env</code> に書きます。</li>
-<li><code>inherit_env</code> で宣言した経路の変数・秘密（名前に KEY・TOKEN を含む）が親の環境にない（別の端末で export した、など）と、<code>doctor</code> が NG（終了コード 1）、<code>run</code> が警告します。</li>
+<li><code>inherit_env</code> で宣言した経路の変数・秘密（名前に KEY・TOKEN・HEADERS を含む）が親の環境にない（別の端末で export した、など）と、<code>doctor</code> が NG（終了コード 1）、<code>run</code> が警告します。</li>
 <li>経路の変数とキャッシュの関係は <a href="guide.html#cost">図解ガイド 8 章</a> にあります。</li>
 </ul>
 <h3 id="credentials">認証ファイルの複製（copy_credentials）</h3>
