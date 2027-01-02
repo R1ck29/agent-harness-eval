@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from itertools import combinations
 from pathlib import Path
 from typing import Any, NamedTuple
 from unittest import mock
 
 import pytest
+import test_research_skill_codex_session as codex_route
+import test_research_skill_gemini_route as gemini_route
 import test_research_skill_review_cod6 as checks
 
 REG = checks.REG
@@ -23,7 +26,25 @@ CONDITION = re.compile(r"(?:生成役が `(?P<generator>\w+)` だけなら (?P<f
                        r"(?P<own_min>\d+) 系統以上、それ以外なら )?(?P<uncounted>\w+) 以外で提供元の異なる (?P<min>\d+) 系統以上")
 # 登録済みの判定役が条件を満たすかの文（読み方は同じ）
 STATUS = re.compile(r"(?:生成役が `(?P<generator>\w+)` だけなら条件を(?P<own>満たし|満たさず)、それ以外なら )?"
-                    r"Gemini 以外の提供元は [^。]+? だけなので[^。）]*?(?P<other>ます|ません)")
+                    r"Gemini 以外の提供元は [^。]+? だけなので条件を満たし(?P<other>ます|ません)")
+PARTLY = re.compile(r"混ざるときは、([^。]+?)は `claude_code` だけ、([^。]+?)は「それ以外」と扱います")
+CALIBRATION = re.compile(r"較正の判定のフォルダには生成役の記録がないので、「それ以外」の条件になり、"
+                         r"登録済みの判定役は較正の条件を満たし(?P<calibrated>ます|ません)")
+# 「購読枠の判定役」の条件の説明の全行。行全体が一致しなければならず、結果を表す語（ます・ません）は試験が実際の結果と比べる
+DETAILS = {name: re.compile(pattern) for name, pattern in {
+    "rules": rf"正式な採否・較正で判定役を独立と数える条件は、生成役（比べる両腕の有効試行の `agent`）で変わります。{CONDITION.pattern}が必要です。",
+    "scope": r"- \*\*「それ以外」の範囲\*\*: `(?P<only>\w+)` だけ、`(?P<mixed>\w+)` と `(?P<mixed_with>\w+)` の混在、"
+             rf"どの試行にも `agent` の記録がない場合です。`claude_code` の試行に記録のない試行が{PARTLY.pattern}。",
+    "claude": r"- \*\*`claude_code` だけのとき\*\*: 系統名に `(?P<family>\w+)` を含む判定役か、提供元が `(?P<vendor>\w+)` の判定役が 1 つでもあれば、"
+              r"ほかの判定役で提供元の数を満たしていても使え(?P<usable>ます|ません)。Gemini も提供元の数に入れ(?P<gemini_counts>ます|ません)。",
+    "other": r"- \*\*それ以外のとき\*\*: 系統名に `(?P<family>\w+)` を含む判定役を数え(?P<counts>ます|ません)。"
+             r"含まれていても、残りの判定役で提供元の数を満たせば使え(?P<usable>ます|ません)。",
+    "status": rf"- \*\*登録済みの判定役\*\*: {STATUS.pattern}。",
+    "calibration": rf"- \*\*較正\*\*: {CALIBRATION.pattern}。較正の関門を満たすまでは、"
+                   r"生成役が `claude_code` だけでも `decide_v2.py` は意味判定を使い(?P<before_gate>ます|ません)。",
+}.items()}
+# 判定の経路の試験が実際に動かしているコマンド。README の例はこれと同じ引数でなければならない
+TESTED_COMMANDS = {"codex": codex_route.CMD, "gemini": gemini_route.CMD}
 # 条件を書いている箇所（行の目印）
 PLACES = {"blind-provenance": "**ブラインド結果の由来**", "cod6-premises": "**COD-6 の追加の前提**",
           "h3-unreliable": "| `H3_BLIND_UNRELIABLE` | `--blind` 指定時", "judge-section": "で判定役を独立と数える条件",
@@ -50,6 +71,54 @@ def _readme() -> str:
 
 def _codes(text: str) -> list[str]:
     return re.findall(r"`([^`]+)`", text)
+
+
+def _section(heading: str) -> str:
+    """見出しの行が heading で始まる節（同じか上の深さの、次の見出しの前まで）。"""
+    level = heading.split(" ", 1)[0]
+    found = re.findall(rf"^{re.escape(heading)}.*\n((?:(?!#{{2,{len(level)}}} ).*\n)*)", _readme(), re.MULTILINE)
+    assert len(found) == 1, f"the README must have one section: {heading}"
+    return found[0]
+
+
+def _details() -> dict[str, re.Match[str]]:
+    """「購読枠の判定役」の条件の説明を 1 行ずつ読む。読めない文（試験が結果を確かめていない文）が残れば失敗する。"""
+    intro = _section("## 購読枠の判定役").split("\n### ", 1)[0]
+    lines = [line for line in intro.split("|\n\n")[-1].splitlines() if line]
+    assert len(lines) == len(DETAILS), "every line about the judge rules needs a pattern in DETAILS"
+    out = {}
+    for (name, pattern), line in zip(DETAILS.items(), lines, strict=True):
+        m = pattern.fullmatch(line)
+        assert m, f"DETAILS[{name!r}] cannot read: {line}"
+        out[name] = m
+    return out
+
+
+def _judge_specs(text: str) -> dict[str, str]:
+    """README のシェルの代入（<名前>_JUDGE=...）の値。引用符はシェルと同じに外す。"""
+    specs = {}
+    for line in re.findall(r"^\w+_JUDGE=.*$", text, re.MULTILINE):
+        assignment, = shlex.split(line)
+        name, _, spec = assignment.partition("=")
+        assert name not in specs, f"{name} is assigned twice"
+        specs[name] = spec
+    return specs
+
+
+def _registered_judge(spec: str) -> dict[str, Any]:
+    """「系統=コマンド」を本番と同じ処理で確かめ、対応する登録を返す（コマンドは実行しない）。
+    identity は実行ファイルの場所と内容で変わるので、この環境の値を登録に入れ、引数は経路の試験のコマンドと比べる。"""
+    family, _, command = spec.partition("=")
+    judge = checks.BLIND.command_judge(command)
+    registry = REG.load()
+    entry = next((j for j in registry["judges"] if j["family"] == family), None)
+    assert entry, f"not in judge_registry.json: {spec}"
+    local = {**registry, "judges": [{**j, "identity": judge.identity} if j is entry else j for j in registry["judges"]]}
+    with mock.patch("harness_eval.credentials.source_path", return_value=None):  # この環境のログインに左右されない
+        bound, prices = REG.resolve_judges({family: judge}, local)
+    assert (bound[family].model, bound[family].version, prices[family][1]) == (entry["model"], entry["model_version"], entry["model"])
+    assert judge.argv == checks.BLIND.command_judge(TESTED_COMMANDS[family]).argv, f"sync with the tested {family} command"
+    return entry
 
 
 def _rule(m: re.Match[str], generator: str | None) -> Rule:
@@ -98,8 +167,9 @@ def _aggregate_accepts(claims: Path) -> bool:
     return not checks.CJ.aggregate(claims)["usable_reasons"]
 
 
-def _callers_accept(agents: tuple[str | None, ...], tmp: Path) -> dict[str, bool]:
-    """有効試行の agent が agents の実行で、verify() の呼び出し側それぞれが、登録済みの判定役を使えるとするか。"""
+def _callers_accept(agents: tuple[str | None, ...], tmp: Path, gate_passed: bool = True) -> dict[str, bool]:
+    """有効試行の agent が agents の実行で、verify() の呼び出し側それぞれが、登録済みの判定役を使えるとするか。
+    gate_passed は較正の関門を満たしたか（decide_v2.py だけが見る）。"""
     recs = [{**r, "agent": agents[i % len(agents)]} for i, r in enumerate(checks.base.scenario(n=1))]
     run = checks.base.materialize_run(tmp, recs)
     ids = _ids(REG.load()["judges"])
@@ -110,7 +180,7 @@ def _callers_accept(agents: tuple[str | None, ...], tmp: Path) -> dict[str, bool
     checks.CJ.prepare(run, "base", "cand", tmp / "claims")
     return {"summarize_research_run.py": not view["judge_problems"],
             "claim_judge.py": _aggregate_accepts(tmp / "claims"),
-            "decide_v2.py": not checks.V2.claims_problems(claims, recs, "base", "cand", False, {"passed": True})}
+            "decide_v2.py": not checks.V2.claims_problems(claims, recs, "base", "cand", False, {"passed": gate_passed})}
 
 
 def test_readme_lists_every_verifiable_route() -> None:
@@ -147,12 +217,26 @@ def test_readme_conditions_match_verify() -> None:
 
 
 def test_readme_details_match_verify() -> None:
-    """どの判定役を拒み、どれを数えないか（系統名で見るか、提供元で見るか）の説明。"""
-    rejected = re.findall(r"系統名に `(\w+)` を含む判定役か、提供元が `(\w+)` の判定役が 1 つでもあれば", _readme())
-    uncounted = re.findall(r"系統名に `(\w+)` を含む判定役を数えません", _readme())
-    assert (len(rejected), len(uncounted)) == (1, 1), "the README must say which judges are rejected and which are not counted"
-    other = Rule(None, None, uncounted[0], REG.MIN_VENDORS)
-    assert not _mismatches({CLAUDE: Rule(*rejected[0], None, REG.MIN_VENDORS), "codex": other, None: other})
+    """どの判定役を拒み、どれを数えないか（系統名で見るか、提供元で見るか）と、その結果（使えるか・数に入るか）の説明。"""
+    assert len(re.findall(r"系統名に `\w+` を含む判定役", _readme())) == 2, "explain the details only in the section DETAILS reads"
+    details = _details()
+    claude, other = details["claude"], details["other"]
+    rejects = claude["usable"] == "ません"
+    own = Rule(claude["family"] if rejects else None, claude["vendor"] if rejects else None,
+               None if claude["gemini_counts"] == "ます" else "gemini", REG.MIN_VENDORS)
+    rest = Rule(None if other["usable"] == "ます" else other["family"], None,
+                None if other["counts"] == "ます" else other["family"], REG.MIN_VENDORS)
+    assert not _mismatches({CLAUDE: own, "codex": rest, None: rest}), "sync the README with judge_registry.verify"
+
+
+def test_readme_scope_of_other_generators_matches_callers(tmp_path: Path) -> None:
+    """「それ以外」に挙げた生成役のどれでも、呼び出し側 3 つの結果が、生成役を Claude としない verify() と一致する。"""
+    scope = _details()["scope"]
+    ids = _ids(REG.load()["judges"])
+    usable = not REG.verify(ids, None, list(ids), generator=None)
+    for i, agents in enumerate([(scope["only"],), (scope["mixed"], scope["mixed_with"]), (None,)]):
+        actual = _callers_accept(agents, tmp_path / str(i))
+        assert actual == dict.fromkeys(actual, usable), f"agents={agents}: sync the README with the callers' generator detection"
 
 
 def test_readme_has_no_condition_without_a_generator() -> None:
@@ -181,7 +265,7 @@ def test_readme_status_of_registered_judges_matches_callers(tmp_path: Path) -> N
 
 
 def test_readme_describes_partly_missing_agents(tmp_path: Path) -> None:
-    stated = re.findall(r"混ざるときは、([^。]+?)は `claude_code` だけ、([^。]+?)は「それ以外」と扱います", _readme())
+    stated = PARTLY.findall(_readme())
     actual = _callers_accept((CLAUDE, None), tmp_path)
     groups = [sorted(f for f, ok in actual.items() if ok is want) for want in (True, False)]
     assert [[sorted(_codes(part)) for part in m] for m in stated] == [groups], "sync the README with the callers' generator detection"
@@ -189,15 +273,32 @@ def test_readme_describes_partly_missing_agents(tmp_path: Path) -> None:
 
 def test_readme_describes_calibration(tmp_path: Path) -> None:
     """較正の判定のフォルダは生成役を記録しないので、登録済みの判定役が使えるかは「それ以外」と同じになる。"""
-    stated = re.findall(r"較正の判定のフォルダには生成役の記録がないので、[^。]*登録済みの判定役は較正の条件を満たし(ます|ません)", _readme())
+    stated = CALIBRATION.findall(_readme())
     checks.CAL.prepare(checks.CAL.load_all(), "validation", tmp_path)
     assert stated == ["ます" if _aggregate_accepts(tmp_path) else "ません"], "sync the README with calibration.prepare"
 
 
+def test_readme_describes_calibration_gate(tmp_path: Path) -> None:
+    """較正の関門を満たすまでは、Claude だけの実行で登録済みの判定役が条件を満たしても、decide_v2.py は意味判定を使わない。"""
+    usable = _callers_accept((CLAUDE,), tmp_path, gate_passed=False)["decide_v2.py"]
+    assert _details()["calibration"]["before_gate"] == ("ます" if usable else "ません"), "sync the README with decide_v2.claims_problems"
+
+
+@pytest.mark.parametrize("judge", REG.load()["judges"], ids=lambda j: j["family"])
+def test_readme_judge_commands_match_registry(judge: dict[str, Any]) -> None:
+    """判定役の節ごとに、代入したコマンドがその経路の登録と一致し、節の中の --judge がその変数を使っている。"""
+    section = next(_section(h) for h in re.findall(r"^### .+$", _readme(), re.MULTILINE) if f"`{judge['route']}`" in h)
+    (name, spec), = _judge_specs(section).items()
+    assert _registered_judge(spec) == judge, f"{name}: sync the README with judge_registry.json"
+    assert set(re.findall(r"--judge (\S+)", section)) == {f'"${name}"'}
+
+
 def test_readme_blind_example_uses_accepted_judges() -> None:
     """Claude の腕を比べるブラインド判定の例は、正式に使える登録済みの判定役を指定している。"""
-    example = _readme().split("## ブラインド判定の手順", 1)[1].split("\n## ", 1)[0]
+    example = _section("## ブラインド判定の手順")
     assert "--baseline claude-none" in example
-    families = [(a or b).lower() for a, b in re.findall(r"""--judge ["'](?:\$(\w+)_JUDGE|(\w+)=)""", example)]
-    registered = _ids(REG.load()["judges"])
-    assert REG.verify({f: registered.get(f) for f in families}, None, families, generator=CLAUDE) == []
+    specs = _judge_specs(_readme())
+    used = re.findall(r'^ +--judge "\$(\w+)" \\$', example, re.MULTILINE)
+    assert len(used) == len(re.findall(r"^ +--judge ", example, re.MULTILINE)), "use the documented *_JUDGE variables"
+    judges = [_registered_judge(specs[name]) for name in used]
+    assert REG.verify(_ids(judges), None, [j["family"] for j in judges], generator=CLAUDE) == []
