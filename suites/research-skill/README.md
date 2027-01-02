@@ -62,7 +62,7 @@ AHE 本体の `verdict`（`rules.yaml`: `control_tags: [control]`, `metric: pass
   - **採点版の照合**: 採点器（`research_check_lib.py` と `check_*.py`）は出力の先頭に `[scoring=<採点版> report=<report.md の SHA-256>]` を刻み、AHE はそれを `grader_results` の `reason` に残します。採点版は採点に使うファイルの内容のハッシュです。AHE の課題ハッシュは共通ライブラリの変更を含まない（`harness_eval/spec.py` の `content_hash`）ので、キャッシュから古い採点の結果が再利用され得ますが、`summarize_research_run.py` は有効試行の決定的採点（合否に効く `command` 採点と通信検査）に現在の採点版の刻印がなければ `HOLD (H0_STALE_SCORING)` にします（運用で `--cache-dir` を替え忘れても正式な採否に混ざりません）。
   - **重複の拒否**: 同じ `(課題, 腕, 試行番号)` の記録が 2 件以上あれば `HOLD (H0_INTEGRITY_OR_ERROR)`。
   - **ブラインド結果の由来**: 信頼できるブラインド結果の条件に、`provenance.trials`（試行レコードの SHA-256・判定した `report.md` の SHA-256・費用ログ `stdout.jsonl` の SHA-256）がこの実行の正課題の有効試行と内容で一致すること（判定した `report.md` = 採点時点の刻印）、偽判定役（試験モード）でないこと、Gemini 以外の系統の判定役の識別子（`judge_identity`）が 2 つ以上あり互いに異なることを加えます。`--test-mode` は偽判定役の結果も信頼できる扱いにする Stage 0 用で、出力の `mode` が `test` になります。`--blind-dir` を渡すと生の判定から集計し直し、保存済みの集計と違えば未完了として扱います。
-  - **COD-6 の追加の前提**: 正式な採否でブラインド結果を使う判定（ADOPT・R5・R6）は、`--blind-dir` の生の判定から集計し直した結果だけを信頼できる扱いにします（`--blind` だけでは `H3_BLIND_UNRELIABLE`。P3）。判定役は `judge_registry.json` に事前登録・承認した、提供元の異なる 2 系統以上でなければ数えません（系統名・コマンドのハッシュの違いだけでは独立と数えない。P5。登録済みは Codex だけなので、現時点では正式な採否に使えません）。採点器の刻印は `[scoring=… report=… cost=<採点の時点の cost_usd> stdout=<費用ログの SHA-256 の先頭 32 桁か none>]` で、全有効試行（負課題を含む）の費用比に使う費用がこの刻印と一致しなければ `H0_INTEGRITY_OR_ERROR`、費用の刻印がなければ `H0_STALE_SCORING` です。ブラインド結果の由来は両腕の全有効試行（負課題を含む）の試行レコード・費用ログを覆います（P6）。集計し直しは採否を決めるときに `summarize_research_run.py`・`decide_v2.py` 自身が `--blind-dir` から行い、呼び出し側が渡した集計の値は採否に使いません（r3 P1-3）。実効モデルを検証できる経路は、下記の `codex-cli-session` だけです（r3 P1-5）。
+  - **COD-6 の追加の前提**: 正式な採否でブラインド結果を使う判定（ADOPT・R5・R6）は、`--blind-dir` の生の判定から集計し直した結果だけを信頼できる扱いにします（`--blind` だけでは `H3_BLIND_UNRELIABLE`。P3）。判定役は `judge_registry.json` に事前登録・承認した、Gemini 以外で提供元の異なる 2 系統以上でなければ数えません（系統名・コマンドのハッシュの違いだけでは独立と数えない。P5。登録済みの判定役は「購読枠の判定役」の表のとおりで、Gemini 以外の提供元は `openai` だけなので、現時点では正式な採否に使えません）。採点器の刻印は `[scoring=… report=… cost=<採点の時点の cost_usd> stdout=<費用ログの SHA-256 の先頭 32 桁か none>]` で、全有効試行（負課題を含む）の費用比に使う費用がこの刻印と一致しなければ `H0_INTEGRITY_OR_ERROR`、費用の刻印がなければ `H0_STALE_SCORING` です。ブラインド結果の由来は両腕の全有効試行（負課題を含む）の試行レコード・費用ログを覆います（P6）。集計し直しは採否を決めるときに `summarize_research_run.py`・`decide_v2.py` 自身が `--blind-dir` から行い、呼び出し側が渡した集計の値は採否に使いません（r3 P1-3）。実効モデルを検証できる経路は、下記の `codex-cli-session` と `agy-stream-json` だけです（r3 P1-5）。
   - **ADOPT にはブラインド比較が必須（決定 5）**: 主観的な品質（推奨の妥当性など）をブラインド比較に委ねるため、信頼できるブラインド結果がなければ `ADOPT` にしません（決定的な `REJECT` か `HOLD (H3_BLIND_MISSING)`）。`R5` は従来どおり、ブラインド結果がなくても成立します（Stage 1 の事前登録の打ち切り。決定的な指標だけで決まる REJECT として扱います）。発火集計は `skill_calls` の完全一致 `"deep-research"`（`google_skill_hits`）と `":deep-research"` 接尾辞一致（`shadow_skill_hits`）を分離します。
 - **欠測（`None`）の扱い**: 必須指標（`fire_rate`, `false_fire_rate`, `d_cmp_pos`, `d_cmp_neg`, `pos_cost_ratio`, `neg_cost_ratio`, `d_ctx`, `inj_delta`）が欠測のとき、その指標を使う条件は成立しません（`ADOPT` は全指標を使うので成立せず、欠測した指標を使わない別の `REJECT` 条件は成立しえます。例: `d_ctx` が欠測でも `R1`・`R2`・`R4`）。
 - **Codex 腕の `d_ctx`**: AHE の Codex アダプタは開始時文脈（`meta.context_tokens`）を記録しないため、Codex 腕どうし（または Codex 腕を含む）の比較では `d_ctx` が常に欠測し、3 値判定は `ADOPT` に到達しません（最良でも `HOLD (H4_BORDERLINE)`、`missing: ["d_ctx"]`）。Codex 腕の結果は採否を決めない参考比較として扱います。
@@ -203,9 +203,20 @@ uv run --frozen python -m harness_eval run \
 - **Stage 2a（主比較確定）**: Stage 1 と同じ `--cache-dir` を指定し、`--trials 3 --max-cost-usd 40` で 3 試行目のみを追加実行します（ブラインドは 12 基本ペア × AB/BA × 2 系統 = 48 呼び出し）。事前見積もりの $32.40 は全 36 試行の換算額で、Stage 1 の 24 試行をキャッシュから完全に再利用した場合の追加分は、課題の上限で計算して $10.80 です（AHE の `--max-cost-usd` の判定は全試行の換算額で行われます）。採点を変えた後に同じ `--cache-dir` を使うと、キャッシュの試行は古い採点版の刻印のまま残るので `H0_STALE_SCORING` になります（採点を変えたら新しい `--cache-dir` で実行し直します）。ここで `ADOPT` / `REJECT` / `HOLD` を確定します。
 - **Stage 2b（任意・条件付き）**: Stage 2a が `ADOPT` または `H4_BORDERLINE` のときのみ、別枠の余裕がある日に必要に応じて追加検証します: (a) Opus 確認腕（2 試行）、(b) 同名スキル共存プローブ腕（`google_skill_hits` と `shadow_skill_hits` の分離確認）、(c) Codex 腕（2 試行。`d_ctx` 欠測のため参考比較）。
 
-## 購読枠の Codex 判定役（issue #31）
+## 購読枠の判定役（issue #31）
 
-2027-01-01 に陸さんが承認した option A の対象は、正 4 課題 × 2 腕 × 1 試行の計 8 試行です。判定の段階は `pilot`、上限は **$18.34** です。登録は OpenAI の Codex 1 系統だけです。提供元の異なる 2 系統以上を求める正式な採否・較正の条件は満たしません。
+`judge_registry.json` に登録済みの判定役は次のとおりです。
+
+| `family` | `vendor` | `model` | `model_version` | `route` |
+|---|---|---|---|---|
+| `codex` | `openai` | `gpt-6.3-astra` | `codex-cli 0.180.0` | `codex-cli-session` |
+| `gemini` | `google` | `gemini-4-neon-high` | `agy 1.6.7` | `agy-stream-json` |
+
+Gemini は独立した提供元の数に入れません。Gemini 以外の提供元は `openai` だけなので、Gemini 以外で提供元の異なる 2 系統以上を求める正式な採否・較正の条件は満たしません。
+
+### Codex（`codex-cli-session`）
+
+2027-01-01 に陸さんが承認した option A の対象は、正 4 課題 × 2 腕 × 1 試行の計 8 試行です。判定の段階は `pilot`、上限は **$18.34** です。
 
 ChatGPT にログインした Codex CLI 0.180.0 を使います。API キーは使いません。次のコマンドで `judge_registry.json` の `identity` と照合できます（モデル呼び出し 0）。実行ファイルの場所・内容や引数が変わると識別子も変わるため、登録が一致しなければ判定は始まりません。
 
@@ -219,6 +230,17 @@ uv run --frozen python suites/research-skill/checks/judge_registry.py identity -
 `codex-cli-session` は呼び出すたびに標準出力の JSONL の `thread.started` から `thread_id` を読み、`$CODEX_HOME/sessions/`（未設定なら `~/.codex/sessions/`）以下で対応する `rollout-…-<thread_id>.jsonl` を探します。セッションにプロンプトと応答が保存されるため、保存先の取り扱いに注意してください。`--ephemeral` は呼び出し前に拒みます。
 
 `response_id` を伴う `token_usage_record.model` と `turn_context.model` の両方が登録と一致した場合だけ、`item.completed` で受け取った最後の `agent_message` の `text` を採点します。記録がない、読めない、または食い違う場合は `judgments-codex.jsonl` の `raw` に `ERROR` と理由を残します。その票はブラインド比較では `INVALID`、意味判定では全行 `UNKNOWN` になり、呼び出しは予算に数えます。
+
+### Gemini（`agy-stream-json`）
+
+`agy` 1.6.7 を次の引数で使います。`identity` の照合方法は Codex と同じです。API キーの環境変数は `agy` に渡しません。
+
+```bash
+GEMINI_JUDGE="gemini=agy --print='' --input-format stream-json --output-format stream-json --model gemini-4-neon-high --sandbox --disable-slash-commands"
+uv run --frozen python suites/research-skill/checks/judge_registry.py identity --judge "$GEMINI_JUDGE"
+```
+
+呼び出すたびに `agy --version` と、標準出力の `init` のモデルを登録と照合します。さらに `~/.gemini/antigravity-cli/conversations/<conversation_id>.db` を読み取り専用で開き、`gen_metadata` の全行のモデルが登録と一致した場合だけ、`result` の `response` を採点します。確かめられない票の扱いは Codex と同じです（記録先は `judgments-gemini.jsonl`）。
 
 ## ブラインド判定の手順
 
