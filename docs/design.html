@@ -60,7 +60,7 @@ th{background:var(--accent-bg);font-weight:600;white-space:nowrap}
 <tr><td>2</td><td>基準（配布物なし）との Δ から「配布物がないと通らない判定」を両側とも外す</td><td><code>claude plugin eval</code> の扱い</td><td>外さないと、スキルを呼んだこと自体が差として水増しされる</td></tr>
 <tr><td>3</td><td>同じ（試行・タスク）の各プロファイルを続けて実行し、先に走るプロファイルを試行ごとに入れ替える</td><td>旧評価基盤 の設計、Anthropic のインフラ雑音の報告</td><td>プロファイルをまとめて順に回すと、時間とともに変わる条件（混雑・モデル更新）が差に混ざる</td></tr>
 <tr><td>4</td><td>費用の出どころの区別と、Claude・Codex 別の月の予算</td><td>旧評価基盤 で決めた予算の方針（Claude・Codex で別々の月額上限）</td><td>v0.3.0 は台帳が 1 つで、CLI の推定額を「報告値」と呼んでいた</td></tr>
-<tr><td>5</td><td><code>doctor</code> が経路を変える環境変数の宣言のない引き継ぎと、確認済みより古い CLI を知らせる</td><td>旧評価基盤 の doctor</td><td>試行は親の環境を引き継ぐため、残っていた API キーなどで経路・請求先が黙って変わる</td></tr>
+<tr><td>5</td><td><code>doctor</code> が経路を変える環境変数の宣言のない引き継ぎと、確認済みより古い CLI を知らせる</td><td>旧評価基盤 の doctor</td><td>試行が親の環境をそのまま引き継ぐと、残っていた API キーなどで経路・請求先が黙って変わる（当時は引き継いでいた。v0.10.0 から、親の環境から渡すのは許可リストと <code>inherit_env</code> に書いた変数だけ）</td></tr>
 <tr><td>6</td><td>同梱タスクに正解例を付け、<code>validate --selftest</code> で「正解例で通り、何もしなければ落ちる」を確かめる</td><td>旧評価基盤 の反証テスト（正解例・既知の不良）</td><td>採点そのものが壊れていると、比べた結果がすべて無意味になる</td></tr>
 <tr><td>7</td><td>実行される部品（install の run・hooks・MCP の設定ファイル）を含むプロファイルに警告</td><td>旧評価基盤 の信頼レベル</td><td>sandbox がないので T2/T3 は強制できない。規則として残し、気づける形にする（当時。v0.10.0 から Linux では <code>bwrap</code> で隔離する。§6）</td></tr>
 </table>
