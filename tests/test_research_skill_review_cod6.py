@@ -468,7 +468,7 @@ class TestP7TuningWorkflowFitsTheRegisteredBudget(Tmp):
 
     def test_budget_caps_are_unchanged_with_pilot_approval(self) -> None:
         self.assertEqual(BUDGET.load_budget()["stages"], BUDGET.plan()["stages"])
-        self.assertEqual(BUDGET.load_budget()["approved_by"], "Riku (2027-01-01, option A pilot, cap $18.34, subscription)")
+        self.assertEqual(BUDGET.load_budget()["approved_by"], "Riku (2027-01-01, option A pilot, cap $18.34, subscription); Riku (2027-01-02 15:54 UTC+7, full #31 eval, cap $453.80, subscription)")
 
 
 # ---------------------------------------------------------------- P8

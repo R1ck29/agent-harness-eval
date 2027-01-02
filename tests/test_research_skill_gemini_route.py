@@ -3,7 +3,7 @@ import json
 import sqlite3
 import subprocess
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -100,3 +100,43 @@ def test_pilot_registration_and_caps() -> None:
     assert plan["total_cap_usd"] == budget["total_cap_usd"]
     for stage, limits in plan["stages"].items():
         assert limits["cap_usd"] == budget["stages"][stage]["cap_usd"]
+
+
+def test_claude_generator_judges() -> None:
+    reg = REG.load()
+    ids = {e["family"]: e["identity"] for e in reg["judges"]}
+    assert not REG.verify(ids, reg, list(ids), generator="claude_code")
+    assert REG.verify(ids, reg, list(ids), generator="codex")
+    for family, identity in ids.items():
+        assert REG.verify({family: identity}, reg, [family], generator="claude_code")
+    with patch.object(REG, "VERIFIABLE_ROUTES", REG.VERIFIABLE_ROUTES | {"test-cli"}):
+        for family, vendor in [("claude", "openai"), ("other", "anthropic")]:
+            extra = checks.base.registry_entry(family, vendor, "extra")
+            mixed = {**ids, family: "extra"}
+            assert REG.verify(mixed, {**reg, "judges": [*reg["judges"], extra]}, list(mixed), generator="claude_code")
+
+
+class TestClaudeGenerator(checks.Tmp):
+    def test_formal_results(self) -> None:
+        recs = [dict(r, agent="claude_code") for r in checks.base.scenario(n=1)]
+        run = checks.base.materialize_run(self.tmp, recs, report=lambda r: "本文" + r["profile_id"])
+        reg = REG.load()
+        for entry in reg["judges"]:
+            entry["route"] = "test-cli"
+            if entry["family"] == "codex":
+                entry["model"] = "gpt-6.2-astra"
+        ids = {e["family"]: e["identity"] for e in reg["judges"]}
+        blind = self.blind_dir(run)
+        key = json.loads((blind / "key_secret.json").read_text())
+        judges = {f: checks.key_judge(identity, key) for f, identity in ids.items()}
+        checks.BLIND.judge(blind, judges, checks.ledger(self.tmp / "blind.jsonl"), reg)
+        metrics = checks.SUMMARY.metrics(recs, "base", "cand")
+        assert checks.SUMMARY.blind_view(None, metrics, registry=reg, blind_dir=blind)["reliable"]
+
+        claims = self.tmp / "claims"
+        CJ.prepare(run, "base", "cand", claims)
+        votes = {f: Mock(identity=identity, side_effect=CJ.fake_judge("all-pass")) for f, identity in ids.items()}
+        CJ.judge(claims, votes, checks.ledger(self.tmp / "claims.jsonl", "stage1"), registry=reg)
+        result = CJ.aggregate(claims, registry=reg)
+        assert not result["usable_reasons"]
+        assert not checks.V2.claims_problems(result, recs, "base", "cand", False, {"passed": True}, reg)

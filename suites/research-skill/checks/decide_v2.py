@@ -72,8 +72,10 @@ def claims_problems(claims: dict[str, Any] | None, records: list[dict[str, Any]]
         out.append("意味判定の腕が一致しません")
     trials = claims.get("trials") or {}
     prov = (claims.get("provenance") or {}).get("trials") or {}
+    agents = set()
     for r in records:
         if r.get("valid", True) and r.get("task_id") in POS + NEG and r.get("profile_id") in (baseline, candidate):
+            agents.add(str(r.get("agent")))
             k = v1.trial_key(r)
             if k not in trials:
                 out.append(f"{k}: 意味判定の対象にない")
@@ -81,7 +83,8 @@ def claims_problems(claims: dict[str, Any] | None, records: list[dict[str, Any]]
                 out.append(f"{k}: 試行レコードが意味判定のときと一致しません（別の実行・書き換え）")
     if not test_mode:
         # 意味判定の判定役も事前登録した独立の判定役であること（自己申告の系統名・コマンドのハッシュでは数えない。COD-6 P5）
-        out += judge_registry.verify(claims.get("judges"), registry, claims.get("families"))
+        generator = "claude_code" if agents == {"claude_code"} else None
+        out += judge_registry.verify(claims.get("judges"), registry, claims.get("families"), generator=generator)
         status = gate if gate is not None else calibration.gate_status()
         if not status.get("passed"):
             out.append("較正の関門を満たしていません: " + str(status.get("reason")))

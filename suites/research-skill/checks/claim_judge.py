@@ -207,6 +207,7 @@ def prepare(run_dir: Path, baseline: str, candidate: str, out: Path, seed: int =
            "unjudged": unjudged, "no_report": sorted(no_report)}
     judge_budget.write_output(out / "key_secret.json", json.dumps(key, ensure_ascii=False, indent=2))
     manifest = {"run_ids": sorted({str(r.get("run_id")) for r in recs if r.get("run_id")}), "trials": prov,
+                "agents": sorted({str(r.get("agent")) for r in recs if r.get("agent")}),
                 "items_sha256": _sha((out / "items.jsonl").read_bytes()), "key_sha256": _sha((out / "key_secret.json").read_bytes()),
                 "answers_sha256": {t: _sha(answers_path(t, answers_dir).read_bytes()) for t in tasks},
                 "prompt_version": PROMPT_VERSION, "prompt_sha256": prompt_template_sha256(), "protocol": PROTOCOL,
@@ -602,18 +603,23 @@ def aggregate(claims_dir: Path, answers_dir: Path = ANSWERS, adjudication: Path 
     if not jm["complete"]:
         for iid in items:  # 途中で止まった判定は、全項目を未確定として扱う（S5）
             trials[key["items"][iid]["trial"]].update(sem="unknown", state="unjudged", reason=jm["stop_reason"])
-    ids = {str(v) for f, v in (jm.get("judges") or {}).items() if "gemini" not in f.lower() and v}
-    non_gemini = [f for f in families if "gemini" not in f.lower()]
+    generator = "claude_code" if manifest.get("agents") == ["claude_code"] else None
+    excluded = "claude" if generator else "gemini"
+    ids = {str(v) for f, v in (jm.get("judges") or {}).items() if excluded not in f.lower() and v}
+    eligible = {f.lower() for f in families if excluded not in f.lower()}
     usable_reasons = []
     if not jm["complete"]:
         usable_reasons.append(f"判定が途中で止まりました: {jm['stop_reason']}")
-    if len(non_gemini) < 2 or len(ids) < 2:
-        usable_reasons.append("Gemini 以外の、識別子の異なる判定役が 2 系統ありません（S7: 探索用に限る）")
+    if generator and any("claude" in f.lower() for f in families):
+        usable_reasons.append("Claude による自己判定が含まれています")
+    if len(eligible) < 2 or len(ids) < 2:
+        label = "Claude" if generator else "Gemini"
+        usable_reasons.append(f"{label} 以外の、識別子の異なる判定役が 2 系統ありません（S7: 探索用に限る）")
     if jm.get("protocol") != PROTOCOL:
         usable_reasons.append("票の手順が事前登録と違います")
     usable_reasons += _identity_problems(claims_dir, jm)
     if jm.get("test_mode") is not True:  # 実判定役は事前登録した独立の判定役だけを使う（COD-6 P5）
-        usable_reasons += judge_registry.verify(jm.get("judges"), registry, families)
+        usable_reasons += judge_registry.verify(jm.get("judges"), registry, families, generator=generator)
     return {"baseline": key["baseline"], "candidate": key["candidate"], "protocol": PROTOCOL, "trials": trials,
             "families": families, "judges": jm.get("judges"), "models": jm.get("models"), "test_mode": jm["test_mode"],
             "complete": jm["complete"], "usable_reasons": usable_reasons, "stale_adjudications": stale_adj,

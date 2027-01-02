@@ -297,6 +297,7 @@ def metrics(records: list[dict[str, Any]], baseline: str, candidate: str) -> dic
               for t in POS + NEG}
     return {
         "arms": {"baseline": baseline, "candidate": candidate},
+        "agents": sorted({str(r.get("agent")) for r in b_pos + b_neg + c_pos + c_neg if r.get("agent")}),
         "loaded_errors": sum(1 for r in c_pos + c_neg if not loaded(r)),
         "baseline_contaminated": sum(1 for r in b_pos + b_neg if loaded(r)),
         "integrity": _integrity(recs, candidate),
@@ -363,7 +364,7 @@ def provenance_problems(blind: dict[str, Any], m: dict[str, Any]) -> list[str]:
 
 def blind_view(blind: dict[str, Any] | None, m: dict[str, Any] | None = None, test_mode: bool = False,
                registry: dict[str, Any] | None = None, blind_dir: Path | None = None) -> dict[str, Any] | None:
-    """blind-summary.json から判定に使う値（有理数）と、信頼できるか（完了・この実行を覆う・Gemini 以外の 2 系統以上・
+    """blind-summary.json から判定に使う値（有理数）と、信頼できるか（完了・この実行を覆う・独立した 2 系統以上・
     位置一致・系統間一致）。完了（complete）は全セルが有効かつ基本ペアの欠け（skipped_pairs）が 0。
     この実行を覆う（covers_run）は、両腕の id が一致し、正 4 課題すべての勝率があり、基本ペアの数が各課題の両腕の
     有効試行数の小さい方の和と等しいこと。どちらかを満たさない結果は信頼できない扱い。
@@ -376,19 +377,21 @@ def blind_view(blind: dict[str, Any] | None, m: dict[str, Any] | None = None, te
     win = _frac(blind.get("blind_win_rate_exact", blind.get("blind_win_rate")))
     cons = _frac(blind.get("pos_consistency_exact", blind.get("pos_consistency")))
     agree = _frac(blind.get("inter_family_agreement_exact", blind.get("inter_family_agreement")))
-    # 異なる系統の数（大文字・小文字だけが違う名前は同じ系統）。Gemini は数えない
-    families = {f for f in (str(x).lower() for x in blind.get("families") or []) if "gemini" not in f}
+    generator = "claude_code" if m and m.get("agents") == ["claude_code"] else None
+    excluded = "claude" if generator else "gemini"
+    self_judged = generator is not None and any("claude" in str(f).lower() for f in blind.get("families") or [])
+    families = {f for f in (str(x).lower() for x in blind.get("families") or []) if excluded not in f}
     complete = blind.get("complete") is True and win is not None
     covers = _covers_run(blind, m)
-    # 偽判定役（試験モード）の結果は --test-mode のときだけ使う。正式には、Gemini 以外の系統ごとに判定役の識別子
+    # 偽判定役（試験モード）の結果は --test-mode のときだけ使う。正式には、独立した系統ごとに判定役の識別子
     # （judge_identity）があり、互いに異なること（同じ実行ファイル・モデルを 2 系統と数えない）
     fake = blind.get("test_mode") is not False
-    ids = {str(v) for f, v in (blind.get("judges") or {}).items() if "gemini" not in str(f).lower() and v}
+    ids = {str(v) for f, v in (blind.get("judges") or {}).items() if excluded not in str(f).lower() and v}
     # 判定役の独立性は事前登録で確かめる（COD-6 P5）。生の判定から集計し直した結果だけを使う（COD-6 P3）
-    judge_problems = [] if test_mode else judge_registry.verify(blind.get("judges"), registry, blind.get("families"))
+    judge_problems = [] if test_mode else judge_registry.verify(blind.get("judges"), registry, blind.get("families"), generator=generator)
     recomputed = blind_dir is not None and "error" not in blind
     judges_ok = test_mode or (not fake and len(ids) >= T["min_families"] and not judge_problems)
-    reliable = (complete and covers and judges_ok and (test_mode or recomputed) and len(families) >= T["min_families"]
+    reliable = (not self_judged and complete and covers and judges_ok and (test_mode or recomputed) and len(families) >= T["min_families"]
                 and cons is not None and cons >= T["pos_consistency"] and agree is not None
                 and agree >= T["inter_family_agreement"])
     return {"win": win, "pos_consistency": cons, "agreement": agree, "reliable": reliable, "complete": complete,
