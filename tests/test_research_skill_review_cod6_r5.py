@@ -185,10 +185,15 @@ class TestAheHandsOverTheStdoutDigest(r3.Tmp):
         """(正式な採否, 影運用の採否)。ブラインドは登録済みの識別子を持つ、このプロセスの関数が判定する。"""
         d = self.tmp / name
         BLIND.prepare(run, "fake-none", "fake-skill-good", d)
-        BLIND.judge(d, {f: r2.key_judge(f"id-{f}", self.key(d)) for f in ("codex", "claude")},
-                    ledger(self.tmp / f"{name}-ledger.jsonl"), REGISTRY)
-        return (SUMMARY.summarize(recs, "fake-none", "fake-skill-good", None, False, REGISTRY, blind_dir=d),
-                V2.decide(recs, "fake-none", "fake-skill-good", None, None, None, None, False, None, REGISTRY, blind_dir=d))
+        registry = {"approved_by": "test", "judges": [
+            base.registry_entry("codex", "openai", "id-codex"),
+            {"family": "gemini", "vendor": "google", "model": "gemini-4-neon-high",
+             "model_version": "test", "route": "test-cli", "identity": "id-gemini"},
+        ]}
+        BLIND.judge(d, {f: r2.key_judge(f"id-{f}", self.key(d)) for f in ("codex", "gemini")},
+                    ledger(self.tmp / f"{name}-ledger.jsonl"), registry)
+        return (SUMMARY.summarize(recs, "fake-none", "fake-skill-good", None, False, registry, blind_dir=d),
+                V2.decide(recs, "fake-none", "fake-skill-good", None, None, None, None, False, None, registry, blind_dir=d))
 
     def test_real_runs_get_formal_verdicts_and_a_changed_log_is_h0(self) -> None:
         run = self.real_run()

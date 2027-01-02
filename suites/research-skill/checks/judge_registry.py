@@ -8,7 +8,7 @@
 - 結果に記録された系統ごとの判定役の識別子が、同じ系統名の登録と一致する（未登録の判定役が 1 つでもあれば使わない）。
 - 票を集計した系統（families）が、記録された判定役（judges）の系統と過不足なく一致する（COD-6 r3 P1-5）。
 - 登録の実行経路（route）が、応答から実効モデル・版を確かめられる経路（VERIFIABLE_ROUTES）である（COD-6 r3 P1-5）。
-- Gemini 以外の、提供元（vendor）の異なる登録が 2 つ以上ある（同じ提供元のモデル 2 つは独立した 2 系統と数えない）。
+- Claude 生成時は Claude と Anthropic を除外し、それ以外は Gemini を数えず、提供元（vendor）の異なる登録が 2 つ以上ある（同じ提供元のモデル 2 つは独立した 2 系統と数えない）。
 
 ブラインド比較（summarize_research_run.blind_view）と意味判定（claim_judge.aggregate・decide_v2.claims_problems）の両方が
 verify() を使う。登録簿が空・未承認のあいだは、正式な判定役は 1 つもない（安全側に倒す）。
@@ -114,7 +114,8 @@ def budget_model(judge: Any, model: str | None) -> str | None:
     return model
 
 
-def verify(judges: dict[str, Any] | None, registry: dict[str, Any] | None = None, families: list[str] | None = None) -> list[str]:
+def verify(judges: dict[str, Any] | None, registry: dict[str, Any] | None = None, families: list[str] | None = None,
+           generator: str | None = None) -> list[str]:
     """結果に記録された判定役（系統 → judge_identity）と票の系統（families）を事前登録と照合する。空なら独立した 2 系統以上として
     使える。"""
     reg = load() if registry is None else registry
@@ -140,9 +141,13 @@ def verify(judges: dict[str, Any] | None, registry: dict[str, Any] | None = None
             out.append(str(why))
         else:
             matched.append(hit)
-    vendors = {str(e["vendor"]).lower() for e in matched if not _gemini(e["family"])}
+    claude = "claude" in str(generator or "").lower()
+    if claude and any(str(e["vendor"]).lower() == "anthropic" or "claude" in e["family"] for e in matched):
+        out.append("Claude が生成した出力を Claude が判定することはできません")
+    vendors = {str(e["vendor"]).lower() for e in matched if claude or not _gemini(e["family"])}
     if len(vendors) < MIN_VENDORS:
-        out.append(f"Gemini 以外の、提供元の異なる登録済みの判定役が {MIN_VENDORS} つ以上ありません（{sorted(vendors)}）")
+        prefix = "" if claude else "Gemini 以外の、"
+        out.append(f"{prefix}提供元の異なる登録済みの判定役が {MIN_VENDORS} つ以上ありません（{sorted(vendors)}）")
     return out
 
 
