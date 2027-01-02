@@ -215,7 +215,7 @@ class TestBudget(unittest.TestCase):
         self.assertEqual(self.budget["stages"], plan["stages"])
         self.assertEqual(self.budget["total_cap_usd"], plan["total_cap_usd"])
         self.assertEqual(Decimal(self.budget["total_cap_usd"]), sum(Decimal(s["cap_usd"]) for s in self.budget["stages"].values()))
-        self.assertEqual(self.budget["approved_by"], "Riku (2027-01-01, option A pilot, cap $18.34, subscription)")
+        self.assertEqual(self.budget["approved_by"], "Riku (2027-01-01, option A pilot, cap $18.34, subscription); Riku (2027-01-02 15:54 UTC+7, full #31 eval, cap $453.80, subscription)")
         self.assertEqual(self.budget["stages"]["pilot"]["cap_usd"], "18.34")
         self.assertEqual(set(self.budget["stages"]), set(BUDGET.STAGES))
 
